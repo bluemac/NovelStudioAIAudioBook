@@ -1,0 +1,79 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports: ["127.0.0.1:${NOVELSTUDIO_API_PORT:-8000}:8000"]
+    volumes: ["studio-data:/data"]
+    environment:
+      DIRECTOR_PROVIDER: ${DIRECTOR_PROVIDER:-mock}
+      CONTINUITY_PROVIDER: ${CONTINUITY_PROVIDER:-mock}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-600}
+      OLLAMA_ANALYSIS_MODE: ${OLLAMA_ANALYSIS_MODE:-full}
+      IMAGE_PROVIDER: ${IMAGE_PROVIDER:-mock}
+      RUNPOD_API_KEY: ${RUNPOD_API_KEY:-}
+      RUNPOD_ENDPOINT_ID: ${RUNPOD_ENDPOINT_ID:-}
+      RUNPOD_CHECKPOINT: ${RUNPOD_CHECKPOINT:-}
+      RUNPOD_MODEL_REVISION: ${RUNPOD_MODEL_REVISION:-}
+      RUNPOD_IMAGE_MAX_COST_USD: ${RUNPOD_IMAGE_MAX_COST_USD:-}
+      RUNPOD_WIDTH: ${RUNPOD_WIDTH:-1024}
+      RUNPOD_HEIGHT: ${RUNPOD_HEIGHT:-576}
+      RUNPOD_STEPS: ${RUNPOD_STEPS:-20}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_IMAGE_MODEL: ${OPENAI_IMAGE_MODEL:-}
+      OPENAI_IMAGE_QUALITY: ${OPENAI_IMAGE_QUALITY:-low}
+      OPENAI_IMAGE_MAX_COST_USD: ${OPENAI_IMAGE_MAX_COST_USD:-}
+      MONTHLY_BUDGET_USD: ${MONTHLY_BUDGET_USD:-}
+      COMFYUI_URL: ${COMFYUI_URL:-http://host.docker.internal:8188}
+      COMFYUI_CHECKPOINT: ${COMFYUI_CHECKPOINT:-}
+      COMFYUI_MODEL_REVISION: ${COMFYUI_MODEL_REVISION:-}
+      COMFYUI_WIDTH: ${COMFYUI_WIDTH:-1024}
+      COMFYUI_HEIGHT: ${COMFYUI_HEIGHT:-576}
+      COMFYUI_STEPS: ${COMFYUI_STEPS:-20}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "backend.jobs.worker"]
+    environment:
+      IMAGE_PROVIDER: ${IMAGE_PROVIDER:-mock}
+      RUNPOD_API_KEY: ${RUNPOD_API_KEY:-}
+      RUNPOD_ENDPOINT_ID: ${RUNPOD_ENDPOINT_ID:-}
+      RUNPOD_CHECKPOINT: ${RUNPOD_CHECKPOINT:-}
+      RUNPOD_MODEL_REVISION: ${RUNPOD_MODEL_REVISION:-}
+      RUNPOD_IMAGE_MAX_COST_USD: ${RUNPOD_IMAGE_MAX_COST_USD:-}
+      RUNPOD_WIDTH: ${RUNPOD_WIDTH:-1024}
+      RUNPOD_HEIGHT: ${RUNPOD_HEIGHT:-576}
+      RUNPOD_STEPS: ${RUNPOD_STEPS:-20}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_IMAGE_MODEL: ${OPENAI_IMAGE_MODEL:-}
+      OPENAI_IMAGE_QUALITY: ${OPENAI_IMAGE_QUALITY:-low}
+      OPENAI_IMAGE_MAX_COST_USD: ${OPENAI_IMAGE_MAX_COST_USD:-}
+      MONTHLY_BUDGET_USD: ${MONTHLY_BUDGET_USD:-}
+      COMFYUI_URL: ${COMFYUI_URL:-http://host.docker.internal:8188}
+      COMFYUI_CHECKPOINT: ${COMFYUI_CHECKPOINT:-}
+      COMFYUI_MODEL_REVISION: ${COMFYUI_MODEL_REVISION:-}
+      COMFYUI_WIDTH: ${COMFYUI_WIDTH:-1024}
+      COMFYUI_HEIGHT: ${COMFYUI_HEIGHT:-576}
+      COMFYUI_STEPS: ${COMFYUI_STEPS:-20}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes: ["studio-data:/data"]
+  frontend:
+    build: ./frontend
+    ports: ["127.0.0.1:${NOVELSTUDIO_FRONTEND_PORT:-5173}:5173"]
+    depends_on: [api]
+volumes:
+  studio-data:

@@ -1,0 +1,53 @@
+def test_profiles_and_aliases_are_scoped_and_do_not_leak_into_context(client):
+    novel = client.post('/api/novels', json={'title':'Character profiles'}).json()
+    other = client.post('/api/novels', json={'title':'Other characters'}).json()
+    def chapter(novel_id, number, text):
+        item = client.post(f'/api/novels/{novel_id}/chapters',json={'title':f'Chapter {number}','number':number,'text':text}).json()
+        assert client.post(f"/api/chapters/{item['id']}/analyze").status_code == 200
+        return item
+    first = chapter(novel['id'], 1, '“Hello,” Mira said.')
+    character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    character_id = character['id']
+    profile_url = f'/api/characters/{character_id}/profile'
+    assert client.put(profile_url,json={'appearance':'Silver scar'}).status_code == 200
+    assert client.get(profile_url).json()['profile']['appearance'] == 'Silver scar'
+    assert not any('Silver scar' in fact['content'] for fact in client.get(f"/api/chapters/{first['id']}/story-context").json())
+    assert client.put(profile_url,json={'appearance':'x'*2001}).status_code == 422
+    aliases_url = f'/api/characters/{character_id}/aliases'
+    alias = client.post(aliases_url,json={'name':'The   Wanderer'}).json()
+    assert client.post(aliases_url,json={'name':'the wanderer'}).status_code == 409
+    assert client.post(aliases_url,json={'name':'MIRA'}).status_code == 409
+    assert client.post(aliases_url,json={'name':'Narrator'}).status_code == 409
+    second = chapter(novel['id'], 2, '“Wait,” Wanderer said.')
+    # Exact aliases resolve; an unrelated name does not merge automatically.
+    assert len(client.get(f"/api/novels/{novel['id']}/characters").json()) == 2
+    plan = client.get(f"/api/novels/{novel['id']}/chapters").json()[1]['plan']
+    import json
+    plan = json.loads(plan)
+    plan['scenes'][0]['segments'][0]['speaker'] = 'The Wanderer'
+    assert client.put(f"/api/chapters/{second['id']}/plan",json=plan).json()['scenes'][0]['segments'][0]['speaker'] == 'Mira'
+    other_chapter = chapter(other['id'], 1, '“Hello,” Mira said.')
+    other_character = client.get(f"/api/novels/{other['id']}/characters").json()[0]
+    assert client.post(f"/api/characters/{other_character['id']}/aliases",json={'name':'The Wanderer'}).status_code == 201
+    assert client.delete(f"/api/characters/{other_character['id']}/aliases/{alias['id']}").status_code == 404
+    assert client.delete(f"{aliases_url}/{alias['id']}").status_code == 204
+    assert client.get(profile_url).json()['aliases'] == []
+
+
+def test_character_suggestions_are_scoped_and_do_not_merge(client):
+    novel = client.post('/api/novels', json={'title':'Suggestions'}).json()
+    other = client.post('/api/novels', json={'title':'Other suggestions'}).json()
+    def discover(novel_id, number, name):
+        chapter = client.post(f'/api/novels/{novel_id}/chapters',json={'title':'One','number':number,'text':f'“Hello,” {name} said.'}).json()
+        assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    discover(novel['id'],1,'Mira'); discover(novel['id'],2,'Mina'); discover(other['id'],1,'Mira')
+    characters = client.get(f"/api/novels/{novel['id']}/characters").json()
+    mira = next(c for c in characters if c['name']=='Mira')
+    assert client.post(f"/api/characters/{mira['id']}/aliases",json={'name':'Wanderer'}).status_code == 201
+    endpoint = f"/api/novels/{novel['id']}/character-suggestions"
+    suggestions = client.get(endpoint,params={'name':'wanderer'}).json()
+    assert len(suggestions)==1 and suggestions[0]['name']=='Mira' and suggestions[0]['score']==1
+    ambiguous = client.get(endpoint,params={'name':'Mia'}).json()
+    assert {c['name'] for c in ambiguous} == {'Mira','Mina'}
+    assert len(client.get(f"/api/novels/{novel['id']}/characters").json()) == 2
+    assert client.get('/api/novels/999999/character-suggestions',params={'name':'Mira'}).status_code == 404

@@ -1,0 +1,230 @@
+import base64
+import io
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from backend.database.db import Base
+from backend.models import Novel, Chapter, Job, UsageReservation
+from backend.providers.image import ImageSettings, OpenAIImageProvider
+from backend.services.costing import budget
+
+def test_reservations_are_atomic_across_jobs(tmp_path, monkeypatch):
+    engine = create_engine(f'sqlite:///{tmp_path / "costs.db"}', connect_args={'check_same_thread':False})
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(budget, 'Session', Session)
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','0.03')
+    with Session() as db:
+        novel = Novel(title='test'); db.add(novel); db.flush()
+        chapters = [Chapter(novel_id=novel.id,number=i,title='test',text='test') for i in (1,2)]
+        db.add_all(chapters); db.flush()
+        jobs = [Job(chapter_id=c.id, status='running', max_images=3, max_cost_micros=100000, monthly_limit_micros=30000) for c in chapters]
+        db.add_all(jobs); db.commit(); ids = [j.id for j in jobs]
+    def reserve(job_id):
+        try: return budget.reserve_image_attempt(job_id, 20000)
+        except RuntimeError: return None
+    with ThreadPoolExecutor(max_workers=2) as pool: results = list(pool.map(reserve,ids))
+    assert sum(result is not None for result in results) == 1
+    # Raising the environment limit cannot raise the previously approved job limit.
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','1')
+    failed_job = ids[results.index(None)]
+    with pytest.raises(RuntimeError, match='Monthly spending'):
+        budget.reserve_image_attempt(failed_job, 20000)
+    with Session() as db:
+        assert len(list(db.scalars(select(UsageReservation)))) == 1
+        assert sum(job.images_attempted for job in db.scalars(select(Job))) == 1
+
+def test_openai_image_contract_without_network(tmp_path, monkeypatch):
+    data = io.BytesIO(); Image.new('RGB',(16,16),'blue').save(data, format='PNG')
+    encoded = base64.b64encode(data.getvalue()).decode()
+    seen = []
+    def handler(request):
+        seen.append(request)
+        assert request.headers['authorization'] == 'Bearer test-key'
+        return httpx.Response(200, json={'data':[{'b64_json':encoded}], 'usage':{'input_tokens':3,'output_tokens':5}})
+    original_client = httpx.Client
+    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: original_client(transport=httpx.MockTransport(handler)))
+    monkeypatch.setenv('OPENAI_API_KEY','test-key')
+    settings = ImageSettings(provider='openai',openai_model='test-model',openai_quality='low',price_micros=20000)
+    output = tmp_path / 'image.png'
+    usage = OpenAIImageProvider(settings).generate('fantasy castle',output,lambda: None)
+    assert usage == {'input_tokens':3,'output_tokens':5} and output.exists() and len(seen) == 1
+    assert seen[0].url == 'https://api.openai.com/v1/images/generations'
+    assert 'test-key' not in settings.model_dump_json()
+
+def test_paid_estimate_requires_fresh_explicit_approval(client, monkeypatch):
+    monkeypatch.setenv('IMAGE_PROVIDER','openai')
+    monkeypatch.setenv('OPENAI_API_KEY','fake-test-key')
+    monkeypatch.setenv('OPENAI_IMAGE_MODEL','test-model')
+    monkeypatch.setenv('OPENAI_IMAGE_MAX_COST_USD','0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','10')
+    novel = client.post('/api/novels', json={'title':'Paid estimate'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A silver tower.'}).json()
+    plan = client.post(f"/api/chapters/{chapter['id']}/analyze").json()
+    url = f"/api/chapters/{chapter['id']}"
+    estimate = client.get(url+'/estimate').json()
+    assert estimate['estimated_max_micros'] == 50000 and estimate['confirmed_actual_micros'] is None
+    assert client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}).status_code == 403
+    monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
+    assert client.post(f"/api/novels/{novel['id']}/batch-jobs",json={'chapter_ids':[chapter['id']]}).status_code == 403
+    assert client.post(url+'/jobs',json={'max_cost':'0.05'}).status_code == 400
+    assert client.post(url+'/jobs',json={'max_cost':'0.01','approved_estimate_token':estimate['estimate_token']}).status_code == 400
+    plan['scenes'][0]['visual_prompt'] = 'a changed prompt'
+    client.put(url+'/plan',json=plan)
+    assert client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}).status_code == 400
+    estimate = client.get(url+'/estimate').json()
+    result = client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']})
+    assert result.status_code == 202 and 'fake-test-key' not in result.text
+    client.post(f"/api/jobs/{result.json()['id']}/cancel")
+
+def test_paid_worker_reserves_and_records_usage_without_paid_calls(client, monkeypatch):
+    import shutil
+    from backend.jobs import worker
+    if not (shutil.which(worker.FFMPEG) and shutil.which(worker.FFPROBE) and (shutil.which('espeak-ng') or shutil.which('say'))):
+        pytest.skip('FFmpeg, FFprobe, and a local speech engine are required')
+    monkeypatch.setenv('IMAGE_PROVIDER','openai')
+    monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
+    monkeypatch.setattr('backend.jobs.worker.paid_generation_enabled', lambda: True)
+    monkeypatch.setenv('OPENAI_API_KEY','fake-test-key')
+    monkeypatch.setenv('OPENAI_IMAGE_MODEL','test-model')
+    monkeypatch.setenv('OPENAI_IMAGE_MAX_COST_USD','0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','10')
+    picture = io.BytesIO(); Image.new('RGB',(32,32),'blue').save(picture, format='PNG')
+    encoded = base64.b64encode(picture.getvalue()).decode()
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200,json={'data':[{'b64_json':encoded}], 'usage':{'input_tokens':3,'output_tokens':5,'total_tokens':8}})
+    original = httpx.Client
+    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: original(transport=httpx.MockTransport(handler)))
+    novel = client.post('/api/novels',json={'title':'Paid worker test'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The golden gate opened.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
+    job = client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':'0.05','resolution':'preview','approved_estimate_token':estimate['estimate_token']}).json()
+    assert worker.claim() == job['id']
+    worker.execute(job['id'])
+    result = client.get(f"/api/jobs/{job['id']}").json()
+    assert result['status'] == 'completed', result['error']
+    assert result['reserved_micros'] == 50000 and len(requests) == 1
+    row = next(row for row in client.get('/api/usage').json()['reservations'] if row['job_id'] == job['id'])
+    assert row['status'] == 'response_received' and '"total_tokens":8' in row['usage_json']
+    assert 'fake-test-key' not in str(row)
+
+def test_paid_timeout_remains_reserved_and_retry_cannot_exceed_limit(client, monkeypatch):
+    import shutil
+    from backend.jobs import worker
+    if not (shutil.which(worker.FFMPEG) and shutil.which(worker.FFPROBE) and (shutil.which('espeak-ng') or shutil.which('say'))):
+        pytest.skip('FFmpeg, FFprobe, and a local speech engine are required')
+    monkeypatch.setenv('IMAGE_PROVIDER','openai')
+    monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
+    monkeypatch.setattr('backend.jobs.worker.paid_generation_enabled', lambda: True)
+    monkeypatch.setenv('OPENAI_API_KEY','fake-test-key')
+    monkeypatch.setenv('OPENAI_IMAGE_MODEL','test-model')
+    monkeypatch.setenv('OPENAI_IMAGE_MAX_COST_USD','0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','10')
+    requests = []
+    def handler(request):
+        requests.append(request); raise httpx.ReadTimeout('simulated timeout',request=request)
+    original = httpx.Client
+    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: original(transport=httpx.MockTransport(handler)))
+    novel = client.post('/api/novels',json={'title':'Uncertain cost'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The unknown lantern flickered.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
+    job = client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':'0.05','max_images':2,'resolution':'preview','approved_estimate_token':estimate['estimate_token']}).json()
+    assert worker.claim() == job['id']; worker.execute(job['id'])
+    state = client.get(f"/api/jobs/{job['id']}").json()
+    assert state['status'] == 'failed' and state['reserved_micros'] == 50000 and len(requests) == 1
+    row = next(row for row in client.get('/api/usage').json()['reservations'] if row['job_id'] == job['id'])
+    assert row['status'] == 'reserved' and row['usage_json'] is None
+    client.post(f"/api/jobs/{job['id']}/retry")
+    assert worker.claim() == job['id']; worker.execute(job['id'])
+    state = client.get(f"/api/jobs/{job['id']}").json()
+    assert state['status'] == 'failed' and 'spending reservation limit' in state['error'] and len(requests) == 1
+
+def test_worker_fails_closed_for_existing_paid_job(client):
+    from backend.database.db import Session
+    from backend.jobs import worker
+    novel = client.post('/api/novels',json={'title':'Fail closed'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A gate.'}).json()
+    plan = client.post(f"/api/chapters/{chapter['id']}/analyze").json()
+    import json
+    settings = ImageSettings(provider='openai',openai_model='test-model',openai_quality='low',price_micros=50000)
+    with Session() as db:
+        job = Job(chapter_id=chapter['id'],plan_snapshot=json.dumps(plan),image_config=settings.model_dump_json(),max_cost_micros=50000,monthly_limit_micros=100000)
+        db.add(job);db.commit();job_id=job.id
+    assert worker.claim() == job_id
+    worker.execute(job_id)
+    result = client.get(f'/api/jobs/{job_id}').json()
+    assert result['status'] == 'failed' and result['images_attempted'] == 0 and result['reserved_micros'] == 0
+    assert 'disabled' in result['error']
+
+
+def test_runpod_intent_prevents_duplicate_submission_and_resumes(tmp_path, monkeypatch):
+    from backend.models import RemoteImageRequest
+    engine = create_engine(f'sqlite:///{tmp_path / "remote.db"}')
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(budget, 'Session', Session)
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '1')
+    with Session() as db:
+        novel = Novel(title='test'); db.add(novel); db.flush()
+        chapter = Chapter(novel_id=novel.id, number=1, title='test', text='test'); db.add(chapter); db.flush()
+        job = Job(chapter_id=chapter.id, status='running', max_images=3, max_cost_micros=100000, monthly_limit_micros=100000)
+        db.add(job); db.commit(); job_id = job.id
+    intent_id, reservation_id, remote_id = budget.reserve_or_resume_runpod(job_id, 'a' * 64, 20000)
+    assert remote_id is None
+    # A crash before the remote ID is persisted may have happened after the POST.
+    with pytest.raises(RuntimeError, match='outcome is uncertain'):
+        budget.reserve_or_resume_runpod(job_id, 'a' * 64, 20000)
+    budget.record_runpod_submission(intent_id, 'remote-123')
+    assert budget.reserve_or_resume_runpod(job_id, 'a' * 64, 20000) == (intent_id, reservation_id, 'remote-123')
+    with pytest.raises(RuntimeError, match='no longer available'):
+        budget.record_runpod_submission(intent_id, 'other-id')
+    with Session() as db:
+        assert db.get(Job, job_id).images_attempted == 1
+        assert db.get(Job, job_id).reserved_micros == 20000
+        assert len(list(db.scalars(select(UsageReservation)))) == 1
+        assert len(list(db.scalars(select(RemoteImageRequest)))) == 1
+
+
+def test_runpod_worker_does_not_repeat_uncertain_submission(client, monkeypatch):
+    import shutil
+    from backend.jobs import worker
+    if not (shutil.which(worker.FFMPEG) and shutil.which(worker.FFPROBE) and (shutil.which('espeak-ng') or shutil.which('say'))):
+        pytest.skip('FFmpeg, FFprobe, and a local speech engine are required')
+    monkeypatch.setenv('IMAGE_PROVIDER', 'runpod')
+    monkeypatch.setenv('RUNPOD_API_KEY', 'fake-test-key')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID', 'test-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT', 'test.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD', '0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '10')
+    for path in ('backend.api.main.paid_generation_enabled', 'backend.jobs.worker.paid_generation_enabled', 'backend.providers.runpod_image.paid_generation_enabled'):
+        monkeypatch.setattr(path, lambda: True)
+    calls = []
+    def handler(request):
+        calls.append(request.url.path)
+        raise httpx.ReadTimeout('simulated uncertain submission', request=request)
+    original = httpx.Client
+    monkeypatch.setattr('backend.providers.runpod_image.httpx.Client', lambda **kw: original(transport=httpx.MockTransport(handler)))
+    novel = client.post('/api/novels', json={'title':'Runpod recovery'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One', 'number':1, 'text':'A unique silver portal appeared.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
+    response = client.post(f"/api/chapters/{chapter['id']}/jobs", json={'max_cost':'0.10', 'max_images':2, 'resolution':'preview', 'approved_estimate_token':estimate['estimate_token']})
+    assert response.status_code == 202, response.text
+    job_id = response.json()['id']
+    assert worker.claim() == job_id; worker.execute(job_id)
+    assert client.get(f'/api/jobs/{job_id}').json()['status'] == 'failed'
+    assert client.post(f'/api/jobs/{job_id}/retry').status_code == 200
+    assert worker.claim() == job_id; worker.execute(job_id)
+    state = client.get(f'/api/jobs/{job_id}').json()
+    assert state['status'] == 'failed' and 'outcome is uncertain' in state['error']
+    assert state['images_attempted'] == 1 and state['reserved_micros'] == 50000
+    assert calls == ['/v2/test-endpoint/run']
