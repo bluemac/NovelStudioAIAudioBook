@@ -2,6 +2,13 @@
 
 A local, early-stage cinematic audiobook studio. This repository contains a **prototype of Phase 1**, not a completed AI production suite. It can import text, create a reviewable deterministic scene plan, assign and preview offline voices, queue a job, and render an MP4 with uploaded illustrations or mock storyboard artwork, system speech, user-supplied music or a synthesized tone, and SRT/MP3 exports. Mock-generated artwork and the default tone are placeholders, not AI-generated illustrations or licensed music.
 
+## Repository guide
+
+- `backend/` contains the API, worker, providers, database, and tests.
+- `frontend/` contains the web interface.
+- `sample/` contains the original example story, illustrations, and [sample render instructions](sample/README.md).
+- `scripts/` contains smoke tests and evaluation helpers. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design and [CHECKLIST.md](CHECKLIST.md) for project status.
+
 ## Start with Docker
 
 Install Docker Desktop or Docker Engine with Compose, then from this directory run:
