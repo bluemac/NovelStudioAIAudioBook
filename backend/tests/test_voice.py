@@ -122,3 +122,23 @@ def test_emotional_voice_previews_use_separate_caches_and_do_not_change_text(cli
     assert client.delete(url, params={'emotion':'whispering'}).status_code == 204
     assert client.get(url).status_code == 200 and len(calls) == 2
     assert client.get(url, params={'emotion':'whispering'}).status_code == 200 and len(calls) == 3
+
+
+def test_emotional_preview_passes_delivery_to_configured_local_provider(client, monkeypatch, tmp_path):
+    from backend.api import main
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    monkeypatch.setenv('VOICE_PROVIDER', 'local_http')
+    monkeypatch.setenv('VOICE_LOCAL_URL', 'http://localhost:9911')
+    monkeypatch.setenv('VOICE_LOCAL_MODEL_REVISION', 'preview-test')
+    seen = []
+    class Provider:
+        def synthesize(self, text, voice, output, emotion, speed, check):
+            seen.append((text, emotion)); output.write_bytes(b'simulated audio')
+    monkeypatch.setattr(main, 'voice_provider', lambda settings: Provider())
+    novel = client.post('/api/novels', json={'title':'Local delivery'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    response = client.get(f"/api/characters/{character['id']}/voice-preview", params={'emotion':'fear'})
+    assert response.status_code == 200
+    assert seen == [('I am Mira. This is a preview of my voice.', 'fear')]
