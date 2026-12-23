@@ -58,7 +58,9 @@ Next: implement an explicitly approved fresh paid voice preview, then continue
 other unfinished phases without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: 613 backend tests passed, 31 skipped; 75 frontend
-tests and the frontend production build passed. Docker Compose configuration
+Latest integration checks: a broad backend run had 635 passed, 31 skipped and
+one configuration-message regression; the regression was corrected and its
+focused suite passed (37 passed, 3 skipped). 78 frontend tests and the frontend
+production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

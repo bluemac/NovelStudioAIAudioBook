@@ -1301,9 +1301,12 @@ def generation_image_count(plan, regenerated: set[int] | None = None):
 
 def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
     if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+    preferences = preferences if preferences is not None else provider_selections(db)
     try:
-        preferences = preferences if preferences is not None else provider_selections(db)
         settings = configured_image_settings(preferences['image'], preferences['local_config'])
+    except ValueError as exc:
+        raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
+    try:
         plan = Plan.model_validate_json(chapter.plan)
         if settings.provider in ('openai', 'runpod') and any(not scene.visual_prompt.strip() or len(scene.visual_prompt) > 8000 for scene in plan.scenes):
             raise ValueError('Paid image prompts must contain 1 to 8000 characters')
@@ -1316,7 +1319,7 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
         paid_required = settings.provider in ('openai', 'runpod') or bool(voice_quote['segments'])
         month_limit = configured_monthly_limit() if paid_required else None
     except ValueError as exc:
-        raise HTTPException(400, 'Invalid image or voice configuration or production plan; check provider settings and saved voice speeds.') from exc
+        raise HTTPException(400, 'Invalid voice configuration or production plan; check provider settings and saved voice speeds.') from exc
     require_manageable_plan(plan)
     digest = hashlib.sha256((str(chapter.id) + ':' + plan.model_dump_json() + ':' + settings.model_dump_json() + ':' + str(month_limit)).encode()).hexdigest()
     if voice_binding is not None:
