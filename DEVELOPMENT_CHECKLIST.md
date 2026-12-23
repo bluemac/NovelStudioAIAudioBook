@@ -16,8 +16,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   music and useful asset regeneration; keep unavailable options honest.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.
-- [ ] D: Complete media pipeline and usable scene/timeline, subtitle and export
-  controls. Real rendering and playback acceptance are deferred.
+- [ ] D: Complete media pipeline and usable scene/timeline and export controls.
+  Per-segment subtitle overrides are saved independently of speech and used by
+  the SRT pipeline in offline tests. Real rendering and playback are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
   Paid image jobs now require a default-off backend opt-in, current estimate and
   per-job confirmation. Keyed episode creation and browser recovery prevent

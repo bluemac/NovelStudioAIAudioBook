@@ -52,3 +52,14 @@ def test_selected_speech_regeneration_reuses_cache_after_failure(client, monkeyp
 
 def test_subtitle_text_cannot_break_cue_structure():
     assert worker.subtitle_text('Hello\n\n2\n00:00:01,000 --> 00:00:02,000\n<i>world</i>') == 'Hello 2 00:00:01,000 → 00:00:02,000 &lt;i&gt;world&lt;/i&gt;'
+
+
+def test_subtitle_override_does_not_change_spoken_segment():
+    from backend.schemas import Segment
+    segment=Segment(kind='dialogue',speaker='Mira',text='Run now!')
+    assert worker.segment_subtitle(segment)=='Run now!'
+    segment.subtitle_text='Run, quickly!'
+    assert worker.segment_subtitle(segment)=='Run, quickly!'
+    assert segment.text=='Run now!'
+    segment.subtitle_text=''
+    assert worker.segment_subtitle(segment)==''

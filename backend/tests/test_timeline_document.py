@@ -176,3 +176,16 @@ def test_speaker_review_marker_survives_timeline_save_and_reload(client):
     reviewed['speech'][0]['speaker_needs_review'] = False
     assert client.put(url, json=reviewed).status_code == 200
     assert client.get(url).json()['speech'][0]['speaker_needs_review'] is False
+
+
+def test_edited_subtitle_survives_timeline_save_without_changing_speech(client):
+    _, chapter, _ = setup_chapter(client)
+    url = f"/api/chapters/{chapter['id']}/timeline-v2"
+    timeline = client.get(url).json()
+    original_spoken = timeline['speech'][0]['text']
+    timeline['speech'][0]['subtitle_text'] = 'Run, quickly!'
+    saved = client.put(url, json=timeline)
+    assert saved.status_code == 200
+    reloaded = client.get(url).json()
+    assert reloaded['speech'][0]['text'] == original_spoken
+    assert reloaded['speech'][0]['subtitle_text'] == 'Run, quickly!'

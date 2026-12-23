@@ -24,5 +24,8 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   nodes.find(node=>node.type==='button'&&node.props.children==='Confirm speaker reviewed').props.onClick();
   assert.equal(changed.scenes[0].segments[0].speaker,'Rowan');
   assert.equal(changed.scenes[0].segments[0].speaker_needs_review,false);
+  nodes.find(node=>node.props.id==='segment-subtitle-0-0').props.onChange({target:{value:'Run quickly.'}});
+  assert.equal(changed.scenes[0].segments[0].subtitle_text,'Run quickly.');
+  assert.equal(changed.scenes[0].segments[0].text,'Run.');
  } finally {rmSync(target,{force:true})}
 });

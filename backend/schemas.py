@@ -64,6 +64,7 @@ class Segment(BaseModel):
     speaker: str = Field(min_length=1, max_length=200)
     speaker_needs_review: bool = False
     text: str = Field(min_length=1, max_length=200000)
+    subtitle_text: str | None = Field(default=None, max_length=200000)
     emotion: str = Field(default='neutral', max_length=100)
     volume: float = Field(default=1.0, ge=0, le=2, allow_inf_nan=False)
     pause_after: float = Field(default=0.25, ge=0, le=5, allow_inf_nan=False, description='Seconds of silence before the next segment in this scene')

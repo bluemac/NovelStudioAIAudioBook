@@ -167,6 +167,10 @@ def subtitle_text(text):
     cleaned = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in text).split())
     return html.escape(cleaned.replace('-->', '→'), quote=False)
 
+def segment_subtitle(segment):
+    """Use the optional edited caption without changing the synthesized speech."""
+    return segment.text if segment.subtitle_text is None else segment.subtitle_text
+
 def stamp(seconds):
     ms = round(seconds * 1000); h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
     return f'{h:02}:{m:02}:{s:02},{ms:03}'
@@ -373,7 +377,7 @@ def produce_with_inputs(job_id, input_dir):
                 try: ensure_audio_cache_integrity(normalized, check_asset_cancel)
                 except ValueError as exc: raise RuntimeError(str(exc)) from exc
             d = duration(normalized); audio.append(normalized)
-            scene_subtitles.append((scene_offset, scene_offset + d, segment.text))
+            scene_subtitles.append((scene_offset, scene_offset + d, segment_subtitle(segment)))
             scene_offset += d
             if segment_index < len(scene.segments) - 1 and segment.pause_after:
                 # Silence is cached independently from speech.
@@ -653,7 +657,7 @@ def produce_with_inputs(job_id, input_dir):
                 raise RuntimeError(f'Scene {si+1} speech enters the incoming transition; add leading silence or reduce the overlap')
         for start, end, spoken_text in scene_subtitles:
             end = min(end, clip_duration)
-            if end <= start: continue
+            if end <= start or not spoken_text.strip(): continue
             sub_no += 1
             subtitles.append(f'{sub_no}\n{stamp(offset+start)} --> {stamp(offset+end)}\n{subtitle_text(spoken_text)}\n')
         timeline_scenes.append({'index':si, 'id':scene.id, 'description':scene.description,
