@@ -1,0 +1,135 @@
+"""Paid Director approval/recovery tests use only synthetic HTTP responses."""
+import json
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import delete
+
+from backend.database.db import Session
+from backend.models import PaidDirectorAttempt
+
+@pytest.fixture(autouse=True)
+def cleanup_attempts():
+    yield
+    with Session() as db: db.execute(delete(PaidDirectorAttempt));db.commit()
+
+@pytest.fixture
+def configured(client,monkeypatch):
+    for key,value in {'MONTHLY_BUDGET_USD':'5','NOVELSTUDIO_ENABLE_PAID_GENERATION':'true',
+        'RUNPOD_API_KEY':'fixture','RUNPOD_DIRECTOR_ENDPOINT_ID':'fixture-id',
+        'RUNPOD_DIRECTOR_MODEL':'fixture/model','RUNPOD_DIRECTOR_MAX_TOKENS':'512',
+        'RUNPOD_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS':'1',
+        'RUNPOD_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS':'2'}.items():monkeypatch.setenv(key,value)
+    novel=client.post('/api/novels',json={'title':'Paid Director fixture'}).json()
+    return client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The gate opens.'}).json()
+
+
+def test_paid_director_approval_persists_plan_and_does_not_repeat(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    chapter=configured;path=f"/api/chapters/{chapter['id']}/paid-analysis";key=str(uuid4())
+    quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json={**body,'paid_confirmed':False}).status_code==400
+    assert client.post(path,headers={'Idempotency-Key':key},json={**body,'max_cost':'0'}).status_code==400
+    calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request)
+        annotations={'scenes':[{'index':0,'description':'A gate','visual_prompt':'Fantasy gate','segments':[]}]}
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(annotations)}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    result=client.post(path,headers={'Idempotency-Key':key},json=body)
+    assert result.status_code==200,result.text
+    assert result.json()['status']=='completed'
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='completed'
+    assert len(calls)==1
+    assert client.get(f'/api/paid-analyses/{key}').json()['status']=='completed'
+    assert client.get(path).json()[0]['token']==key
+    revisions=client.get(f"/api/chapters/{chapter['id']}/plan-revisions").json()
+    assert revisions['current_revision']==1
+    assert client.get('/api/usage').json()['monthly_reserved_micros']>=quote['estimated_micros']
+
+
+def test_paid_director_lost_response_is_not_reposted(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    chapter=configured;path=f"/api/chapters/{chapter['id']}/paid-analysis";key=str(uuid4())
+    quote=client.get(path+'/estimate').json();calls=[];original=httpx.Client
+    def handler(request):calls.append(request);raise httpx.ReadTimeout('fixture',request=request)
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='uncertain'
+    assert len(calls)==1
+
+
+def test_paid_director_rejects_disabled_or_stale_request(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    chapter=configured;path=f"/api/chapters/{chapter['id']}/paid-analysis";key=str(uuid4())
+    quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:pytest.fail('Denied analysis must not contact a provider'))
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','false')
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==403
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code==200
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==409
+    with Session() as db: assert db.get(PaidDirectorAttempt,key) is None
+
+
+def test_runpod_director_standard_analysis_cannot_make_paid_request(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    monkeypatch.setenv('DIRECTOR_PROVIDER','runpod')
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:pytest.fail('Ordinary analysis cannot make a paid request'))
+    assert client.post(f"/api/chapters/{configured['id']}/analyze").status_code==502
+
+
+def test_runpod_director_can_be_selected_without_submitting(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:pytest.fail('Settings must not submit a request'))
+    try:
+        settings=client.get('/api/providers/preferences').json()
+        response=client.put('/api/providers/preferences',json={'director':'runpod','expected_revision':settings['revision']})
+        assert response.status_code==200,response.text
+        assert client.get('/api/health').json()['providers']['director']=='runpod'
+        assert client.get('/api/providers/status').json()['director']['status']=='configured'
+    finally:
+        assert client.put('/api/providers/preferences',json={}).status_code==200
+
+
+def test_lost_response_after_partial_multi_batch_analysis_is_not_replayed(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    from backend.models import Chapter
+    with Session() as db:
+        chapter=db.get(Chapter,configured['id']);chapter.text='\n\n'.join(f'Scene {i}: '+('A'*700) for i in range(30));db.commit()
+    path=f"/api/chapters/{configured['id']}/paid-analysis";key=str(uuid4())
+    quote=client.get(path+'/estimate').json();assert quote['request_count']>1
+    calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request)
+        if len(calls)>1: raise httpx.ReadTimeout('fixture',request=request)
+        source=json.loads(json.loads(request.content)['messages'][1]['content'])
+        items=[{'index':scene['index'],'description':'Scene','visual_prompt':'Fantasy scene','segments':[]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':items})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='uncertain'
+    assert len(calls)==2
+
+
+def test_paid_analysis_does_not_overwrite_a_newer_plan(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    from backend.models import Chapter
+    chapter=configured;path=f"/api/chapters/{chapter['id']}/paid-analysis";key=str(uuid4())
+    quote=client.get(path+'/estimate').json();original=httpx.Client
+    def handler(request):
+        with Session() as db:
+            row=db.get(Chapter,chapter['id']);row.plan_revision=1;row.plan='{"scenes": []}';db.commit()
+        reply={'scenes':[{'index':0,'description':'Gate','visual_prompt':'Gate','segments':[]}]}
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(reply)}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.get(f'/api/paid-analyses/{key}').json()['status']=='uncertain'
+    with Session() as db:
+        saved=db.get(Chapter,chapter['id']);assert saved.plan_revision==1 and saved.plan=='{"scenes": []}'

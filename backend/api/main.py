@@ -22,7 +22,7 @@ from sqlalchemy import select, update, delete, or_, func, text
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
@@ -61,6 +61,7 @@ from ..providers.video.lip_sync import configured_lip_sync
 from ..services.imports import read_chapter, read_epub_preview, read_text_preview, read_pdf_preview
 from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
 from ..services.costing.voice import paid_voice_quote_for_chapter
+from ..services.costing.director import configured_runpod_director, estimate_runpod_director
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
@@ -167,7 +168,7 @@ def image_capabilities():
     provider = (preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock')).lower()
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
-            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'paid_providers':'unavailable'},
+            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
             'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
@@ -919,6 +920,101 @@ def save_plan_revision(chapter_id: int, data: PlanRevisionWrite):
         version = persist_plan_revision(db, chapter, data.plan, data.expected_revision)
         return {'current_revision':version, 'plan':data.plan}
 
+class PaidDirectorCreate(BaseModel):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    expected_revision: int = Field(ge=0)
+    mode: Literal['preserve','abridged'] = 'preserve'
+    max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
+    paid_confirmed: bool = False
+
+def paid_director_quote(db, chapter, mode):
+    novel=require(db,Novel,chapter.novel_id)
+    context=context_for_chapter(db,chapter)
+    try:
+        director,pricing=configured_runpod_director()
+        if mode == 'abridged':
+            from ..providers.director import OfflineDirector
+            abridge_plan(OfflineDirector().analyze(chapter.id,chapter.text,novel.style,context))
+        quote,batches=estimate_runpod_director(chapter.id,chapter.text,novel.style,context,director,pricing)
+    except ValueError as exc:
+        raise HTTPException(400, 'Check the RunPod Director configuration, rates, chapter length and selected analysis mode.') from exc
+    quote['estimate_token']=hashlib.sha256(f"{quote['estimate_token']}:{chapter.plan_revision}:{mode}".encode()).hexdigest()
+    quote['plan_revision']=chapter.plan_revision
+    quote['monthly_reserved_micros']=monthly_reserved(db)
+    return quote,(director,batches,chapter.text,novel.style,context)
+
+@app.get('/api/chapters/{chapter_id}/paid-analysis/estimate')
+def paid_analysis_estimate(chapter_id: int, mode: Literal['preserve','abridged']='preserve'):
+    with Session() as db:
+        return paid_director_quote(db,require(db,Chapter,chapter_id),mode)[0]
+
+def paid_director_result(attempt):
+    return {'token':attempt.token,'chapter_id':attempt.chapter_id,'status':attempt.status,
+            'estimate_micros':attempt.estimate_micros,'plan_revision':attempt.plan_revision}
+
+@app.get('/api/chapters/{chapter_id}/paid-analysis')
+def recent_paid_analyses(chapter_id: int):
+    with Session() as db:
+        require(db,Chapter,chapter_id)
+        attempts=db.scalars(select(PaidDirectorAttempt).where(PaidDirectorAttempt.chapter_id==chapter_id)
+            .order_by(PaidDirectorAttempt.created_at.desc(),PaidDirectorAttempt.token.desc()).limit(20))
+        return [paid_director_result(attempt) for attempt in attempts]
+
+@app.get('/api/paid-analyses/{token}')
+def paid_analysis_status(token: UUID):
+    with Session() as db:
+        attempt=db.get(PaidDirectorAttempt,str(token))
+        if not attempt: raise HTTPException(404,'Analysis request not found')
+        return paid_director_result(attempt)
+
+@app.post('/api/chapters/{chapter_id}/paid-analysis')
+def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    token=str(idempotency_key)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        existing=db.get(PaidDirectorAttempt,token)
+        if existing:
+            if existing.chapter_id!=chapter_id or existing.estimate_token!=data.estimate_token:
+                raise HTTPException(409,'This recovery key belongs to a different analysis')
+            return paid_director_result(existing)
+        if not paid_generation_enabled(): raise HTTPException(403,'Paid generation is disabled in backend configuration')
+        if not data.paid_confirmed: raise HTTPException(400,'Confirm paid analysis after reviewing its estimate')
+        if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400,'Configure the RunPod credential on the backend')
+        chapter=require(db,Chapter,chapter_id)
+        if chapter.plan_revision!=data.expected_revision: raise HTTPException(409,'The plan changed; review a new analysis estimate')
+        quote,(director,batches,source,style,context)=paid_director_quote(db,chapter,data.mode)
+        if quote['estimate_token']!=data.estimate_token: raise HTTPException(409,'Analysis inputs changed; review a new estimate')
+        if dollars_to_micros(data.max_cost)<quote['estimated_micros']: raise HTTPException(400,'Analysis limit is below the estimate')
+        if quote['monthly_reserved_micros']+quote['estimated_micros']>quote['monthly_limit_micros']:
+            raise HTTPException(400,'Monthly reservation limit is too low for this analysis')
+        attempt=PaidDirectorAttempt(token=token,chapter_id=chapter_id,estimate_token=data.estimate_token,
+            estimate_micros=quote['estimated_micros'],plan_revision=data.expected_revision,status='intent')
+        db.add(attempt);db.commit()
+    position=0
+    def authorize(payload):
+        nonlocal position
+        digest=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()).hexdigest()
+        if position>=len(batches) or digest!=batches[position]: raise RuntimeError('Director request differs from the approved analysis')
+        position+=1
+        return True
+    director.authorize=authorize
+    try:
+        with provider_slot('director'):
+            plan=director.analyze(chapter_id,source,style,context)
+        if position!=len(batches): raise RuntimeError('Director did not complete the approved requests')
+        if data.mode=='abridged': plan=abridge_plan(plan)
+        with Session() as db:
+            chapter=require(db,Chapter,chapter_id)
+            persist_plan_revision(db,chapter,plan,data.expected_revision)
+            attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';db.commit()
+            return paid_director_result(attempt)
+    except Exception as exc:
+        logging.warning('Paid Director analysis failed: %s',type(exc).__name__)
+        with Session() as db:
+            attempt=db.get(PaidDirectorAttempt,token)
+            if attempt: attempt.status='uncertain';db.commit()
+        raise HTTPException(502,'Analysis may be billable; check its recovery status and the saved plan before retrying.') from exc
+
 @app.post('/api/chapters/{chapter_id}/analyze')
 def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0)):
     with Session() as db:
@@ -1525,9 +1621,11 @@ def usage():
         linked=select(ProviderAttempt.legacy_reservation_id).where(ProviderAttempt.legacy_reservation_id.is_not(None))
         unknown+=int(db.scalar(select(func.count()).select_from(UsageReservation).where(UsageReservation.id.not_in(linked))) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidDirectorAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros),0)).where(PaidDirectorAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
@@ -1543,7 +1641,8 @@ def cost_capabilities():
     enabled = paid_generation_enabled()
     return {'paid_enabled':enabled, 'providers':[
         {'id':'openai','status':'opted in' if enabled else 'disabled','reason':'Provider spend-limit enforcement can lag; invoices may exceed estimates.', 'source':'https://developers.openai.com/api/docs/guides/spend-limits'},
-        {'id':'runpod','status':'opted in' if enabled else 'disabled','reason':'Startup, idle time and storage may be billed outside episode estimates.', 'source':'https://docs.runpod.io/serverless/pricing'}],
+        {'id':'runpod','status':'opted in' if enabled else 'disabled','reason':'Startup, idle time and storage may be billed outside estimates.', 'source':'https://docs.runpod.io/serverless/pricing'},
+        {'id':'elevenlabs','status':'opted in' if enabled else 'disabled','reason':'Character credits, plans and actual charges may differ from the configured estimate.', 'source':'https://elevenlabs.io/pricing'}],
         'confirmed_costs':'Only trusted provider receipts or invoices can confirm a charge; estimates and reservations are not confirmed costs.'}
 
 @app.get('/api/pricing/planning-rates')

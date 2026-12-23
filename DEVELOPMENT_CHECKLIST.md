@@ -38,10 +38,10 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   using documented contracts, offline simulations and explicit paid opt-in.
   RunPod image jobs now accept approved reference snapshots up to 6 MiB through
   the documented worker image input. Visual consistency and live compatibility
-  remain unverified. A RunPod OpenAI-compatible indexed Director transport has
-  simulated contract tests and configurable bounded cost estimation. It is
-  intentionally unavailable in Settings until analysis approval, reservations
-  and recovery are connected.
+  remain unverified. RunPod indexed Director analysis has configurable cost
+  estimates, explicit approval, durable request recovery, and simulated tests
+  including partial-batch failure. Live compatibility and output quality remain
+  unverified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
@@ -58,14 +58,13 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: connect RunPod Director cost estimation, explicit analysis approval,
-durable submission recovery and UI before enabling its transport. Continue
-other unfinished work without live calls or media rendering. Historical
+Next: continue unfinished continuity, remote animation, media editor, recovery
+and local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: a broad backend run had 635 passed, 31 skipped and
-one configuration-message regression; the regression was corrected and its
-focused suite passed (37 passed, 3 skipped). 78 frontend tests and the frontend
+Latest integration checks: a broad backend run passed 641 tests with 31 skipped
+before the latest RunPod Director changes; subsequent focused Director, ledger,
+migration and backup checks passed. 78 frontend tests and the frontend
 production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

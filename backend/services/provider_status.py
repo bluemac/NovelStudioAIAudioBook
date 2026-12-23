@@ -26,7 +26,12 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
     checks = {}
     try:
         director = configured_director(preferences.get('director'), preferences.get('local_config'))
-        if isinstance(director, LocalChatDirector):
+        from ..providers.runpod_director import RunpodDirector
+        if isinstance(director, RunpodDirector):
+            if not paid_generation_enabled(): checks['director']=result('disabled','Paid Director analysis is disabled in backend configuration.')
+            elif not os.environ.get('RUNPOD_API_KEY'): checks['director']=result('invalid configuration','Set the RunPod credential in backend configuration.')
+            else: checks['director']=result('configured','Paid RunPod Director configured; connectivity and output quality are unverified.')
+        elif isinstance(director, LocalChatDirector):
             checks['director'] = result('configured', 'Local chat endpoint configured; connectivity and model availability have not been checked.')
         elif isinstance(director, OllamaDirector):
             try:

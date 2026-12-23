@@ -312,6 +312,11 @@ def configured_director(provider_override: str | None = None, local_config: dict
     local_config = local_config or {}
     name = (provider_override or os.environ.get('DIRECTOR_PROVIDER', 'mock')).lower()
     if name == 'mock': return OfflineDirector()
+    if name == 'runpod':
+        # Ordinary analysis does not authorize paid calls. The separate paid
+        # analysis endpoint provides its reservation callback explicitly.
+        from ..services.costing.director import configured_runpod_director
+        return configured_runpod_director()[0]
     if name == 'local_chat':
         return LocalChatDirector(local_config.get('local_chat_url') or os.environ.get('LOCAL_CHAT_URL','http://localhost:1234'),local_config.get('local_chat_model') or os.environ.get('LOCAL_CHAT_MODEL',''),float(os.environ.get('LOCAL_CHAT_TIMEOUT_SECONDS','600')))
     if name == 'ollama':

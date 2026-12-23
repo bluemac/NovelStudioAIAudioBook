@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import case, func, or_, select, text
 from ...database.db import Session
-from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt
+from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt
 
 MICROS = Decimal('1000000')
 MAX_MICROS = 1_000_000_000_000
@@ -57,7 +57,8 @@ def monthly_reserved(db) -> int:
     # Preview attempts have no trusted charge receipt, so retain their exposure
     # across month boundaries just like other unresolved paid requests.
     previews = int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros), 0))) or 0)
-    return legacy + extra + previews
+    directors = int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros), 0))) or 0)
+    return legacy + extra + previews + directors
 
 def _reserve_image(db, job, price_micros: int, provider: str):
     if isinstance(price_micros, bool) or not isinstance(price_micros, int) or not 0 <= price_micros <= MAX_MICROS:

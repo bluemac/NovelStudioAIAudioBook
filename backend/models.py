@@ -39,6 +39,16 @@ class PaidVoicePreviewAttempt(Base):
     status: Mapped[str] = mapped_column(String(30), default='intent')
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidDirectorAttempt(Base):
+    __tablename__ = 'paid_director_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    chapter_id: Mapped[int] = mapped_column(ForeignKey('chapters.id'))
+    estimate_token: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    plan_revision: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class Novel(Base):
     __tablename__ = 'novels'
     id: Mapped[int] = mapped_column(primary_key=True)
