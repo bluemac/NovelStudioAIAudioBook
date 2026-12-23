@@ -2,24 +2,35 @@
 export type SourceFidelity = 'matching' | 'different' | 'abridged' | 'unavailable';
 export function compareSourceText(source: string, serializedPlan: string): SourceFidelity {
  try {
-  const plan: unknown = JSON.parse(serializedPlan);
-  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return 'unavailable';
-  const data = plan as {production_mode?:unknown; scenes?:unknown};
-  if (data.production_mode === 'abridged') return 'abridged';
-  if (data.production_mode !== undefined && data.production_mode !== 'preserve') return 'unavailable';
-  if (!Array.isArray(data.scenes) || !data.scenes.length) return 'unavailable';
-  const segments: string[] = [];
-  for (const scene of data.scenes) {
-   if (!scene || typeof scene !== 'object' || !Array.isArray((scene as {segments?:unknown}).segments)) return 'unavailable';
-   for (const segment of (scene as {segments:unknown[]}).segments) {
-    if (!segment || typeof segment !== 'object' || typeof (segment as {text?:unknown}).text !== 'string') return 'unavailable';
-    segments.push((segment as {text:string}).text);
+  const plan: unknown=JSON.parse(serializedPlan);
+  if(!plan||typeof plan!=='object'||Array.isArray(plan))return 'unavailable';
+  const data=plan as {production_mode?:unknown;scenes?:unknown};
+  if(data.production_mode==='abridged')return 'abridged';
+  if(data.production_mode!==undefined&&data.production_mode!=='preserve')return 'unavailable';
+  if(!Array.isArray(data.scenes)||!data.scenes.length)return 'unavailable';
+  const segments:{text:string;kind:string}[]=[];
+  for(const scene of data.scenes){
+   if(!scene||typeof scene!=='object'||!Array.isArray((scene as {segments?:unknown}).segments))return 'unavailable';
+   for(const value of (scene as {segments:unknown[]}).segments){
+    if(!value||typeof value!=='object')return 'unavailable';
+    const item=value as {text?:unknown;kind?:unknown};
+    if(typeof item.text!=='string'||!['narration','dialogue','thought'].includes(String(item.kind)))return 'unavailable';
+    segments.push({text:item.text,kind:item.kind as string});
    }
   }
-  if (!segments.length) return 'unavailable';
-  // The offline Director removes dialogue quote delimiters and scene boundaries
-  // can introduce spaces. No other punctuation or character is ignored.
-  const comparable = (value:string) => value.replace(/[“”"]/gu, '').replace(/\s+/gu, ' ').trim();
-  return comparable(source) === comparable(segments.map(text=>text.trim()).join(' ')) ? 'matching' : 'different';
- } catch { return 'unavailable'; }
+  if(!segments.length)return 'unavailable';
+  const normalize=(value:string)=>value.replace(/\s+/gu,' ').trim();
+  const original=normalize(source);let cursor=0;
+  for(let index=0;index<segments.length;index++){
+   if(index){if(original[cursor]!==' ')return 'different';cursor++}
+   const segment=segments[index],part=normalize(segment.text),opening=original[cursor];
+   const closing=opening==='“'?'”':opening==='"'?'"':null;
+   const omit=(segment.kind==='dialogue'||segment.kind==='thought')&&closing!==null&&!part.startsWith(opening);
+   if(omit)cursor++;
+   if(!original.startsWith(part,cursor))return 'different';
+   cursor+=part.length;
+   if(omit){if(original[cursor]!==closing)return 'different';cursor++}
+  }
+  return cursor===original.length?'matching':'different';
+ }catch{return 'unavailable'}
 }
