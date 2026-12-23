@@ -30,6 +30,15 @@ class CreationReceipt(Base):
     resource_ids: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidVoicePreviewAttempt(Base):
+    __tablename__ = 'paid_voice_preview_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    character_id: Mapped[int] = mapped_column(ForeignKey('characters.id'))
+    estimate_token: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class Novel(Base):
     __tablename__ = 'novels'
     id: Mapped[int] = mapped_column(primary_key=True)

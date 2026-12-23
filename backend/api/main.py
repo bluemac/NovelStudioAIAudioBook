@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 from urllib.parse import urlsplit
@@ -19,8 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select, update, delete, or_, func, text
 from sqlalchemy.exc import IntegrityError
+from pydantic import BaseModel, Field
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
@@ -166,7 +168,7 @@ def image_capabilities():
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'paid_providers':'unavailable'},
-            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes; live compatibility unverified; previews unavailable'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
@@ -1233,6 +1235,116 @@ def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion 
     if emotion != 'neutral': key = hashlib.sha256((key + ':emotion:' + emotion).encode()).hexdigest()
     return content, voice, rate, voice_settings, key
 
+class PaidPreviewCreate(BaseModel):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
+    paid_confirmed: bool = False
+
+def paid_preview_quote(db, character_id):
+    from ..providers.elevenlabs_voice import ElevenLabsSettings
+    character = require(db, Character, character_id)
+    preferences = provider_selections(db)
+    try:
+        settings = configured_voice_settings(character.voice_provider or preferences['voice'], preferences['local_config'])
+        if settings.provider != 'elevenlabs': raise ValueError('Select ElevenLabs for this character first')
+        if not 0.7 <= character.speaking_rate <= 1.2: raise ValueError('ElevenLabs speed must be between 0.7 and 1.2')
+        content = f'I am {character.name}. This is a preview of my voice.'
+        pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
+            micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+        amount = pricing.estimate_segment_micros(content)
+        if character.voice_id not in settings.elevenlabs_voice_map: raise ValueError('Voice mapping is unavailable')
+        monthly_limit = configured_monthly_limit()
+    except ValueError as exc:
+        raise HTTPException(400, 'Check the ElevenLabs voice configuration, mapping, speed and monthly budget.') from exc
+    binding = {'character_id':character.id, 'revision':character.revision, 'content':content,
+        'voice':character.voice_id, 'speed':character.speaking_rate, 'settings':settings.cache_dump(),
+        'monthly_limit':monthly_limit, 'estimate_micros':amount}
+    token = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return {'estimate_token':token, 'estimate_micros':amount, 'monthly_limit_micros':monthly_limit,
+            'monthly_reserved_micros':monthly_reserved(db)}, (content, character.voice_id, character.speaking_rate, settings)
+
+@app.get('/api/characters/{character_id}/paid-voice-preview/estimate')
+def paid_voice_preview_estimate(character_id: int):
+    with Session() as db:
+        return paid_preview_quote(db, character_id)[0]
+
+def paid_preview_result(attempt):
+    return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
+            'estimate_micros':attempt.estimate_micros}
+
+@app.get('/api/characters/{character_id}/paid-voice-previews')
+def recent_paid_voice_previews(character_id: int):
+    with Session() as db:
+        require(db, Character, character_id)
+        attempts = db.scalars(select(PaidVoicePreviewAttempt).where(PaidVoicePreviewAttempt.character_id==character_id)
+            .order_by(PaidVoicePreviewAttempt.created_at.desc(), PaidVoicePreviewAttempt.token.desc()).limit(20))
+        return [paid_preview_result(attempt) for attempt in attempts]
+
+@app.get('/api/paid-voice-previews/{token}')
+def paid_voice_preview_status(token: UUID):
+    with Session() as db:
+        attempt = db.get(PaidVoicePreviewAttempt, str(token))
+        if not attempt: raise HTTPException(404, 'Preview request not found')
+        return paid_preview_result(attempt)
+
+@app.post('/api/characters/{character_id}/paid-voice-preview')
+def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    from ..providers.elevenlabs_voice import ElevenLabsVoiceProvider
+    token = str(idempotency_key)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        existing = db.get(PaidVoicePreviewAttempt, token)
+        if existing:
+            if existing.character_id != character_id or existing.estimate_token != data.estimate_token:
+                raise HTTPException(409, 'This recovery key belongs to a different preview')
+            return paid_preview_result(existing)
+        if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
+        if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
+        if not os.environ.get('ELEVENLABS_API_KEY'): raise HTTPException(400, 'Configure the ElevenLabs credential on the backend')
+        quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id)
+        if data.estimate_token != quote['estimate_token']: raise HTTPException(409, 'Voice settings changed; review a new estimate')
+        if dollars_to_micros(data.max_cost) < quote['estimate_micros']: raise HTTPException(400, 'Preview limit is below the estimate')
+        if quote['monthly_reserved_micros'] + quote['estimate_micros'] > quote['monthly_limit_micros']:
+            raise HTTPException(400, 'Monthly reservation limit is too low for this preview')
+        attempt = PaidVoicePreviewAttempt(token=token, character_id=character_id, estimate_token=quote['estimate_token'],
+            estimate_micros=quote['estimate_micros'], status='intent')
+        db.add(attempt); db.commit()
+    folder = ROOT / 'cache'
+    temporary = None
+    try:
+        if folder.is_symlink(): raise RuntimeError('Preview storage is unavailable')
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / ('paid-preview-' + token + '.wav')
+        if target.exists() or target.is_symlink(): raise RuntimeError('Preview storage already exists')
+        with tempfile.NamedTemporaryFile(dir=folder, prefix='.paid-preview-', suffix='.wav', delete=False) as handle:
+            temporary = Path(handle.name)
+        with provider_slot('voice'):
+            ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(
+                content, voice, temporary, 'neutral', speed, lambda:None)
+        # An atomic hard link cannot overwrite a concurrent file or symlink.
+        os.link(temporary, target)
+        temporary.unlink(); temporary = None
+        with Session() as db:
+            attempt=db.get(PaidVoicePreviewAttempt,token); attempt.status='completed'; db.commit()
+            return paid_preview_result(attempt)
+    except Exception as exc:
+        logging.warning('Paid voice preview failed: %s',type(exc).__name__)
+        with Session() as db:
+            attempt=db.get(PaidVoicePreviewAttempt,token)
+            if attempt: attempt.status='uncertain'; db.commit()
+        raise HTTPException(502, 'Preview outcome may be billable; check its recovery status before retrying.') from exc
+    finally:
+        if temporary: temporary.unlink(missing_ok=True)
+
+@app.get('/api/paid-voice-previews/{token}/audio')
+def paid_voice_preview_audio(token: UUID):
+    with Session() as db:
+        attempt=db.get(PaidVoicePreviewAttempt,str(token))
+        if not attempt or attempt.status != 'completed': raise HTTPException(404, 'Completed preview not found')
+    folder=ROOT/'cache'; path=folder/('paid-preview-'+str(token)+'.wav')
+    if folder.is_symlink() or path.is_symlink() or not path.is_file(): raise HTTPException(404, 'Preview audio is unavailable')
+    return FileResponse(path, media_type='audio/wav', filename='voice-preview.wav', content_disposition_type='inline')
+
 @app.get('/api/characters/{character_id}/voice-preview')
 def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
@@ -1412,8 +1524,10 @@ def usage():
         unknown=int(db.scalar(select(func.count()).select_from(ProviderAttempt).where(ProviderAttempt.confirmed_micros.is_(None))) or 0)
         linked=select(ProviderAttempt.legacy_reservation_id).where(ProviderAttempt.legacy_reservation_id.is_not(None))
         unknown+=int(db.scalar(select(func.count()).select_from(UsageReservation).where(UsageReservation.id.not_in(linked))) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,

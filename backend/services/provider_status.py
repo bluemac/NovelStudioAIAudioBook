@@ -89,7 +89,7 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
         elif not os.environ.get('ELEVENLABS_API_KEY'):
             checks['voice'] = result('invalid configuration', 'Set the ElevenLabs credential in backend configuration.')
         else:
-            checks['voice'] = result('configured', 'Paid episode speech is configured but live compatibility is unverified. Paid previews are unavailable.')
+            checks['voice'] = result('configured', 'Paid speech is configured but live compatibility is unverified. Episode and preview generation require separate approval.')
     elif voice_settings:
         checks['voice'] = result('available' if voice else 'unavailable', f'Local speech engine: {voice}.' if voice else 'Install espeak-ng or macOS system speech.')
     render_ready = all(shutil.which(os.environ.get(name, default)) for name, default in [('FFMPEG', 'ffmpeg'), ('FFPROBE', 'ffprobe')])
