@@ -41,7 +41,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   remain unverified. RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. Live compatibility and output quality remain
-  unverified.
+  unverified. A RunPod Hailuo image-to-video transport has offline request,
+  polling and download tests, but remains unavailable until episode budget,
+  animation allocation, asset recovery and UI are connected.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
@@ -58,8 +60,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: continue unfinished continuity, remote animation, media editor, recovery
-and local usability work without live calls or media rendering. Historical
+Next: connect RunPod video allocation and cost approval to episode generation,
+including durable attempts, actual-cost receipts when available and recovery.
+Continue unfinished work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
 Latest integration checks: a broad backend run passed 641 tests with 31 skipped

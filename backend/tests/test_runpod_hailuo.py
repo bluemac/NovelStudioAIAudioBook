@@ -1,0 +1,70 @@
+"""Synthetic RunPod Hailuo contracts; no live provider or FFmpeg execution."""
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+
+from backend.providers.video.runpod_hailuo import RunpodHailuoProvider, safe_video_url
+
+
+def source(path):
+    Image.new('RGB',(320,320),'blue').save(path,format='PNG')
+    return path
+
+
+def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monkeypatch,tmp_path):
+    from backend.providers.video import runpod_hailuo as module
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True)
+    monkeypatch.setenv('RUNPOD_API_KEY','fixture-key')
+    monkeypatch.setattr(module,'probe_video',lambda path,duration:None)
+    original=httpx.Client;calls=[];submitted=[];responses=[];approved=[]
+    def handler(request):
+        calls.append(request)
+        if request.url.path.endswith('/run'):
+            payload=json.loads(request.content)['input'];assert payload['duration']==6
+            assert base64.b64decode(payload['image']).startswith(b'\x89PNG')
+            return httpx.Response(200,json={'id':'remote-123'})
+        if '/status/' in request.url.path:
+            return httpx.Response(200,json={'status':'COMPLETED','output':{'result':'https://video.runpod.ai/test/out.mp4?sig=private','cost':0.19}})
+        assert request.url.host=='video.runpod.ai' and 'authorization' not in request.headers
+        return httpx.Response(200,content=b'\x00\x00\x00\x18ftyp'+b'synthetic')
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    output=tmp_path/'out.mp4'
+    RunpodHailuoProvider().generate(source(tmp_path/'source.png'),'A dragon moves',6,output,lambda:None,
+        authorize=lambda:approved.append(True) or True,on_submitted=submitted.append,on_response=responses.append)
+    assert output.read_bytes()[4:8]==b'ftyp' and submitted==['remote-123'] and approved==[True]
+    assert responses==[{'cost':0.19}] and len(calls)==3
+
+
+def test_video_resume_only_polls_and_rejects_unsafe_url(monkeypatch,tmp_path):
+    from backend.providers.video import runpod_hailuo as module
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True);monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    original=httpx.Client;calls=[];responses=[]
+    def handler(request):
+        calls.append(request)
+        assert request.method=='GET' and '/status/' in request.url.path
+        return httpx.Response(200,json={'status':'COMPLETED','output':{'result':'http://127.0.0.1/secret','cost':0.2}})
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    with pytest.raises(RuntimeError,match='unsupported video location'):
+        RunpodHailuoProvider().generate(tmp_path/'unused.png','motion',6,tmp_path/'out.mp4',lambda:None,remote_id='remote-1',on_response=responses.append)
+    assert len(calls)==1 and responses==[{'cost':0.2}]
+    assert not safe_video_url('https://video.runpod.ai.evil.example/out.mp4')
+    assert not safe_video_url('https://video.runpod.ai:444/out.mp4')
+
+
+def test_video_does_not_submit_without_approval_or_retry_timeout(monkeypatch,tmp_path):
+    from backend.providers.video import runpod_hailuo as module
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True);monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    original=httpx.Client;calls=[]
+    def handler(request):calls.append(request);raise httpx.ReadTimeout('fixture',request=request)
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    image=source(tmp_path/'source.png');provider=RunpodHailuoProvider()
+    with pytest.raises(RuntimeError,match='not authorized'):
+        provider.generate(image,'motion',6,tmp_path/'out.mp4',lambda:None,authorize=lambda:False,on_submitted=lambda x:None,on_response=lambda x:None)
+    assert not calls
+    with pytest.raises(httpx.ReadTimeout):
+        provider.generate(image,'motion',6,tmp_path/'out.mp4',lambda:None,authorize=lambda:True,on_submitted=lambda x:None,on_response=lambda x:None)
+    assert len(calls)==1
