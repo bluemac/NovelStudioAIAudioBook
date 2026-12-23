@@ -19,6 +19,8 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   let changed;
   const tree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock'});
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
+  const invalid={scenes:[{...plan.scenes[0],characters:'not an array'}]};
+  assert.equal(Editor({value:JSON.stringify(invalid),onChange:()=>{},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock'}),null);
   const nodes=walk(tree);
   assert.ok(nodes.some(node=>node.props.role==='status'&&JSON.stringify(node.props.children).includes('AI-assigned')));
   nodes.find(node=>node.type==='button'&&node.props.children==='Confirm speaker reviewed').props.onClick();
@@ -27,5 +29,9 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   nodes.find(node=>node.props.id==='segment-subtitle-0-0').props.onChange({target:{value:'Run quickly.'}});
   assert.equal(changed.scenes[0].segments[0].subtitle_text,'Run quickly.');
   assert.equal(changed.scenes[0].segments[0].text,'Run.');
+  nodes.find(node=>node.props.id==='scene-characters-0').props.onChange({target:{value:'Rowan\nMira'}});
+  assert.deepEqual(changed.scenes[0].characters,['Rowan','Mira']);
+  nodes.find(node=>node.props.id==='scene-location-0').props.onChange({target:{value:'North gate'}});
+  assert.equal(changed.scenes[0].location,'North gate');
  } finally {rmSync(target,{force:true})}
 });

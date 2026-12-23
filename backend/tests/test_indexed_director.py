@@ -288,3 +288,41 @@ def test_model_inferred_speaker_is_marked_for_review(monkeypatch):
     assert round_trip.scenes[0].segments[1].speaker_needs_review is True
     explicit = director.analyze(1, 'Rowan said, “Run!”', 'fantasy')
     assert explicit.scenes[0].segments[1].speaker_needs_review is False
+
+
+def test_indexed_director_tracks_scene_local_silent_characters_without_inventing_names(monkeypatch):
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes': [{'index': scene['index'], 'description':'Scene', 'visual_prompt':'Sky',
+            'characters':['Mira', 'Rowan', 'Imaginary', 'Narrator', 'she']} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    director = OllamaDirector('http://localhost:11434', 'test', mode='indexed')
+    plan = director.analyze(1, 'Mira watched the gate.\n\nRowan climbed the wall.', 'fantasy')
+    assert plan.scenes[0].characters == ['Mira']
+    assert plan.scenes[1].characters == ['Rowan']
+    assert plan.scenes[0].segments[0].text == 'Mira watched the gate.'
+
+
+def test_scene_character_annotations_reject_excessive_or_oversized_names():
+    from backend.providers.director import IndexedAnnotations
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        IndexedAnnotations.model_validate({'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky','characters':['X'*201]}]})
+    with pytest.raises(ValidationError):
+        IndexedAnnotations.model_validate({'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky','characters':['Mira']*51}]})
+
+
+def test_indexed_silent_character_reaches_persisted_novel_library(client, monkeypatch):
+    from backend.api import main
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes':[{'index':scene['index'],'description':'A gate','visual_prompt':'A gate',
+                                        'characters':['Mira','Invented']} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    monkeypatch.setattr(main, 'configured_director', lambda *args: OllamaDirector('http://localhost:11434','fixture',mode='indexed'))
+    novel = client.post('/api/novels',json={'title':'Silent character fixture'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'Mira watched the gate.'}).json()
+    response = client.post(f"/api/chapters/{chapter['id']}/analyze")
+    assert response.status_code == 200, response.text
+    assert response.json()['scenes'][0]['characters'] == ['Mira']
+    assert [item['name'] for item in client.get(f"/api/novels/{novel['id']}/characters").json()] == ['Mira']
