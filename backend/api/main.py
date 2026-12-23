@@ -1287,7 +1287,7 @@ def generation_image_count(plan, regenerated: set[int] | None = None):
     return len({(scene.visual_prompt, scene.reference_item_id) for index, scene in enumerate(plan.scenes)
                 if index not in regenerated and scene.image_asset_id is None}) + len(regenerated)
 
-def estimate_for_chapter(db, chapter, preferences=None):
+def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
     if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
     try:
         preferences = preferences if preferences is not None else provider_selections(db)
@@ -1295,13 +1295,18 @@ def estimate_for_chapter(db, chapter, preferences=None):
         plan = Plan.model_validate_json(chapter.plan)
         if settings.provider in ('openai', 'runpod') and any(not scene.visual_prompt.strip() or len(scene.visual_prompt) > 8000 for scene in plan.scenes):
             raise ValueError('Paid image prompts must contain 1 to 8000 characters')
-        count = generation_image_count(plan)
+        regenerated = set(regenerated or ())
+        if any(index < 0 or index >= len(plan.scenes) for index in regenerated):
+            raise ValueError('A regenerated scene is not in the saved plan')
+        count = generation_image_count(plan, regenerated)
         total = count * settings.price_micros
         month_limit = configured_monthly_limit() if settings.provider in ('openai', 'runpod') else None
     except ValueError as exc:
         raise HTTPException(400, 'Invalid image configuration or production plan; check the provider settings and saved plan.') from exc
     require_manageable_plan(plan)
     digest = hashlib.sha256((str(chapter.id) + ':' + plan.model_dump_json() + ':' + settings.model_dump_json() + ':' + str(month_limit)).encode()).hexdigest()
+    if regenerated:
+        digest = hashlib.sha256((digest + ':regenerate:' + ','.join(map(str, sorted(regenerated)))).encode()).hexdigest()
     # Prior unresolved paid exposure remains relevant even while the selected
     # image provider is local and no monthly limit is configured for this job.
     current = monthly_reserved(db)
@@ -1345,9 +1350,19 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
 @app.get('/api/chapters/{chapter_id}/estimate')
 def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=None, ge=0, le=10000000),
                      video_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
-                     sound_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False)):
+                     sound_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
+                     regenerate_image_scene_ids: list[UUID] | None = Query(default=None)):
     with Session() as db:
-        settings, plan, result = estimate_for_chapter(db, require(db, Chapter, chapter_id))
+        chapter = require(db, Chapter, chapter_id)
+        if regenerate_image_scene_ids and len(regenerate_image_scene_ids) > 100:
+            raise HTTPException(400, 'Select at most 100 scenes for image regeneration')
+        settings, plan, result = estimate_for_chapter(db, chapter)
+        if regenerate_image_scene_ids:
+            scene_by_id = {scene.timeline_id: index for index, scene in enumerate(plan.scenes)}
+            if any(scene_id not in scene_by_id for scene_id in regenerate_image_scene_ids):
+                raise HTTPException(400, 'An image regeneration scene is not in the saved plan')
+            regenerated = {scene_by_id[scene_id] for scene_id in regenerate_image_scene_ids}
+            settings, plan, result = estimate_for_chapter(db, chapter, regenerated=regenerated)
         planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
                                   video_seconds=video_seconds,sound_seconds=sound_seconds)
         image=planned['category_estimates']['image']
@@ -1477,7 +1492,7 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     if any(plan.scenes[index].parallax_mask_asset_id is not None for index in regenerated):
         raise HTTPException(400, 'Remove the parallax mask before regenerating its source illustration')
     if settings.provider in ('openai', 'runpod') and regenerated:
-        raise HTTPException(403, 'Paid image regeneration is unavailable')
+        settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
     # Fresh variations have job-specific seeds and cannot be cached before the job exists.
     # For ordinary images, count only cache misses; the worker reserves each actual
     # attempt again, so deleting a cache entry after queueing cannot bypass the limit.

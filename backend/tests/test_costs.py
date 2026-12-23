@@ -316,3 +316,31 @@ def test_paid_runpod_job_requires_opt_in_confirmation_and_fresh_estimate(client,
     assert receipt.status_code == 200 and receipt.json()['resource_ids'] == [queued.json()['id']]
     assert client.post(f"/api/jobs/{queued.json()['id']}/cancel").status_code == 200
     assert client.post(path+'/jobs',headers=headers,json=body).json()['id'] == queued.json()['id']
+
+
+def test_paid_regeneration_requires_estimate_for_exact_selection(client, monkeypatch):
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    monkeypatch.setenv('IMAGE_PROVIDER', 'runpod')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID', 'fixture-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT', 'fixture.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD', '0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '5')
+    novel = client.post('/api/novels', json={'title':'Regeneration fixture'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One','number':1,'text':'A tower.\n\nA tower.'}).json()
+    path = f"/api/chapters/{chapter['id']}"
+    plan = client.post(path+'/analyze').json()
+    scene_id = plan['scenes'][0]['timeline_id']
+    initial = client.get(path+'/estimate').json()
+    selected = client.get(path+'/estimate', params={'regenerate_image_scene_ids':scene_id}).json()
+    assert selected['estimate_token'] != initial['estimate_token']
+    assert initial['image_count'] == 1
+    assert selected['image_count'] == 2
+    headers = {'Idempotency-Key':str(uuid4())}
+    body = {'max_cost':'0.10','paid_confirmed':True,'approved_estimate_token':initial['estimate_token'],
+            'regenerate_image_scene_ids':[scene_id]}
+    assert client.post(path+'/jobs',headers=headers,json=body).status_code == 400
+    body['approved_estimate_token'] = selected['estimate_token']
+    response = client.post(path+'/jobs',headers=headers,json=body)
+    assert response.status_code == 202, response.text
+    assert client.post(f"/api/jobs/{response.json()['id']}/cancel").status_code == 200
+    assert client.get(path+'/estimate',params={'regenerate_image_scene_ids':str(uuid4())}).status_code == 400

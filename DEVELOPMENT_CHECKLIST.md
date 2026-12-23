@@ -23,7 +23,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   per-job confirmation. Keyed episode creation and browser recovery prevent
   resubmission of an uncertain paid request in the same browser. Reservation
   limits do not guarantee invoices; paid image adapters remain live-unverified.
-  Other paid categories, cross-tab recovery, and broader recovery remain incomplete.
+  Paid image regeneration now binds the selected scenes to its estimate; other
+  paid categories, cross-tab recovery, and broader recovery remain incomplete.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
