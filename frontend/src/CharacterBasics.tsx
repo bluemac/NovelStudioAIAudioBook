@@ -10,7 +10,7 @@ function validCharacter(value:unknown):value is CharacterBasicsData {
  return typeof item.id==='number'&&Number.isSafeInteger(item.id)&&item.id>0
   &&typeof item.revision==='number'&&Number.isSafeInteger(item.revision)&&item.revision>=0
   &&typeof item.name==='string'&&typeof item.voice_id==='string'&&typeof item.description==='string'
-  &&(item.voice_provider===null||['system','piper','local_http'].includes(String(item.voice_provider)))
+  &&(item.voice_provider===null||['system','piper','local_http','elevenlabs'].includes(String(item.voice_provider)))
   &&typeof item.speaking_rate==='number'&&Number.isFinite(item.speaking_rate)&&item.speaking_rate>=.65&&item.speaking_rate<=1.5;
 }
 
@@ -48,6 +48,7 @@ export default function CharacterBasics({character,voices,onChanged}:{character:
   <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option><option value="elevenlabs">ElevenLabs (paid)</option></select>
   <label htmlFor={`voice-${character.id}`}>OFFLINE VOICE</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
   <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED (0.65–1.5×)</label><input id={`rate-${character.id}`} type="number" min="0.65" max="1.5" step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
+  {draft.voice_provider==='elevenlabs'&&<p className="hint">ElevenLabs episode speech requires a speed from 0.7 to 1.2.</p>}
   {!rateValid&&<p role="alert">Choose a speaking speed between 0.65 and 1.5.</p>}
   <label htmlFor={`description-${character.id}`}>DESCRIPTION</label><textarea id={`description-${character.id}`} value={draft.description} disabled={busy} readOnly={conflict} onChange={e=>setDraft({...draft,description:e.target.value})}/>
   <button type="button" disabled={busy||conflict||!rateValid||!validCharacter(draft)} onClick={save}>Save character</button>

@@ -27,7 +27,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   ElevenLabs episode speech now has backend configuration, UI selection,
   combined cost review and per-segment durable reservations. Simulated worker
   tests cover successful responses and uncertain submissions without a repeat
-  request. Paid voice previews remain unavailable; no real provider
+  request. Character Studio can find a matching previously rendered voice clip
+  without a new provider call; generating a fresh paid preview remains
+  unavailable. No real provider
   interoperability has been verified. Local voice
   previews now allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
@@ -52,10 +54,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: add an explicitly approved paid voice preview or a practical preview
-from existing episode assets, then continue other unfinished phases without
-live calls or media rendering. Historical strict-cap requirements are
-superseded by the user's latest directive.
+Next: implement an explicitly approved fresh paid voice preview, then continue
+other unfinished phases without live calls or media rendering. Historical
+strict-cap requirements are superseded by the user's latest directive.
 
 Latest integration checks: 613 backend tests passed, 31 skipped; 75 frontend
 tests and the frontend production build passed. Docker Compose configuration
