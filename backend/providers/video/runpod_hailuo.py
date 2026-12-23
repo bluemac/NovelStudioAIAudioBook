@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ from ...services.costing.budget import paid_generation_enabled
 from ...jobs.retry import safe_read
 
 ENDPOINT='minimax-hailuo-2-3-fast'
+# HTTPX logs full request URLs at INFO, including signed download query strings.
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 
 def safe_video_url(value: str) -> bool:
@@ -100,9 +103,15 @@ class RunpodHailuoProvider:
                                 chunks.append(chunk)
                         data=b''.join(chunks)
                         if len(data)<12 or data[4:8]!=b'ftyp':raise RuntimeError('RunPod returned an invalid MP4')
-                        output.write_bytes(data)
-                        try:probe_video(output,duration);check_cancel()
-                        except BaseException:output.unlink(missing_ok=True);raise
+                        # Never overwrite an existing file or follow an output symlink.
+                        created=False
+                        try:
+                            with output.open('xb') as destination:
+                                created=True;destination.write(data)
+                            probe_video(output,duration);check_cancel()
+                        except BaseException:
+                            if created:output.unlink(missing_ok=True)
+                            raise
                         return
                     if state in ('FAILED','CANCELLED','TIMED_OUT'):
                         completed=True;raise RuntimeError(f'RunPod video job ended with status {state}')

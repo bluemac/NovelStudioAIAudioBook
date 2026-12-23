@@ -62,6 +62,7 @@ from ..services.imports import read_chapter, read_epub_preview, read_text_previe
 from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
 from ..services.costing.voice import paid_voice_quote_for_chapter
 from ..services.costing.director import configured_runpod_director, estimate_runpod_director
+from ..services.costing.video import estimate_hailuo
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
@@ -126,7 +127,7 @@ def require(db, cls, id):
 @app.get('/api/health')
 def health():
     with Session() as db: preferences = provider_selections(db)
-    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled', 'video':'local FFmpeg', 'sound':'local procedural and uploaded audio'}}
+    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled', 'video':preferences['video'] or os.environ.get('VIDEO_PROVIDER', 'none'), 'sound':'local procedural and uploaded audio'}}
 @app.get('/api/providers/status')
 def check_provider_status():
     with Session() as db: preferences = provider_selections(db)
@@ -1540,7 +1541,7 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
     return settings, plan, {'provider':settings.provider, 'plan_revision':chapter.plan_revision, 'image_count':count, 'image_unit_micros':settings.price_micros,
         'estimated_max_micros':total, 'monthly_limit_micros':month_limit, 'monthly_reserved_micros':current,
         'paid_required':paid_required, 'voice_estimated_micros':voice_quote['estimated_micros'],
-        'voice_segment_count':len(voice_quote['segments']), 'estimated_paid_total_micros':total + voice_quote['estimated_micros'],
+        'voice_segment_count':len(voice_quote['segments']), 'video_estimated_micros':0, 'estimated_paid_total_micros':total + voice_quote['estimated_micros'],
         'category_estimates': {
             'language_model': {'estimated_micros': None, 'status': 'not estimated'},
             'voice': {'estimated_micros': voice_quote['estimated_micros'] if voice_quote['segments'] else None, 'status': 'configured estimate' if voice_quote['segments'] else 'not estimated'},
@@ -1550,6 +1551,16 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
         'total_estimate_complete': False,
         'confirmed_actual_micros':None, 'estimate_token':digest,
         'note':'Configured image and paid voice estimates do not include every category or infrastructure costs; confirmed charges are unavailable.'}
+
+def include_paid_video_estimate(result, allocation):
+    """Bind the approved video allocation into the combined episode quote."""
+    if not allocation['allocations']: raise HTTPException(400, 'No RunPod animation fits the selected limits')
+    result['video_estimated_micros']=allocation['estimated_cost_micros']
+    result['estimated_paid_total_micros']+=allocation['estimated_cost_micros']
+    result['paid_required']=True
+    result['monthly_limit_micros']=configured_monthly_limit()
+    result['estimate_token']=hashlib.sha256((result['estimate_token']+':video:'+allocation['estimate_token']).encode()).hexdigest()
+    return result
 
 @app.get('/api/video/capabilities')
 def get_video_capabilities():
@@ -1570,7 +1581,12 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
         preferences = provider_selections(db)
         try: video_settings = configured_local_video(preferences['video'], preferences['local_config'])
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
-        if video_settings and data.mode != 'economy':
+        if video_settings and video_settings.provider == 'runpod_hailuo' and data.mode != 'economy':
+            if data.price_per_second_micros: raise HTTPException(400, 'RunPod clip prices come from backend configuration')
+            result=estimate_hailuo(plan,chapter.id,chapter.plan_revision,data.mode,data.max_seconds,data.max_cost_micros,video_settings)
+            result['generation_available']=paid_generation_enabled() and bool(os.environ.get('RUNPOD_API_KEY'))
+            result['note']='Configured RunPod clip estimates; provider charges and infrastructure can differ. Actual speech timing may cause a still-image fallback.'
+        elif video_settings and data.mode != 'economy':
             result['estimate_token'] = hashlib.sha256((result['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
             result['generation_available'] = True
             result['note'] = 'Local service configured, not verified. Costs entered here are estimates; only a trusted non-billable local service is supported.'
@@ -1580,7 +1596,10 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
 def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=None, ge=0, le=10000000),
                      video_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
                      sound_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
-                     regenerate_image_scene_ids: list[UUID] | None = Query(default=None)):
+                     regenerate_image_scene_ids: list[UUID] | None = Query(default=None),
+                     animation_mode: Literal['economy','cinematic','full']='economy',
+                     max_animated_seconds: float = Query(default=0, ge=0, le=3600, allow_inf_nan=False),
+                     max_animation_cost_micros: int = Query(default=0, ge=0, le=1000000000000)):
     with Session() as db:
         chapter = require(db, Chapter, chapter_id)
         if regenerate_image_scene_ids and len(regenerate_image_scene_ids) > 100:
@@ -1592,6 +1611,13 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
                 raise HTTPException(400, 'An image regeneration scene is not in the saved plan')
             regenerated = {scene_by_id[scene_id] for scene_id in regenerate_image_scene_ids}
             settings, plan, result = estimate_for_chapter(db, chapter, regenerated=regenerated)
+        if animation_mode != 'economy':
+            preferences=provider_selections(db)
+            try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
+            except ValueError as exc: raise HTTPException(400,'Invalid animation provider settings.') from exc
+            if video_settings and video_settings.provider=='runpod_hailuo':
+                allocation=estimate_hailuo(plan,chapter.id,chapter.plan_revision,animation_mode,max_animated_seconds,max_animation_cost_micros,video_settings)
+                include_paid_video_estimate(result,allocation)
         planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
                                   video_seconds=video_seconds,sound_seconds=sound_seconds)
         image=planned['category_estimates']['image']
@@ -1600,6 +1626,9 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
         voice=planned['category_estimates']['voice']
         if voice['estimated_micros'] is None and result['voice_segment_count']:
             voice.update(estimated_micros=result['voice_estimated_micros'],status='configured paid voice estimate')
+        video=planned['category_estimates']['video']
+        if video['estimated_micros'] is None and result['video_estimated_micros']:
+            video.update(estimated_micros=result['video_estimated_micros'],status='configured paid video estimate')
         known=[item['estimated_micros'] for item in planned['category_estimates'].values() if item['estimated_micros'] is not None]
         planned['partial_planning_total_micros']=sum(known)
         planned['total_estimate_complete']=len(known)==len(planned['category_estimates'])
@@ -1683,9 +1712,16 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
         if not video_settings: raise HTTPException(403, 'Generative animation is unavailable; configure a local animation service or select Economy mode')
         if data.expected_plan_revision is None: raise HTTPException(400, 'An animation job requires a saved plan revision')
-        request = AnimationEstimateRequest(mode=data.animation_mode, max_seconds=data.max_animated_seconds, expected_plan_revision=data.expected_plan_revision)
-        allocation = estimate_animation(Plan.model_validate_json(chapter.plan), chapter.id, chapter.plan_revision, request)
-        token = hashlib.sha256((allocation['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
+        if video_settings.provider == 'runpod_hailuo':
+            if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400, 'Configure the RunPod credential on the backend')
+            if data.resolution == 'preview': raise HTTPException(400, 'Preview resolution does not use paid animation; select Economy or a final resolution')
+            allocation=estimate_hailuo(Plan.model_validate_json(chapter.plan),chapter.id,chapter.plan_revision,data.animation_mode,
+                data.max_animated_seconds,data.max_animation_cost_micros,video_settings)
+            token=allocation['estimate_token']
+        else:
+            request = AnimationEstimateRequest(mode=data.animation_mode, max_seconds=data.max_animated_seconds, expected_plan_revision=data.expected_plan_revision)
+            allocation = estimate_animation(Plan.model_validate_json(chapter.plan), chapter.id, chapter.plan_revision, request)
+            token = hashlib.sha256((allocation['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
         if data.expected_plan_revision != chapter.plan_revision or data.animation_estimate_token != token:
             raise HTTPException(409, 'Review and approve the current local animation allocation before generation')
         if not allocation['allocations']: raise HTTPException(400, 'No animation was allocated under the approved limit')
@@ -1730,6 +1766,10 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         raise HTTPException(400, 'Remove the parallax mask before regenerating its source illustration')
     if estimate['paid_required'] and regenerated:
         settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
+    elif regenerated and animation_snapshot and video_settings.provider == 'runpod_hailuo':
+        settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
+    if animation_snapshot and video_settings.provider == 'runpod_hailuo':
+        include_paid_video_estimate(estimate,allocation)
     # Fresh variations have job-specific seeds and cannot be cached before the job exists.
     # For ordinary images, count only cache misses; the worker reserves each actual
     # attempt again, so deleting a cache entry after queueing cannot bypass the limit.
@@ -1871,6 +1911,11 @@ def start_batch(novel_id: int, data: BatchJobCreate):
         except ValueError as exc: raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
         if settings.provider in ('openai', 'runpod'):
             raise HTTPException(403, 'Batch paid generation is unavailable')
+        if data.animation_mode != 'economy':
+            try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
+            except ValueError as exc: raise HTTPException(400,'Invalid animation provider settings.') from exc
+            if video_settings and video_settings.provider=='runpod_hailuo':
+                raise HTTPException(403,'Batch paid generation is unavailable; approve each episode separately')
         pending = []
         try:
             for chapter_id in data.chapter_ids:

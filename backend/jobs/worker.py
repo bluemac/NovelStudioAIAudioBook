@@ -565,7 +565,9 @@ def produce_with_inputs(job_id, input_dir):
             digest = hashlib.sha256(json.dumps(video_identity,sort_keys=True).encode()).hexdigest()
             animation_path = cache / ('video-' + digest + '.mp4')
             marker = cache / ('video-' + digest + '.pending')
-            temp_video = cache / ('video-' + digest + '.tmp.mp4')
+            temp_video = (folder if paid_video else cache) / ('video-' + digest + '.tmp.mp4')
+            if paid_video and (temp_video.exists() or temp_video.is_symlink()):
+                raise RuntimeError('A previous temporary animation file needs review before retrying')
             try:
                 if animation_path.exists() or animation_path.is_symlink():
                     ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)

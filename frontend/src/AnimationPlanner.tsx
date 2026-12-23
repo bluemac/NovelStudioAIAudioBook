@@ -18,10 +18,11 @@ function validEstimate(value:unknown,revision:number,mode:string,maxSeconds:numb
  }
  return Number.isSafeInteger(sumCost)&&sumCost===result.estimated_cost_micros&&sumCost<=maxCost&&Math.abs(sumSeconds-result.estimated_seconds)<0.000001&&sumSeconds<=maxSeconds+0.000001&&(mode!=='economy'||result.allocations.length===0);
 }
-export default function AnimationPlanner({chapterId, revision, dirty, onApprove}: {chapterId:number;revision:number;dirty:boolean;onApprove:(approval:{mode:'cinematic'|'full';seconds:number;token:string}|null)=>void}) {
+export default function AnimationPlanner({chapterId, revision, dirty, provider, onApprove}: {chapterId:number;revision:number;dirty:boolean;provider:string;onApprove:(approval:{mode:'cinematic'|'full';seconds:number;budgetMicros:number;token:string}|null)=>void}) {
   const [mode,setMode]=useState<'economy'|'cinematic'|'full'>('cinematic');
   const [seconds,setSeconds]=useState('30'), [budget,setBudget]=useState('0'), [price,setPrice]=useState('0');
   const [result,setResult]=useState<Result|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+  const paid=provider==='runpod_hailuo';
   const validNumber=(value:string,max:number)=>value.trim()!==''&&Number.isFinite(Number(value))&&Number(value)>=0&&Number(value)<=max;
   const inputsValid=validNumber(seconds,3600)&&validNumber(budget,1000000)&&validNumber(price,1000);
   async function calculate() {
@@ -29,21 +30,21 @@ export default function AnimationPlanner({chapterId, revision, dirty, onApprove}
     onApprove(null);setBusy(true);setError('');setResult(null);
     try {
       // This endpoint calculates a preview only and has no side effects.
-      const {response,data}=await timedRead(`/api/chapters/${chapterId}/animation-estimate`,15000,undefined,{headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,max_seconds:Number(seconds),max_cost_micros:Math.round(Number(budget)*1_000_000),price_per_second_micros:Math.round(Number(price)*1_000_000),expected_plan_revision:revision})});
+      const {response,data}=await timedRead(`/api/chapters/${chapterId}/animation-estimate`,15000,undefined,{headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,max_seconds:Number(seconds),max_cost_micros:Math.round(Number(budget)*1_000_000),price_per_second_micros:paid?0:Math.round(Number(price)*1_000_000),expected_plan_revision:revision})});
       const body=data as {detail?:unknown}|null;if(!response.ok)throw new Error(typeof body?.detail==='string'?body.detail:'Could not estimate animation');if(!validEstimate(data,revision,mode,Number(seconds),Math.round(Number(budget)*1_000_000)))throw new Error('Animation estimate response was invalid or out of date. Reload and try again.');setResult(data);
     } catch (e) {setError(e instanceof Error?e.message:String(e))} finally {setBusy(false)}
   }
   return <details className="panel"><summary>Animation allocation preview</summary>
-    <p>Plan against the saved revision. A separately installed and explicitly configured local animation service is required. Lip sync requires a separate configured local service and authorization.</p>
+    <p>{paid?'RunPod uses configured 6- and 10-second clip prices. Provider invoices may exceed estimates; measured scene timing can trigger a still-image fallback.':'Plan against the saved revision. A separately installed and explicitly configured local animation service is required. Lip sync requires a separate configured local service and authorization.'}</p>
     <label htmlFor="animation-mode">PLANNING MODE</label><select id="animation-mode" disabled={busy} value={mode} onChange={e=>{setMode(e.target.value as typeof mode);setResult(null);onApprove(null)}}><option value="economy">Economy</option><option value="cinematic">Cinematic</option><option value="full">Full Animation</option></select>
     <label htmlFor="animation-seconds">MAXIMUM ANIMATED SECONDS</label><input id="animation-seconds" disabled={busy} type="number" min="0" max="3600" step="0.1" value={seconds} onChange={e=>{setSeconds(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>
-    <label htmlFor="animation-budget">HYPOTHETICAL ANIMATION BUDGET (USD)</label><input id="animation-budget" disabled={busy} type="number" min="0" max="1000000" step="0.000001" value={budget} onChange={e=>{setBudget(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>
-    <label htmlFor="animation-price">ASSUMED PRICE PER SECOND (USD)</label><input id="animation-price" disabled={busy} type="number" min="0" max="1000" step="0.000001" value={price} onChange={e=>{setPrice(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>
-    <p>A zero price is an assumption, not a provider quote. Scene lengths are estimates and must be checked against measured speech.</p>
+    <label htmlFor="animation-budget">{paid?'ANIMATION RESERVATION LIMIT':'HYPOTHETICAL ANIMATION BUDGET'} (USD)</label><input id="animation-budget" disabled={busy} type="number" min="0" max="1000000" step="0.000001" value={budget} onChange={e=>{setBudget(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>
+    {!paid&&<div><label htmlFor="animation-price">ASSUMED PRICE PER SECOND (USD)</label><input id="animation-price" disabled={busy} type="number" min="0" max="1000" step="0.000001" value={price} onChange={e=>{setPrice(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/></div>}
+    <p>{paid?'Configured prices are estimates, not confirmed charges.':'A zero price is an assumption, not a provider quote.'} Scene lengths are estimates and must be checked against measured speech.</p>
     <button type="button" disabled={busy||dirty||!inputsValid} onClick={calculate}>Estimate saved plan</button>
     {dirty&&<p>Save your edits before estimating the saved plan.</p>}
     {!inputsValid&&<p role="alert">Enter a valid value for each animation estimate field.</p>}
     {error&&<p className="error">{error}</p>}
-    {result&&!dirty&&<div><p>Revision {result.plan_revision}: {result.estimated_seconds.toFixed(3)} seconds, ${(result.estimated_cost_micros/1_000_000).toFixed(6)} estimated. No confirmed charges.</p>{result.generation_available && mode !== 'economy' && Number(budget)===0 && Number(price)===0 && result.allocations.length>0 && <button type="button" onClick={()=>onApprove({mode,seconds:Number(seconds),token:result.estimate_token})}>Approve local animation allocation</button>}{result.allocations.length ? result.allocations.map(item=><p key={item.scene_id}>Scene {item.scene_index+1}: {item.allocated_seconds.toFixed(3)}s, priority {item.priority}{item.partial?' (partial)':''}</p>):<p>No scenes allocated under these assumptions.</p>}</div>}
+    {result&&!dirty&&<div><p>Revision {result.plan_revision}: {result.estimated_seconds.toFixed(3)} seconds, ${(result.estimated_cost_micros/1_000_000).toFixed(6)} estimated. No confirmed charges.</p>{result.generation_available && mode !== 'economy' && (paid||(Number(budget)===0&&Number(price)===0)) && result.allocations.length>0 && <button type="button" onClick={()=>onApprove({mode,seconds:Number(seconds),budgetMicros:paid?Math.round(Number(budget)*1_000_000):0,token:result.estimate_token})}>{paid?'Approve paid animation allocation':'Approve local animation allocation'}</button>}{result.allocations.length ? result.allocations.map(item=><p key={item.scene_id}>Scene {item.scene_index+1}: {item.allocated_seconds.toFixed(3)}s, priority {item.priority}{item.partial?' (partial)':''}</p>):<p>No scenes allocated under these assumptions.</p>}</div>}
   </details>;
 }

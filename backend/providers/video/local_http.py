@@ -36,6 +36,9 @@ class LocalVideoSettings(BaseModel):
 def configured_local_video(provider_override=None, local_config=None):
     local_config=local_config or {}
     provider = provider_override or os.environ.get('VIDEO_PROVIDER', 'none')
+    if provider == 'runpod_hailuo':
+        from ...services.costing.video import configured_hailuo_video
+        return configured_hailuo_video()
     if provider == 'comfyui_svd':
         from .comfy_svd import configured_comfy_svd
         return configured_comfy_svd(local_config)

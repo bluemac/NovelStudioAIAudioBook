@@ -68,3 +68,17 @@ def test_video_does_not_submit_without_approval_or_retry_timeout(monkeypatch,tmp
     with pytest.raises(httpx.ReadTimeout):
         provider.generate(image,'motion',6,tmp_path/'out.mp4',lambda:None,authorize=lambda:True,on_submitted=lambda x:None,on_response=lambda x:None)
     assert len(calls)==1
+
+
+def test_video_never_overwrites_an_existing_output(monkeypatch,tmp_path):
+    from backend.providers.video import runpod_hailuo as module
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True);monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    original=httpx.Client
+    def handler(request):
+        if '/status/' in request.url.path:return httpx.Response(200,json={'status':'COMPLETED','output':{'result':'https://video.runpod.ai/out.mp4','cost':0.19}})
+        return httpx.Response(200,content=b'\x00\x00\x00\x18ftyp'+b'synthetic')
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    output=tmp_path/'existing.mp4';output.write_bytes(b'keep this file')
+    with pytest.raises(FileExistsError):
+        RunpodHailuoProvider().generate(tmp_path/'unused.png','motion',6,output,lambda:None,remote_id='remote-1',on_response=lambda _:None)
+    assert output.read_bytes()==b'keep this file'

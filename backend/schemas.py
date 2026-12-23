@@ -253,7 +253,7 @@ class ProviderPreferencesWrite(BaseModel):
     director: Literal['mock', 'ollama', 'local_chat', 'runpod'] | None = None
     voice: Literal['system', 'local_http', 'piper', 'elevenlabs'] | None = None
     image: Literal['mock', 'comfyui', 'openai', 'runpod'] | None = None
-    video: Literal['none', 'local_http', 'comfyui_svd'] | None = None
+    video: Literal['none', 'local_http', 'comfyui_svd', 'runpod_hailuo'] | None = None
     lip_sync: Literal['none', 'local_http'] | None = None
     local_config: LocalProviderConfig = Field(default_factory=LocalProviderConfig)
 
@@ -367,6 +367,7 @@ class JobCreate(BaseModel):
     lip_sync: bool = False
     lip_sync_authorized: bool = False
     max_animated_seconds: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
+    max_animation_cost_micros: int = Field(default=0, ge=0, le=1000000000000)
     animation_estimate_token: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     expected_plan_revision: int | None = Field(default=None, ge=0)
     max_cost: Decimal = Field(default=Decimal('0'), ge=0, le=1000000, max_digits=13, decimal_places=6)

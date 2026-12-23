@@ -43,13 +43,12 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   including partial-batch failure. Live compatibility and output quality remain
   unverified. A RunPod Hailuo image-to-video transport has offline request,
   polling and download tests. Its fixed-duration clip allocator now enforces
-  configured estimated cost and animated-second limits in offline tests, but
-  paid video remains unavailable until episode approval and UI are connected.
-  A separate ledger adapter now reserves before submission, resumes known
-  remote IDs without a second POST, and records exact provider costs where
-  returned. The worker now routes saved RunPod allocations through that adapter;
-  a paid request failure fails the job so it can recover the original request
-  rather than silently completing with a still image. Worker tests are synthetic.
+  configured estimated cost and animated-second limits in offline tests. The
+  episode UI and backend now require allocation and combined-cost approval. The
+  worker reserves before submission, resumes known remote IDs without a second
+  POST, and records exact provider costs where returned. A paid request failure
+  fails the job for recovery rather than silently completing with a still.
+  Worker tests are synthetic; live provider compatibility and playback are not verified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
@@ -66,9 +65,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: connect RunPod video allocation and cost approval to episode generation,
-including durable attempts, actual-cost receipts when available and recovery.
-Continue unfinished work without live calls or media rendering. Historical
+Next: continue unfinished continuity, editing, provider coverage, recovery and
+local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
 Latest integration checks: a broad backend run passed 641 tests with 31 skipped

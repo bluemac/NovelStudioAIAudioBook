@@ -9,7 +9,7 @@ const options:Record<Category,[string,string][]>= {
  director:[['mock','Offline Director'],['ollama','Ollama'],['local_chat','Local chat service'],['runpod','RunPod Director (paid; backend configuration required)']],
  voice:[['system','System speech'],['local_http','Local voice service'],['piper','Piper'],['elevenlabs','ElevenLabs (paid; backend configuration required)']],
  image:[['mock','Offline storyboard'],['comfyui','ComfyUI'],['runpod','RunPod (paid; backend configuration required)'],['openai','OpenAI (paid; backend configuration required)']],
- video:[['none','Still images only'],['local_http','Local animation service'],['comfyui_svd','ComfyUI SVD']],
+ video:[['none','Still images only'],['local_http','Local animation service'],['comfyui_svd','ComfyUI SVD'],['runpod_hailuo','RunPod Hailuo (paid; backend configuration required)']],
  lip_sync:[['none','Disabled'],['local_http','Local lip-sync service']]
 };
 const fields:[ConfigKey,string][]=[['ollama_url','Ollama local URL'],['ollama_model','Ollama model'],['local_chat_url','Local chat URL'],['local_chat_model','Local chat model'],['voice_local_url','Local voice URL'],['voice_local_model_revision','Local voice model revision'],['comfyui_url','ComfyUI local URL'],['comfyui_checkpoint','ComfyUI checkpoint'],['comfyui_model_revision','ComfyUI model revision'],['video_local_url','Local animation URL'],['video_local_model_revision','Animation model revision'],['video_comfy_checkpoint','SVD checkpoint'],['lip_sync_local_url','Local lip-sync URL'],['lip_sync_model_revision','Lip-sync model revision'],['sound_local_url','Local sound URL'],['sound_local_model_revision','Sound model revision'],['piper_engine_revision','Piper engine revision']];

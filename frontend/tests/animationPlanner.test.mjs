@@ -62,6 +62,17 @@ test('estimate inputs stay fixed while loading and unsaved edits block approval'
     tree=walk(render(Planner,props));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
     tree=walk(render(Planner,props));assert.ok(tree.some(item=>item.props.className==='error'));
     assert.equal(tree.some(item=>item.type==='button'&&item.props.children==='Approve local animation allocation'),false);
+    // Paid clips use backend prices and retain the approved allocation budget.
+    reset();const paidProps={...props,provider:'runpod_hailuo'};tree=walk(render(Planner,paidProps));
+    assert.equal(tree.some(item=>item.props.id==='animation-price'),false);
+    tree.find(item=>item.props.id==='animation-budget').props.onChange({target:{value:'0.2',validity:{badInput:false}}});
+    globalThis.fetch=async(_url,options)=>{
+      const request=JSON.parse(options.body);assert.equal(request.max_cost_micros,200000);assert.equal(request.price_per_second_micros,0);
+      return {ok:true,json:async()=>({mode:'cinematic',plan_revision:2,estimated_seconds:6,estimated_cost_micros:200000,estimate_token:'b'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:6,priority:1,estimated_cost_micros:200000,partial:false}]})};
+    };
+    tree=walk(render(Planner,paidProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
+    tree=walk(render(Planner,paidProps));tree.find(item=>item.type==='button'&&item.props.children==='Approve paid animation allocation').props.onClick();
+    assert.equal(approved.budgetMicros,200000);assert.equal(approved.token,'b'.repeat(64));
     // A well-formed-looking response with an understated total is also rejected.
     globalThis.fetch=async()=>({ok:true,json:async()=>({mode:'cinematic',plan_revision:2,estimated_seconds:1,estimated_cost_micros:0,estimate_token:'a'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:2,priority:1,estimated_cost_micros:0,partial:false}]})});
     tree=walk(render(Planner,props));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
