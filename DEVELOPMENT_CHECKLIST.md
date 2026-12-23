@@ -39,8 +39,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   RunPod image jobs now accept approved reference snapshots up to 6 MiB through
   the documented worker image input. Visual consistency and live compatibility
   remain unverified. A RunPod OpenAI-compatible indexed Director transport has
-  simulated contract tests but is intentionally unavailable in Settings until
-  its analysis approval, reservations and recovery are connected.
+  simulated contract tests and configurable bounded cost estimation. It is
+  intentionally unavailable in Settings until analysis approval, reservations
+  and recovery are connected.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;

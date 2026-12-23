@@ -43,3 +43,19 @@ def test_runpod_director_requires_opt_in_and_does_not_retry(monkeypatch):
     assert not calls
     with pytest.raises(httpx.ReadTimeout):director.analyze(1,'The gate opens.','fantasy')
     assert len(calls)==1
+
+
+def test_runpod_director_quote_binds_source_and_prices_without_network(monkeypatch):
+    from backend.services.costing.director import DirectorPricing, estimate_runpod_director
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    director=RunpodDirector('fixture','fixture/model',256)
+    pricing=DirectorPricing(input_micros_per_million_tokens=1000000,output_micros_per_million_tokens=2000000)
+    first,batches=estimate_runpod_director(1,'The gate opens.','fantasy',[],director,pricing)
+    second,_=estimate_runpod_director(1,'The gate closes.','fantasy',[],director,pricing)
+    assert first['request_count']==len(batches)==1 and first['estimated_micros']>0
+    assert first['estimate_token']!=second['estimate_token']
+    higher,_=estimate_runpod_director(1,'The gate opens.','fantasy',[],director,pricing.model_copy(update={'output_micros_per_million_tokens':3000000}))
+    assert higher['estimated_micros']>first['estimated_micros'] and higher['estimate_token']!=first['estimate_token']
+    long_a,_=estimate_runpod_director(1,'A'*1000+'x','fantasy',[],director,pricing)
+    long_b,_=estimate_runpod_director(1,'A'*1000+'y','fantasy',[],director,pricing)
+    assert long_a['estimate_token']!=long_b['estimate_token']
