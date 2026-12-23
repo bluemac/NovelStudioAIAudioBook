@@ -24,7 +24,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: continue Phase A with a compact attribution evaluation corpus and address
+Next: extend Phase A beyond the six-case offline attribution corpus and address
 observed Director defects; then implement remote provider and practical budget
 controls without calling live endpoints. Existing historical roadmap estimates
 and strict-cap requirements are superseded by the user's latest directive.

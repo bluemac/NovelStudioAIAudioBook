@@ -1,0 +1,8 @@
+[
+  {"name":"explicit dialogue", "source":"Mira said, “The gate is open.”", "spoken":[["dialogue", "Mira", "The gate is open."]]},
+  {"name":"alternating tags", "source":"“Go,” Mira said. “Wait,” Rowan replied.", "spoken":[["dialogue", "Mira", "Go,"], ["dialogue", "Rowan", "Wait,"]]},
+  {"name":"unattributed continuation", "source":"“You came anyway,” Rowan said. “The mountains are dangerous.”", "spoken":[["dialogue", "Rowan", "You came anyway,"], ["dialogue", "Narrator", "The mountains are dangerous."]]},
+  {"name":"conflicting tags", "source":"Mira said, “Run,” Rowan said.", "spoken":[["dialogue", "Narrator", "Run,"]]},
+  {"name":"tagged thought", "source":"“I should leave,” Mira thought.", "spoken":[["thought", "Mira", "I should leave,"]]},
+  {"name":"next speaker introduction", "source":"“Leave.” Mira whispered, “Stay.”", "spoken":[["dialogue", "Narrator", "Leave."], ["dialogue", "Mira", "Stay."]]}
+]
