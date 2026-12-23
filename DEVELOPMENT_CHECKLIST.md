@@ -34,8 +34,7 @@ observed Director defects; then implement remote provider and practical budget
 controls without calling live endpoints. Existing historical roadmap estimates
 and strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: 56 focused backend tests passed with 3 skipped;
-60 additional recovery, recurring, planning and corpus tests passed; two legacy
-upgrade/restore tests passed; six focused frontend tests and the frontend build
-passed. Docker Compose configuration could not be checked because the `docker`
-command is not installed in this shell. No live provider or media render was run.
+Latest integration checks: 613 backend tests passed, 31 skipped; 75 frontend
+tests and the frontend production build passed. Docker Compose configuration
+could not be checked because the `docker` command is not installed in this
+shell. No live provider or media render was run.
