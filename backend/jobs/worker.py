@@ -404,19 +404,19 @@ def produce_with_inputs(job_id, input_dir):
                     tmp = folder / (key + '.tmp.png')
                     try:
                         check = lambda: checkpoint(job_id, f'Generating image {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                        reference_path = None
+                        if reference:
+                            if settings.provider not in ('comfyui', 'runpod'): raise RuntimeError('Image provider cannot condition on a reference')
+                            reference_path = (ROOT / reference['path']).resolve()
+                            if not reference_path.is_relative_to(ROOT) or not reference_path.is_file() or hashlib.sha256(reference_path.read_bytes()).hexdigest() != reference['sha256']:
+                                raise RuntimeError('The saved character reference snapshot is missing or damaged')
                         if settings.provider == 'runpod':
                             intent_id, reservation_id, remote_id = reserve_or_resume_runpod(job_id, key, settings.price_micros)
                             with provider_slot('comfyui' if settings.provider == 'comfyui' else 'image', check):
                                 with provider_failure_boundary('image'):
                                     usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check, remote_id=remote_id,
-                                        on_submitted=lambda remote: record_runpod_submission(intent_id, remote))
+                                        on_submitted=lambda remote: record_runpod_submission(intent_id, remote), reference=reference_path)
                         else:
-                            reference_path = None
-                            if reference:
-                                if settings.provider != 'comfyui': raise RuntimeError('Image provider cannot condition on a reference')
-                                reference_path = (ROOT / reference['path']).resolve()
-                                if not reference_path.is_relative_to(ROOT) or not reference_path.is_file() or hashlib.sha256(reference_path.read_bytes()).hexdigest() != reference['sha256']:
-                                    raise RuntimeError('The saved character reference snapshot is missing or damaged')
                             reservation_id = (reserve_openai_image_attempt(job_id, key, settings.price_micros) if settings.provider == 'openai'
                                               else reserve_image_attempt(job_id, settings.price_micros, settings.provider))
                             with provider_slot('comfyui' if settings.provider == 'comfyui' else 'image', check):
@@ -436,7 +436,7 @@ def produce_with_inputs(job_id, input_dir):
                 try: ensure_image_cache_integrity(pic, check_asset_cancel)
                 except ValueError as exc: raise RuntimeError(str(exc)) from exc
                 if settings.provider == 'comfyui': pending_image.unlink(missing_ok=True)
-        image_provenance = ({'source':'upload', 'asset_id':scene.image_asset_id} if scene.image_asset_id is not None and si not in regenerated else {'source':'generated', 'provider':scene_settings.provider, 'model':scene_settings.checkpoint or scene_settings.openai_model or None, 'model_revision':scene_settings.model_revision or None, 'seed':comfy_seed(scene.visual_prompt, scene_settings.seed_variant) if scene_settings.provider == 'comfyui' else None, 'reference_id':reference['reference_id'] if reference else None, 'workflow':'comfyui-img2img-v1' if reference else None, 'cache_key':key})
+        image_provenance = ({'source':'upload', 'asset_id':scene.image_asset_id} if scene.image_asset_id is not None and si not in regenerated else {'source':'generated', 'provider':scene_settings.provider, 'model':scene_settings.checkpoint or scene_settings.openai_model or None, 'model_revision':scene_settings.model_revision or None, 'seed':comfy_seed(scene.visual_prompt, scene_settings.seed_variant) if scene_settings.provider in ('comfyui', 'runpod') else None, 'reference_id':reference['reference_id'] if reference else None, 'workflow':'comfyui-img2img-v1' if reference else None, 'cache_key':key})
         clip = folder / f'scene-{si:04}.mp4'
         # Rebuild the inexpensive assembly on retry, while reusing costly source assets.
         scene_audio = folder / f'scene-{si:04}.wav'

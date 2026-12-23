@@ -8,13 +8,14 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 from ..database.db import ROOT
 from ..models import Character, CharacterReferenceItem, ImageAsset
+from ..providers.runpod_limits import MAX_REFERENCE_BYTES
 
 
 def snapshot_references(db, chapter, plan, settings, regenerated):
     snapshot = {}
     for index, scene in enumerate(plan.scenes):
         if scene.reference_item_id is None: continue
-        if settings.provider != 'comfyui':
+        if settings.provider not in ('comfyui', 'runpod'):
             raise HTTPException(400, 'The configured image provider does not support character reference conditioning')
         if scene.image_asset_id is not None and index not in regenerated:
             raise HTTPException(400, 'Choose generated artwork or an uploaded illustration for a conditioned scene')
@@ -31,8 +32,12 @@ def snapshot_references(db, chapter, plan, settings, regenerated):
         source = (ROOT / image.path).resolve()
         if not source.is_relative_to(ROOT) or not source.is_file(): raise HTTPException(400, 'Character reference image is unavailable')
         if source.stat().st_size > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is too large')
+        if settings.provider == 'runpod' and source.stat().st_size > MAX_REFERENCE_BYTES:
+            raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
         data = source.read_bytes()
         if not data or len(data) > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is invalid or too large')
+        if settings.provider == 'runpod' and len(data) > MAX_REFERENCE_BYTES:
+            raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
         try:
             with Image.open(io.BytesIO(data)) as reference:
                 if reference.format != 'PNG' or reference.width * reference.height > 16_777_216: raise ValueError('Invalid image format or size')
@@ -58,6 +63,6 @@ def snapshot_references(db, chapter, plan, settings, regenerated):
             finally: path.unlink(missing_ok=True)
         snapshot[str(scene.timeline_id)] = {'reference_id':item.id, 'character_id':character.id,
             'image_id':image.id, 'sha256':digest, 'path':str(target.relative_to(ROOT)),
-            'provider':'comfyui', 'workflow':'comfyui-img2img-v1', 'model':settings.checkpoint,
+            'provider':settings.provider, 'workflow':'comfyui-img2img-v1', 'model':settings.checkpoint,
             'model_revision':settings.model_revision, 'prompt':scene.visual_prompt, 'denoise':0.55}
     return snapshot

@@ -170,9 +170,9 @@ def image_capabilities():
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
             'image_details':{'seed_supported':provider in ('comfyui', 'runpod'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled'},
-            'reference_conditioning':{'supported':provider == 'comfyui',
-                'workflow':'comfyui-img2img-v1' if provider == 'comfyui' else None,
-                'verification':'simulated-only' if provider == 'comfyui' else 'unavailable'},
+            'reference_conditioning':{'supported':provider in ('comfyui', 'runpod'),
+                'workflow':'comfyui-img2img-v1' if provider in ('comfyui', 'runpod') else None,
+                'verification':'simulated-only' if provider in ('comfyui', 'runpod') else 'unavailable'},
             'reference_sheet_generation':{'supported':provider in ('mock','comfyui'),
                 'mock':provider == 'mock', 'verification':'simulated-only' if provider in ('mock','comfyui') else 'unavailable'}}
 

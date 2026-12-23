@@ -213,3 +213,98 @@ def test_corrupted_reference_snapshot_is_repaired_before_reuse(client, monkeypat
     assert hashlib.sha256(target.read_bytes()).hexdigest()==snapshot['sha256']
     assert target.read_bytes()==original
     assert client.post(f"/api/jobs/{retry.json()['id']}/cancel").status_code==200
+
+
+def test_runpod_paid_job_snapshots_approved_reference(client, monkeypatch):
+    from uuid import uuid4
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    monkeypatch.setenv('IMAGE_PROVIDER', 'runpod')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID', 'fixture-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT', 'fixture.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD', '0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '5')
+    novel = client.post('/api/novels',json={'title':'RunPod reference'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'“Run,” Mira said.'}).json()
+    plan = client.post(f"/api/chapters/{chapter['id']}/analyze").json()
+    character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    image = client.post(f"/api/novels/{novel['id']}/images",data={'name':'Front'},files={'file':('front.png',png('red'),'image/png')}).json()
+    reference = client.post(f"/api/characters/{character['id']}/references",json={'image_asset_id':image['id'],'approved':True,'start_chapter':1}).json()
+    plan['scenes'][0]['reference_item_id'] = reference['id']
+    path = f"/api/chapters/{chapter['id']}"
+    assert client.put(path+'/plan',json=plan).status_code == 200
+    estimate = client.get(path+'/estimate').json()
+    response = client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']})
+    assert response.status_code == 202, response.text
+    with Session() as db:
+        snapshot = next(iter(json.loads(db.get(Job,response.json()['id']).reference_snapshot).values()))
+    assert snapshot['provider'] == 'runpod' and snapshot['reference_id'] == reference['id']
+    assert (ROOT/snapshot['path']).read_bytes() == png('red')
+    assert client.post(f"/api/jobs/{response.json()['id']}/cancel").status_code == 200
+    capabilities=client.get('/api/providers/capabilities').json()['reference_conditioning']
+    assert capabilities['supported'] is True and capabilities['verification'] == 'simulated-only'
+
+
+def test_runpod_worker_uses_immutable_reference_snapshot_without_network_or_rendering(client, monkeypatch, tmp_path):
+    from pathlib import Path
+    from uuid import uuid4
+    from backend.jobs import worker
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    monkeypatch.setenv('IMAGE_PROVIDER', 'runpod')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID', 'fixture-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT', 'fixture.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD', '0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '5')
+    novel=client.post('/api/novels',json={'title':'RunPod immutable reference'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'“Run,” Kora said.'}).json()
+    path=f"/api/chapters/{chapter['id']}";plan=client.post(path+'/analyze').json()
+    character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    image=client.post(f"/api/novels/{novel['id']}/images",data={'name':'Front'},files={'file':('front.png',png('purple'),'image/png')}).json()
+    reference=client.post(f"/api/characters/{character['id']}/references",json={'image_asset_id':image['id'],'approved':True,'start_chapter':1}).json()
+    plan['scenes'][0]['reference_item_id']=reference['id']
+    assert client.put(path+'/plan',json=plan).status_code==200
+    estimate=client.get(path+'/estimate').json()
+    queued=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'resolution':'preview','max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']})
+    assert queued.status_code==202,queued.text
+    job_id=queued.json()['id']
+    with Session() as db:
+        snapshot=next(iter(json.loads(db.get(Job,job_id).reference_snapshot).values()))
+    destination=tmp_path/snapshot['path'];destination.parent.mkdir(parents=True,exist_ok=True);destination.write_bytes((ROOT/snapshot['path']).read_bytes())
+    original=destination.read_bytes();monkeypatch.setattr(worker,'ROOT',tmp_path)
+    calls=[]
+    class SimulatedProvider:
+        def generate(self,prompt,output,check_cancel,*,reference,remote_id,on_submitted):
+            calls.append(reference.read_bytes());on_submitted('simulated-remote-id');output.write_bytes(png('blue'))
+    monkeypatch.setattr(worker,'image_provider',lambda settings:SimulatedProvider())
+    def speech(text,voice,path,*args):
+        destination.write_bytes(b'changed after copying');Path(path).write_bytes(b'synthetic speech')
+    monkeypatch.setattr(worker.media,'speech',speech)
+    monkeypatch.setattr(worker,'duration',lambda path:4.0 if Path(path).name.startswith('scene-') else 1.0)
+    monkeypatch.setattr(worker,'run',lambda args:Path(args[-1]).write_bytes(b'simulated output'))
+    assert worker.claim()==job_id;worker.execute(job_id)
+    result=client.get(f'/api/jobs/{job_id}').json()
+    assert result['status']=='completed',result['error']
+    assert calls==[original]
+    assert result['reserved_micros']==50000
+
+
+def test_runpod_oversized_reference_is_rejected_before_job_is_created(client, monkeypatch):
+    from uuid import uuid4
+    from backend.services import reference_conditioning
+    monkeypatch.setattr(reference_conditioning,'MAX_REFERENCE_BYTES',64)
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
+    monkeypatch.setenv('IMAGE_PROVIDER','runpod')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID','fixture-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT','fixture.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD','0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    novel=client.post('/api/novels',json={'title':'Large RunPod reference'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'“Run,” Mira said.'}).json()
+    path=f"/api/chapters/{chapter['id']}";plan=client.post(path+'/analyze').json()
+    character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    image=client.post(f"/api/novels/{novel['id']}/images",data={'name':'Front'},files={'file':('front.png',png('red'),'image/png')}).json()
+    reference=client.post(f"/api/characters/{character['id']}/references",json={'image_asset_id':image['id'],'approved':True,'start_chapter':1}).json()
+    plan['scenes'][0]['reference_item_id']=reference['id'];assert client.put(path+'/plan',json=plan).status_code==200
+    estimate=client.get(path+'/estimate').json()
+    result=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']})
+    assert result.status_code==400 and '6 MiB' in result.text
+    assert client.get(path+'/jobs').json()==[]

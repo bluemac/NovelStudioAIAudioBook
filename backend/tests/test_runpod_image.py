@@ -67,7 +67,7 @@ def test_runpod_cancel_after_submission_and_no_resubmission(monkeypatch, tmp_pat
     def cancel():
         nonlocal count
         count += 1
-        if count > 1: raise InterruptedError('Cancelled')
+        if count > 2: raise InterruptedError('Cancelled')
     with pytest.raises(InterruptedError): RunpodImageProvider(config()).generate('A lantern', tmp_path/'image.png', cancel, on_submitted=lambda _: None)
     assert calls == ['/v2/endpoint-123/run', '/v2/endpoint-123/cancel/job-1']
 
@@ -165,3 +165,37 @@ def test_runpod_rejects_compressed_submission_response(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match='uncompressed'):
         RunpodImageProvider(config()).generate('A lantern', tmp_path/'image.png', lambda: None, on_submitted=lambda _: None)
     assert len(calls) == 1
+
+
+def test_runpod_reference_uses_documented_worker_input_without_network(monkeypatch, tmp_path):
+    import json
+    import hashlib
+    buffer = io.BytesIO(); Image.new('RGB', (32, 32), 'purple').save(buffer, format='PNG')
+    image_data = buffer.getvalue(); reference_name='novelstudio-' + hashlib.sha256(image_data).hexdigest() + '.png'; calls = []
+    def handler(request):
+        calls.append(request.url.path)
+        if request.method == 'POST':
+            payload = json.loads(request.content)['input']
+            assert payload['images'] == [{'name':reference_name,'image':base64.b64encode(image_data).decode()}]
+            assert payload['workflow']['8']['inputs']['image'] == reference_name
+            assert payload['workflow']['5']['inputs']['latent_image'] == ['10', 0]
+            assert payload['workflow']['5']['inputs']['denoise'] == 0.55
+            return httpx.Response(200, json={'id':'job-reference'})
+        return httpx.Response(200, json={'status':'COMPLETED', 'output':{'images':[{'type':'base64','data':base64.b64encode(image_data).decode()}]}})
+    fake_transport(monkeypatch, handler)
+    reference = tmp_path/'reference.png'; reference.write_bytes(image_data)
+    output = tmp_path/'output.png'
+    RunpodImageProvider(config()).generate('A lantern', output, lambda: None, reference=reference, on_submitted=lambda _: None)
+    assert calls == ['/v2/endpoint-123/run', '/v2/endpoint-123/status/job-reference']
+    assert output.is_file()
+
+
+def test_runpod_rejects_oversized_reference_before_network(monkeypatch, tmp_path):
+    from backend.providers import runpod_image
+    monkeypatch.setattr(runpod_image, 'MAX_REFERENCE_BYTES', 64)
+    monkeypatch.setattr(runpod_image, 'paid_generation_enabled', lambda: True)
+    monkeypatch.setenv('RUNPOD_API_KEY', 'fixture-key')
+    monkeypatch.setattr(runpod_image.httpx, 'Client', lambda **kwargs: pytest.fail('No network client should be opened'))
+    reference = tmp_path/'large.png'; reference.write_bytes(b'x' * 65)
+    with pytest.raises(RuntimeError, match='valid PNG'):
+        RunpodImageProvider(config()).generate('A lantern', tmp_path/'out.png', lambda: None, reference=reference, on_submitted=lambda _: None)

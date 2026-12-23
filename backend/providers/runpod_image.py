@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from PIL import Image, UnidentifiedImageError
 
 from .image import ComfyUIImageProvider, ImageSettings, MAX_IMAGE_BYTES
 from .http_safety import require_identity_encoding
+from .runpod_limits import MAX_REFERENCE_BYTES
 from ..services.costing.budget import paid_generation_enabled
 from ..jobs.retry import safe_read
 
@@ -58,7 +60,7 @@ class RunpodImageProvider:
         return safe_read(lambda:self._json(client,'GET',url,headers=headers),check_cancel,time.sleep,
                          'Runpod status check failed; the job may still incur charges')
 
-    def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None], *, remote_id: str | None = None, on_submitted: Callable[[str], None] | None = None) -> None:
+    def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None], *, remote_id: str | None = None, on_submitted: Callable[[str], None] | None = None, reference: Path | None = None) -> None:
         if not paid_generation_enabled():
             raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
         if not 0 < len(prompt.strip()) <= 8000: raise ValueError('Image prompts must contain 1 to 8000 characters')
@@ -69,14 +71,36 @@ class RunpodImageProvider:
         check_cancel()
         base = f'https://api.runpod.ai/v2/{self.settings.runpod_endpoint_id}'
         headers = {'Authorization': 'Bearer ' + key}
-        workflow = ComfyUIImageProvider(self.settings).workflow(prompt)
+        reference_name = None
+        input_images = []
+        if reference is not None and remote_id is None:
+            try:
+                with reference.open('rb') as source:
+                    data = source.read(MAX_REFERENCE_BYTES + 1)
+                if not data or len(data) > MAX_REFERENCE_BYTES:
+                    raise ValueError('Reference image exceeds 6 MiB')
+                with Image.open(io.BytesIO(data)) as image:
+                    if image.format != 'PNG' or image.width * image.height > 16_777_216:
+                        raise ValueError('Unsupported reference image')
+                    image.verify()
+            except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+                raise RuntimeError('RunPod reference must be a valid PNG at most 6 MiB') from exc
+            reference_name = 'novelstudio-' + hashlib.sha256(data).hexdigest() + '.png'
+            input_images = [{'name':reference_name, 'image':base64.b64encode(data).decode('ascii')}]
+        input_data = {'workflow': ComfyUIImageProvider(self.settings).workflow(prompt, reference_name)}
+        if input_images:
+            input_data['images'] = input_images
+        body = {'input': input_data}
+        if remote_id is None and len(json.dumps(body, ensure_ascii=True).encode('utf-8')) > 9_500_000:
+            raise RuntimeError('RunPod reference request exceeds the supported size limit')
+        check_cancel()
         job_id = remote_id
         completed = False
         with httpx.Client(timeout=30, trust_env=False, follow_redirects=False) as client:
             try:
                 if job_id is None:
                     # The worker records a durable intent before this potentially billable POST.
-                    submitted = self._json(client, 'POST', base + '/run', headers=headers, json={'input': {'workflow': workflow}})
+                    submitted = self._json(client, 'POST', base + '/run', headers=headers, json=body)
                     candidate = submitted.get('id')
                     if not isinstance(candidate, str) or not JOB_ID.fullmatch(candidate):
                         raise RuntimeError('Runpod did not return a valid job ID; submission outcome is uncertain')

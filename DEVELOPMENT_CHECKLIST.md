@@ -23,6 +23,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.
+  RunPod image jobs now accept approved reference snapshots up to 6 MiB through
+  the documented worker image input. Visual consistency and live compatibility
+  remain unverified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. Real rendering and playback are deferred.
