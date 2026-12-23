@@ -3,13 +3,35 @@ import hashlib
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 VOICES = ['en-us', 'en-sc', 'en-westindies', 'en-uk-north', 'en-uk-rp', 'en']
 def voice_for(name):
     return VOICES[int(hashlib.sha256(name.encode()).hexdigest(), 16) % len(VOICES)]
-def speech(text: str, voice: str, output: Path, emotion: str = 'neutral', speed: float = 1.0):
+def _speech_process(command, text, check_cancel):
+    """Run a local speech step with bounded time and cooperative cancellation."""
+    check_cancel()
+    process = subprocess.Popen(command, stdin=subprocess.PIPE if text is not None else subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    try:
+        start = time.monotonic()
+        while True:
+            try:
+                process.communicate(input=text, timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                text = None
+                check_cancel()
+                if time.monotonic() - start > 600: raise RuntimeError('Local speech generation timed out')
+        if process.returncode: raise RuntimeError('Local speech generation failed')
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.communicate()
+
+def speech(text: str, voice: str, output: Path, emotion: str = 'neutral', speed: float = 1.0, check_cancel=lambda: None):
     # Control local engines directly; never insert delivery instructions into dialogue.
     delivery = {
         'anger': (170, 68, 150), 'angry': (170, 68, 150),
@@ -22,8 +44,10 @@ def speech(text: str, voice: str, output: Path, emotion: str = 'neutral', speed:
     rate, pitch, amplitude = delivery.get(emotion.strip().lower(), (150, 50, 100))
     rate = max(80, min(450, round(rate * speed)))
     if shutil.which('espeak-ng'):
-        subprocess.run(['espeak-ng', '-v', voice, '-s', str(rate), '-p', str(pitch), '-a', str(amplitude), '-w', str(output), '--stdin'],
-                       input=text, text=True, check=True, capture_output=True)
+        try:
+            _speech_process(['espeak-ng', '-v', voice, '-s', str(rate), '-p', str(pitch), '-a', str(amplitude), '-w', str(output), '--stdin'], text, check_cancel)
+        except BaseException:
+            output.unlink(missing_ok=True); raise
     elif shutil.which('say'):
         # macOS exposes speaking rate here; pitch and volume are not simulated.
         import tempfile
@@ -33,8 +57,10 @@ def speech(text: str, voice: str, output: Path, emotion: str = 'neutral', speed:
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.txt', delete=False) as text_file:
                 text_path = Path(text_file.name); text_file.write(text)
-            subprocess.run(['say', '-v', mac_voices.get(voice, 'Samantha'), '-r', str(rate), '-o', str(tmp), '-f', str(text_path)], check=True, capture_output=True)
-            subprocess.run([os.environ.get('FFMPEG', 'ffmpeg'), '-y', '-i', str(tmp), str(output)], check=True, capture_output=True)
+            _speech_process(['say', '-v', mac_voices.get(voice, 'Samantha'), '-r', str(rate), '-o', str(tmp), '-f', str(text_path)], None, check_cancel)
+            _speech_process([os.environ.get('FFMPEG', 'ffmpeg'), '-y', '-i', str(tmp), str(output)], None, check_cancel)
+        except BaseException:
+            output.unlink(missing_ok=True); raise
         finally:
             tmp.unlink(missing_ok=True)
             if text_path: text_path.unlink(missing_ok=True)

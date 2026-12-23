@@ -71,3 +71,49 @@ def test_image_regeneration_uses_stable_scene_id_after_reorder(client):
     with Session() as db:
         assert json.loads(db.get(Job,job['id']).regenerate_images)==[1]
     assert client.post(f"/api/jobs/{job['id']}/cancel").status_code==200
+
+
+def test_analysis_rejects_stale_revision_before_director_is_called(client, monkeypatch):
+    novel = client.post('/api/novels', json={'title': 'Guard analysis'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title': 'One', 'number': 1, 'text': 'A lantern glowed.'}).json()
+    url = f"/api/chapters/{chapter['id']}/analyze"
+    assert client.post(url + '?expected_revision=0').status_code == 200
+    def unexpected(*args, **kwargs):
+        raise AssertionError('stale analysis must not call the director')
+    monkeypatch.setattr('backend.api.main.configured_director', unexpected)
+    response = client.post(url + '?expected_revision=0')
+    assert response.status_code == 409
+    assert client.get(f"/api/chapters/{chapter['id']}/plan-revisions").json()['current_revision'] == 1
+
+
+def test_analysis_cannot_replace_a_plan_saved_while_director_runs(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from backend.providers.director import OfflineDirector
+
+    novel = client.post('/api/novels', json={'title': 'Concurrent analysis'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={
+        'title': 'One', 'number': 1, 'text': 'The lantern glowed.'}).json()
+    analyze_url = f"/api/chapters/{chapter['id']}/analyze"
+    revisions_url = f"/api/chapters/{chapter['id']}/plan-revisions"
+    plan = client.post(analyze_url + '?expected_revision=0').json()
+    started, release = Event(), Event()
+    class SlowDirector:
+        def analyze(self, *args):
+            started.set()
+            if not release.wait(5): raise RuntimeError('test timed out')
+            return OfflineDirector().analyze(*args)
+    monkeypatch.setattr('backend.api.main.configured_director', lambda *args: SlowDirector())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, analyze_url + '?expected_revision=1')
+        try:
+            assert started.wait(5)
+            plan['scenes'][0]['visual_prompt'] = 'A deliberately revised scene'
+            saved = client.put(revisions_url, json={'expected_revision': 1, 'plan': plan})
+            assert saved.status_code == 200
+        finally:
+            release.set()
+        assert pending.result(timeout=10).status_code == 409
+    result = client.get(revisions_url).json()
+    assert result['current_revision'] == 2
+    assert result['plan']['scenes'][0]['visual_prompt'] == 'A deliberately revised scene'

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Use the distribution's console entry point and forward stdin and arguments.
+exec /opt/piper/bin/piper "$@"

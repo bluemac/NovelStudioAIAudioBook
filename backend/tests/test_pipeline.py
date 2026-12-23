@@ -1,3 +1,4 @@
+import pytest
 from backend.jobs.worker import claim, execute
 
 def test_review_job_validation_and_retry(client):
@@ -91,7 +92,7 @@ def test_director_assigns_voices_for_speakers_missing_from_character_list(client
     plan.scenes[0].characters = []
     class Director:
         def analyze(self, *args): return plan
-    monkeypatch.setattr('backend.api.main.configured_director', lambda: Director())
+    monkeypatch.setattr('backend.api.main.configured_director', lambda *args: Director())
     assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
     characters = client.get(f"/api/novels/{novel['id']}/characters").json()
     assert [character['name'] for character in characters] == ['Mira']
@@ -126,9 +127,9 @@ def test_render_pipeline_if_media_tools_available(client, monkeypatch):
     from backend.jobs import worker
     original_speech = worker.media.speech
     speech_rates = []
-    def capture_speech(text, voice, output, emotion='neutral', speed=1.0):
+    def capture_speech(text, voice, output, emotion='neutral', speed=1.0, check_cancel=lambda: None):
         speech_rates.append((text, speed))
-        return original_speech(text, voice, output, emotion, speed)
+        return original_speech(text, voice, output, emotion, speed, check_cancel)
     monkeypatch.setattr(worker.media, 'speech', capture_speech)
     assert claim() == job['id']
     execute(job['id'])
@@ -185,7 +186,7 @@ def test_ollama_provider_validates_response_without_network(client, monkeypatch)
         assert kwargs['json']['format']['title'] == 'Plan'
         assert 'untrusted' in kwargs['json']['messages'][0]['content']
         return Response()
-    monkeypatch.setattr('backend.providers.director.httpx.post', fake_post)
+    monkeypatch.setattr('backend.providers.director.bounded_post', fake_post)
     assert OllamaDirector('http://localhost:11434', 'local-model').analyze(12, 'A lantern glowed.', 'fantasy') == plan
 
 
@@ -285,9 +286,25 @@ def test_ollama_rejects_changed_narrative(client, monkeypatch):
     class Response:
         def raise_for_status(self): pass
         def json(self): return {'message': {'content': plan.model_dump_json()}}
-    monkeypatch.setattr('backend.providers.director.httpx.post', lambda *a, **kw: Response())
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *a, **kw: Response())
     with pytest.raises(ValueError, match='changed or omitted'):
         OllamaDirector('http://localhost:11434', 'model').analyze(12, 'Original text.', 'fantasy')
+
+
+@pytest.mark.parametrize(('source', 'model_text'), [
+    ('The therapist left.', 'The the rapist left.'),
+    ('A "silver" gate.', 'A silver gate.'),
+])
+def test_ollama_rejects_word_boundary_and_quote_changes(monkeypatch, source, model_text):
+    from backend.providers.director import OllamaDirector
+    from backend.agents.director.director import analyze
+    plan = analyze(12, model_text, 'fantasy')
+    class Response:
+        def raise_for_status(self): pass
+        def json(self): return {'message': {'content': plan.model_dump_json()}}
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *a, **kw: Response())
+    with pytest.raises(ValueError, match='changed or omitted'):
+        OllamaDirector('http://localhost:11434', 'model').analyze(12, source, 'fantasy')
 
 def test_music_upload_validation_and_ducked_render(client, monkeypatch):
     import io
@@ -452,7 +469,7 @@ def test_ollama_timeout_is_actionable(client, monkeypatch):
     import pytest
     from backend.providers.director import OllamaDirector
     def fail(*args, **kwargs): raise httpx.ReadTimeout('timed out')
-    monkeypatch.setattr('backend.providers.director.httpx.post', fail)
+    monkeypatch.setattr('backend.providers.director.bounded_post', fail)
     with pytest.raises(RuntimeError, match='OLLAMA_TIMEOUT_SECONDS'):
         OllamaDirector('http://localhost:11434','slow-model').analyze(1, 'A star.', 'fantasy')
 
@@ -750,3 +767,55 @@ def test_character_reference_approval_is_persistent_and_novel_scoped(client):
     assert client.put(url, json={'image_asset_id': None}).status_code == 200
     assert client.get(f"/api/novels/{novel['id']}/characters").json()[0]['reference_image_id'] is None
     assert client.get(f'/api/images/{own}/file').status_code == 200
+
+
+def test_keyed_episode_retry_does_not_repeat_after_lost_response(client):
+    from uuid import uuid4
+    from backend.database.db import Session
+    from backend.models import Job
+    novel=client.post('/api/novels',json={'title':'Retry receipts'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A dragon stirred.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    job=client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':0}).json()
+    job_id=job['id'];url=f'/api/jobs/{job_id}/retry'
+    client.post(f'/api/jobs/{job_id}/cancel')
+    first=str(uuid4());headers={'Idempotency-Key':first}
+    assert client.post(url,headers=headers,json={'max_images':2}).json()['status']=='queued'
+    with Session() as db:
+        record=db.get(Job,job_id);record.status='failed';db.commit()
+    assert client.post(url,headers=headers,json={'max_images':2}).json()['status']=='failed'
+    assert client.post(url,headers=headers,json={'max_images':3}).status_code==409
+    receipt=client.get(f'/api/creation-receipts/{first}').json()
+    assert receipt=={'status':'committed','scope':f'episode-retry:{job_id}','resource_ids':[job_id]}
+    second=str(uuid4());assert client.post(url,headers={'Idempotency-Key':second},json={'max_images':2}).json()['status']=='queued'
+    assert client.get(f'/api/creation-receipts/{first}').status_code==410
+    client.post(f'/api/jobs/{job_id}/cancel')
+
+
+def test_abandoned_episode_retry_cannot_arrive_late(client):
+    from uuid import uuid4
+    novel=client.post('/api/novels',json={'title':'Abandon retry'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A dragon stirred.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    job=client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':0}).json();job_id=job['id']
+    client.post(f'/api/jobs/{job_id}/cancel')
+    token=str(uuid4());scope=f'episode-retry:{job_id}'
+    assert client.post(f'/api/creation-receipts/{token}/abandon',json={'scope':scope}).status_code==200
+    assert client.post(f'/api/jobs/{job_id}/retry',headers={'Idempotency-Key':token}).status_code==409
+    assert client.get(f'/api/jobs/{job_id}').json()['status']=='cancelled'
+
+
+def test_concurrent_keyed_episode_retries_share_receipt(client):
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    novel=client.post('/api/novels',json={'title':'Concurrent retry'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A dragon stirred.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    job=client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':0}).json();job_id=job['id']
+    client.post(f'/api/jobs/{job_id}/cancel')
+    headers={'Idempotency-Key':str(uuid4())}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses=list(pool.map(lambda _:client.post(f'/api/jobs/{job_id}/retry',headers=headers),range(2)))
+    assert [response.status_code for response in responses]==[200,200]
+    assert all(response.json()['id']==job_id for response in responses)
+    client.post(f'/api/jobs/{job_id}/cancel')

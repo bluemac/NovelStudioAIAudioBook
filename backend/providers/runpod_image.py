@@ -15,7 +15,9 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from .image import ComfyUIImageProvider, ImageSettings, MAX_IMAGE_BYTES
+from .http_safety import require_identity_encoding
 from ..services.costing.budget import paid_generation_enabled
+from ..jobs.retry import safe_read
 
 MAX_RESPONSE_BYTES = MAX_IMAGE_BYTES * 4 // 3 + 1_000_000
 JOB_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
@@ -33,8 +35,11 @@ class RunpodImageProvider:
 
     @staticmethod
     def _json(client: httpx.Client, method: str, url: str, **kwargs) -> dict:
-        with client.stream(method, url, **kwargs) as response:
+        headers = dict(kwargs.pop('headers', {}))
+        headers['Accept-Encoding'] = 'identity'
+        with client.stream(method, url, headers=headers, **kwargs) as response:
             response.raise_for_status()
+            require_identity_encoding(response, 'Runpod')
             chunks, total = [], 0
             for chunk in response.iter_bytes():
                 total += len(chunk)
@@ -50,16 +55,8 @@ class RunpodImageProvider:
 
     def _status(self, client: httpx.Client, url: str, headers: dict, check_cancel: Callable[[], None]) -> dict:
         """Retry transient, idempotent status reads without resubmitting a job."""
-        for attempt in range(3):
-            check_cancel()
-            try:
-                return self._json(client, 'GET', url, headers=headers)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 429 and exc.response.status_code < 500:
-                    raise
-                if attempt == 2: raise RuntimeError('Runpod status check failed; the job may still incur charges') from exc
-                time.sleep(2 ** attempt)
-        raise AssertionError('unreachable')
+        return safe_read(lambda:self._json(client,'GET',url,headers=headers),check_cancel,time.sleep,
+                         'Runpod status check failed; the job may still incur charges')
 
     def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None], *, remote_id: str | None = None, on_submitted: Callable[[str], None] | None = None) -> None:
         if not paid_generation_enabled():

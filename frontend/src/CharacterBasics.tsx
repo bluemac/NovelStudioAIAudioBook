@@ -1,0 +1,57 @@
+import { numericInputAllowed } from './numericInput';
+import React,{useRef,useState} from 'react';
+import {ActionGate,actionFailureMessage} from './actionResult';
+import {timedRead} from './timedRead';
+
+export type CharacterBasicsData={id:number;name:string;voice_id:string;voice_provider:string|null;description:string;speaking_rate:number;revision:number};
+function validCharacter(value:unknown):value is CharacterBasicsData {
+ if(!value||typeof value!=='object')return false;
+ const item=value as Record<string,unknown>;
+ return typeof item.id==='number'&&Number.isSafeInteger(item.id)&&item.id>0
+  &&typeof item.revision==='number'&&Number.isSafeInteger(item.revision)&&item.revision>=0
+  &&typeof item.name==='string'&&typeof item.voice_id==='string'&&typeof item.description==='string'
+  &&(item.voice_provider===null||['system','piper','local_http'].includes(String(item.voice_provider)))
+  &&typeof item.speaking_rate==='number'&&Number.isFinite(item.speaking_rate)&&item.speaking_rate>=.65&&item.speaking_rate<=1.5;
+}
+
+export default function CharacterBasics({character,voices,onChanged}:{character:CharacterBasicsData;voices:string[];onChanged:()=>Promise<void>}) {
+ const [draft,setDraft]=useState(character),[rate,setRate]=useState(String(character.speaking_rate)),[busy,setBusy]=useState(false),[blocked,setBlocked]=useState(false),[error,setError]=useState('');
+ const gate=useRef(new ActionGate());
+ const rateValid=rate!==''&&Number.isFinite(Number(rate))&&Number(rate)>=.65&&Number(rate)<=1.5;
+ const conflict=blocked||!validCharacter(character)||!Number.isSafeInteger(draft.revision)||draft.revision<0||draft.revision!==character.revision;
+ async function save(){
+  if(conflict||!rateValid||!gate.current.begin())return;
+  setBusy(true);setError('');
+  try {
+   let response:Response;
+   try {response=await fetch(`/api/characters/${character.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_revision:draft.revision,voice_id:draft.voice_id,voice_provider:draft.voice_provider,description:draft.description,speaking_rate:Number(rate)})});}
+   catch(e){setBlocked(true);setError(actionFailureMessage(e));return}
+   if(!response.ok){if(response.status>=500){setBlocked(true);setError('The character may have saved. Reload and check before retrying.');return}const data:unknown=await response.json().catch(()=>null);const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;if(response.status===409)setBlocked(true);setError(typeof detail==='string'?detail:'Could not save character');return}
+   const saved:unknown=await response.json().catch(()=>null);
+   if(!validCharacter(saved)||saved.id!==character.id||saved.revision<=draft.revision){setBlocked(true);setError('The character may have saved, but its response was invalid. Reload before retrying.');return}
+   setDraft(saved);setRate(String(saved.speaking_rate));
+   try {await onChanged()} catch {setError('Character saved, but the workspace could not refresh. Reload before editing again.')}
+  } finally {gate.current.end();setBusy(false)}
+ }
+ async function reload(){
+  if(!gate.current.begin())return;
+  setBusy(true);setError('');
+  try {
+   const {response,data}=await timedRead(`/api/characters/${character.id}`);
+   if(!response.ok||!validCharacter(data)||data.id!==character.id)throw new Error('Could not reload the character');
+   setDraft(data);setRate(String(data.speaking_rate));setBlocked(false);
+   await onChanged();
+  } catch(e){setError(actionFailureMessage(e))}
+  finally {gate.current.end();setBusy(false)}
+ }
+ return <section className="character-basics">
+  <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option></select>
+  <label htmlFor={`voice-${character.id}`}>OFFLINE VOICE</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
+  <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED (0.65–1.5×)</label><input id={`rate-${character.id}`} type="number" min="0.65" max="1.5" step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
+  {!rateValid&&<p role="alert">Choose a speaking speed between 0.65 and 1.5.</p>}
+  <label htmlFor={`description-${character.id}`}>DESCRIPTION</label><textarea id={`description-${character.id}`} value={draft.description} disabled={busy} readOnly={conflict} onChange={e=>setDraft({...draft,description:e.target.value})}/>
+  <button type="button" disabled={busy||conflict||!rateValid||!validCharacter(draft)} onClick={save}>Save character</button>
+  {conflict&&<p role="alert">This character may have changed elsewhere. Your draft is retained. <button type="button" disabled={busy} onClick={reload}>Discard draft and reload character</button></p>}
+  {error&&<p className="error" role="alert">{error}</p>}
+ </section>;
+}

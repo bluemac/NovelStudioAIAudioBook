@@ -21,6 +21,10 @@ class TrackItem(BaseModel):
     speaker: str | None = None
     text: str | None = None
     label: str = ''
+    visual_prompt: str | None = None
+    pause_after: float | None = None
+    fade_in: float | None = None
+    fade_out: float | None = None
 
 
 class Track(BaseModel):
@@ -40,13 +44,13 @@ def project_plan(plan: Plan, revision: int) -> TimelineProjection:
     for scene_index, scene in enumerate(plan.scenes):
         common = {'scene_index': scene_index, 'scene_id': scene.id}
         tracks['visual'].append(TrackItem(**common, id=f'{scene.timeline_id}:visual', kind='visual',
-            order=0, start_offset=0, target_duration=scene.target_duration, asset_id=scene.image_asset_id, label=scene.description))
+            order=0, start_offset=0, target_duration=scene.target_duration, asset_id=scene.image_asset_id, label=scene.description, visual_prompt=scene.visual_prompt))
         for index, segment in enumerate(scene.segments):
             tracks[segment.kind].append(TrackItem(**common, id=str(segment.id), kind=segment.kind,
-                order=index, start_offset=segment.start_offset, speaker=segment.speaker, text=segment.text, volume=segment.volume))
+                order=index, start_offset=segment.start_offset, speaker=segment.speaker, text=segment.text, volume=segment.volume, pause_after=segment.pause_after))
         for index, cue in enumerate(scene.sound_cues):
             tracks['sound'].append(TrackItem(**common, id=str(cue.id), kind='sound', order=index,
-                start_offset=cue.offset, asset_id=cue.asset_id, volume=cue.volume))
+                start_offset=cue.offset, asset_id=cue.asset_id, volume=cue.volume, fade_in=cue.fade_in, fade_out=cue.fade_out))
         tracks['music'].append(TrackItem(**common, id=f'{scene.timeline_id}:music', kind='music', order=0,
             start_offset=0, target_duration=scene.target_duration, label=scene.music_mood))
     return TimelineProjection(revision=revision, tracks=[Track(kind=kind, items=items) for kind, items in tracks.items()])

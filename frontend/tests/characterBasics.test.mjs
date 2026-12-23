@@ -1,0 +1,63 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {build} from 'esbuild';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {rmSync} from 'node:fs';
+
+test('character editor keeps a stale draft until the user reloads',async()=>{
+ const target=fileURLToPath(new URL('./.character-basics.cjs',import.meta.url)),oldFetch=globalThis.fetch;
+ try {
+  await build({stdin:{contents:`export {default as Editor} from './CharacterBasics.tsx';export {render,reset} from 'react';`,resolveDir:fileURLToPath(new URL('../src',import.meta.url)),loader:'js'},outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(build){
+   build.onResolve({filter:/^react$/},()=>({path:'react',namespace:'react-test'}));
+   build.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'jsx-test'}));
+   build.onLoad({filter:/.*/,namespace:'jsx-test'},()=>({contents:`export const jsx=(type,props)=>({type,props});export const jsxs=jsx;`,loader:'js'}));
+   build.onLoad({filter:/.*/,namespace:'react-test'},()=>({contents:`let values=[],index=0;export function reset(){values=[];index=0}export function render(component,props){index=0;return component(props)}export function useState(initial){let i=index++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]}export function useRef(initial){let i=index++;if(!(i in values))values[i]={current:initial};return values[i]}`,loader:'js'}));
+  }}]});
+  const {Editor,render,reset}=createRequire(import.meta.url)(target);
+  let character={id:1,name:'Mira',voice_id:'en-us',voice_provider:null,description:'Original',speaking_rate:1,revision:1};
+  const updated={...character,description:'Other session',revision:2};
+  let sent;
+  globalThis.fetch=async(_url,options)=>options?.method==='PUT'?(sent=JSON.parse(options.body),{ok:false,status:409,json:async()=>({detail:'Character changed elsewhere'})}):{ok:true,status:200,json:async()=>updated};
+  const props=()=>({character,voices:['en-us'],onChanged:async()=>{character=updated}});
+  const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
+  reset();let tree=walk(render(Editor,props()));
+  tree.find(node=>node.props.id==='rate-1').props.onChange({target:{value:'',validity:{badInput:false}}});
+  tree=walk(render(Editor,props()));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  tree.find(node=>node.props.id==='rate-1').props.onChange({target:{value:'1.25',validity:{badInput:false}}});
+  tree=walk(render(Editor,props()));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,false);
+  tree.find(node=>node.props.id==='description-1').props.onChange({target:{value:'My draft'}});
+  tree=walk(render(Editor,props()));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  tree=walk(render(Editor,props()));
+  assert.equal(sent.expected_revision,1);
+  assert.equal(sent.speaking_rate,1.25);
+  assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'My draft');
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  await tree.find(node=>node.type==='button'&&node.props.children==='Discard draft and reload character').props.onClick();
+  tree=walk(render(Editor,props()));
+  assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'Other session');
+  assert.equal(tree.find(node=>node.props.id==='rate-1').props.value,'1');
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,false);
+  tree.find(node=>node.props.id==='description-1').props.onChange({target:{value:'Second draft'}});
+  globalThis.fetch=async()=>({ok:true,status:200,json:async()=>({id:1,revision:3})});
+  tree=walk(render(Editor,props()));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  tree=walk(render(Editor,props()));
+  assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'Second draft');
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  assert.ok(tree.some(node=>node.props.role==='alert'));
+  reset();globalThis.fetch=async()=>({ok:false,status:400,json:async()=>null});
+  tree=walk(render(Editor,props()));
+  tree.find(node=>node.props.id==='description-1').props.onChange({target:{value:'Draft after bad error'}});
+  tree=walk(render(Editor,props()));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  tree=walk(render(Editor,props()));
+  assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'Draft after bad error');
+  assert.ok(tree.some(node=>node.props.role==='alert'&&node.props.children==='Could not save character'));
+  reset();globalThis.fetch=async()=>({ok:false,status:500,json:async()=>({detail:'private'})});
+  tree=walk(render(Editor,props()));tree.find(node=>node.props.id==='description-1').props.onChange({target:{value:'Uncertain draft'}});
+  tree=walk(render(Editor,props()));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  tree=walk(render(Editor,props()));
+  assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'Uncertain draft');
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  assert.ok(tree.some(node=>node.props.role==='alert'&&String(node.props.children).includes('may have saved')));
+ } finally {globalThis.fetch=oldFetch;rmSync(target,{force:true})}
+});

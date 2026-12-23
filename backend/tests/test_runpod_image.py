@@ -31,6 +31,7 @@ def test_runpod_contract_and_valid_image(monkeypatch, tmp_path):
         calls.append(request)
         assert request.url.host == 'api.runpod.ai'
         assert request.headers['Authorization'] == 'Bearer test-key-never-real'
+        assert request.headers['Accept-Encoding'] == 'identity'
         if request.url.path.endswith('/run'):
             import json
             workflow = json.loads(request.content)['input']['workflow']
@@ -152,3 +153,15 @@ def test_submission_requires_persistent_callback(monkeypatch, tmp_path):
     fake_transport(monkeypatch, lambda request: pytest.fail('No request should be made'))
     with pytest.raises(RuntimeError, match='durable submission callback'):
         RunpodImageProvider(config()).generate('A lantern', tmp_path/'image.png', lambda: None)
+
+
+def test_runpod_rejects_compressed_submission_response(monkeypatch, tmp_path):
+    import gzip
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, headers={'Content-Encoding':'gzip'}, content=gzip.compress(b'{"id":"job-1"}'))
+    fake_transport(monkeypatch, handler)
+    with pytest.raises(RuntimeError, match='uncompressed'):
+        RunpodImageProvider(config()).generate('A lantern', tmp_path/'image.png', lambda: None, on_submitted=lambda _: None)
+    assert len(calls) == 1

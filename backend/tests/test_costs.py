@@ -46,9 +46,14 @@ def test_openai_image_contract_without_network(tmp_path, monkeypatch):
     def handler(request):
         seen.append(request)
         assert request.headers['authorization'] == 'Bearer test-key'
+        assert request.headers['accept-encoding'] == 'identity'
         return httpx.Response(200, json={'data':[{'b64_json':encoded}], 'usage':{'input_tokens':3,'output_tokens':5}})
     original_client = httpx.Client
-    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: original_client(transport=httpx.MockTransport(handler)))
+    def client(**kw):
+        assert kw['trust_env'] is False and kw['follow_redirects'] is False
+        return original_client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr('backend.providers.image.httpx.Client', client)
+    monkeypatch.setattr('backend.providers.image.paid_generation_enabled', lambda: True)
     monkeypatch.setenv('OPENAI_API_KEY','test-key')
     settings = ImageSettings(provider='openai',openai_model='test-model',openai_quality='low',price_micros=20000)
     output = tmp_path / 'image.png'
@@ -56,6 +61,31 @@ def test_openai_image_contract_without_network(tmp_path, monkeypatch):
     assert usage == {'input_tokens':3,'output_tokens':5} and output.exists() and len(seen) == 1
     assert seen[0].url == 'https://api.openai.com/v1/images/generations'
     assert 'test-key' not in settings.model_dump_json()
+
+
+def test_openai_image_rejects_compressed_response_without_retry(tmp_path, monkeypatch):
+    import gzip
+    calls = []
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, headers={'Content-Encoding':'gzip'}, content=gzip.compress(b'{}'))
+    original_client = httpx.Client
+    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr('backend.providers.image.paid_generation_enabled', lambda: True)
+    monkeypatch.setenv('OPENAI_API_KEY', 'test-key')
+    settings = ImageSettings(provider='openai', openai_model='test-model', openai_quality='low', price_micros=20000)
+    with pytest.raises(RuntimeError, match='uncompressed'):
+        OpenAIImageProvider(settings).generate('castle', tmp_path/'image.png', lambda: None)
+    assert len(calls) == 1 and not (tmp_path/'image.png').exists()
+
+
+def test_openai_adapter_fails_closed_before_opening_a_connection(tmp_path, monkeypatch):
+    monkeypatch.setenv('OPENAI_API_KEY', 'fake-test-key')
+    monkeypatch.setattr('backend.providers.image.httpx.Client', lambda **kw: pytest.fail('must not open a client'))
+    settings = ImageSettings(provider='openai', openai_model='test-model', openai_quality='low', price_micros=20000)
+    with pytest.raises(RuntimeError, match='disabled'):
+        OpenAIImageProvider(settings).generate('castle', tmp_path / 'out.png', lambda: None)
+    assert not (tmp_path / 'out.png').exists()
 
 def test_paid_estimate_requires_fresh_explicit_approval(client, monkeypatch):
     monkeypatch.setenv('IMAGE_PROVIDER','openai')
@@ -90,6 +120,7 @@ def test_paid_worker_reserves_and_records_usage_without_paid_calls(client, monke
     monkeypatch.setenv('IMAGE_PROVIDER','openai')
     monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
     monkeypatch.setattr('backend.jobs.worker.paid_generation_enabled', lambda: True)
+    monkeypatch.setattr('backend.providers.image.paid_generation_enabled', lambda: True)
     monkeypatch.setenv('OPENAI_API_KEY','fake-test-key')
     monkeypatch.setenv('OPENAI_IMAGE_MODEL','test-model')
     monkeypatch.setenv('OPENAI_IMAGE_MAX_COST_USD','0.05')
@@ -124,6 +155,7 @@ def test_paid_timeout_remains_reserved_and_retry_cannot_exceed_limit(client, mon
     monkeypatch.setenv('IMAGE_PROVIDER','openai')
     monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
     monkeypatch.setattr('backend.jobs.worker.paid_generation_enabled', lambda: True)
+    monkeypatch.setattr('backend.providers.image.paid_generation_enabled', lambda: True)
     monkeypatch.setenv('OPENAI_API_KEY','fake-test-key')
     monkeypatch.setenv('OPENAI_IMAGE_MODEL','test-model')
     monkeypatch.setenv('OPENAI_IMAGE_MAX_COST_USD','0.05')
@@ -228,3 +260,17 @@ def test_runpod_worker_does_not_repeat_uncertain_submission(client, monkeypatch)
     assert state['status'] == 'failed' and 'outcome is uncertain' in state['error']
     assert state['images_attempted'] == 1 and state['reserved_micros'] == 50000
     assert calls == ['/v2/test-endpoint/run']
+
+
+def test_cost_breakdown_does_not_present_unknown_categories_as_free(client):
+    novel=client.post('/api/novels',json={'title':'Honest cost estimate'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'A dragon woke.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code==200
+    result=client.get(f"/api/chapters/{chapter['id']}/estimate")
+    assert result.status_code==200,result.text
+    estimate=result.json()
+    assert estimate['plan_revision']==1
+    assert estimate['total_estimate_complete'] is False
+    assert set(estimate['category_estimates'])=={'language_model','voice','image','video','sound'}
+    assert all(estimate['category_estimates'][name]['estimated_micros'] is None for name in ('language_model','voice','video','sound'))
+    assert 'not a complete episode total' in estimate['note']

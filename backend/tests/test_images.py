@@ -70,13 +70,13 @@ def test_comfy_history_retries_only_transient_reads(monkeypatch):
     import httpx
     from backend.providers.image import read_history
     sleeps = []; calls = []
-    class Client:
-        def get(self, url):
-            calls.append(url)
-            if len(calls) < 3: raise httpx.ReadTimeout('waiting')
-            return httpx.Response(200, json={'ok': True}, request=httpx.Request('GET', url))
+    def handler(request):
+        calls.append(str(request.url))
+        if len(calls) < 3: raise httpx.ReadTimeout('waiting',request=request)
+        return httpx.Response(200, json={'ok': True})
     monkeypatch.setattr('backend.providers.image.time.sleep', sleeps.append)
-    assert read_history(Client(), 'http://localhost/history/id', lambda: None) == {'ok': True}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert read_history(client, 'http://localhost/history/id', lambda: None) == {'ok': True}
     assert len(calls) == 3 and sleeps == [1,2]
 
 

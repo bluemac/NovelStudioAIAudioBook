@@ -1,0 +1,95 @@
+import React,{useRef,useState} from 'react';
+import {ActionGate,UncertainMutationError,actionFailureMessage,mutationErrorMessage} from './actionResult';
+import {validChapter} from './chapterImportRecovery';
+import {newCreationToken,submitPersistedCreation} from './pendingCreation';
+import {numericInputAllowed} from './numericInput';
+
+type Section={sourceIndex:number;title:string;text:string;selected:boolean;joinBefore?:string;joinFrom?:number};
+type Preview={sections:{title:string;text:string}[]};
+// Python validates Unicode code points; JavaScript's .length counts UTF-16 units.
+function characterCount(text:string):number {let count=0;for(const _character of text)count++;return count}
+function validPreview(value:unknown):value is Preview {
+ if(!value||typeof value!=='object'||Array.isArray(value))return false;
+ const sections=(value as {sections?:unknown}).sections;
+ return Array.isArray(sections)&&sections.length>0&&sections.length<=500&&sections.every(item=>item&&typeof item==='object'&&!Array.isArray(item)&&typeof item.title==='string'&&item.title.trim().length>0&&characterCount(item.title)<=200&&typeof item.text==='string'&&item.text.trim().length>0&&characterCount(item.text)<=200000)&&sections.reduce((sum,item)=>sum+characterCount(item.text),0)<=4000000;
+}
+
+export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged,onUncertain}:{novelId:number;nextNumber:number;disabled:boolean;onChanged:()=>Promise<void>;onUncertain:()=>void}){
+ const [sections,setSections]=useState<Section[]>([]),[page,setPage]=useState(0),[minimumNextNumber,setMinimumNextNumber]=useState(1),[startOverride,setStartOverride]=useState(''),[startOverrideInvalid,setStartOverrideInvalid]=useState(false),[refreshRequired,setRefreshRequired]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+ const gate=useRef(new ActionGate()),nextSectionId=useRef(0),cursorBySection=useRef<Record<number,number>>({});
+ const chosen=sections.filter(section=>section.selected);
+ const automaticStart=Math.max(nextNumber,minimumNextNumber);
+ const startNumber=startOverride===''?automaticStart:Number(startOverride);
+ const validStart=!startOverrideInvalid&&Number.isSafeInteger(startNumber)&&startNumber>=automaticStart&&startNumber<=2147483647;
+ async function preview(file:File){
+  if(!gate.current.begin())return;setBusy(true);setMessage('');setSections([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setRefreshRequired(false);
+  try{
+   const body=new FormData();body.append('file',file);
+   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),35000);
+   try{
+    const name=file.name.toLowerCase(),endpoint=name.endsWith('.txt')?'text-preview':name.endsWith('.pdf')?'pdf-preview':'epub-preview';
+    const response=await fetch(`/api/novels/${novelId}/${endpoint}`,{method:'POST',body,signal:controller.signal});
+    const data:unknown=await response.json().catch(()=>null);
+    if(!response.ok){const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;throw new Error(typeof detail==='string'?detail:'Could not read the file.')}
+    if(!validPreview(data))throw new Error('The preview response was invalid.');
+    nextSectionId.current=data.sections.length;cursorBySection.current={};
+    setSections(data.sections.map((section,index)=>({...section,sourceIndex:index,selected:false})));
+   }finally{clearTimeout(timer)}
+  }catch(error){setMessage(error instanceof Error&&error.name==='AbortError'?'The preview timed out.':actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
+ }
+ async function save(){
+  if(!gate.current.begin())return;
+  if(disabled||refreshRequired||!validStart||chosen.length<1||chosen.length>20||startNumber<1||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)){gate.current.end();return}
+  setBusy(true);setMessage('');
+  const chapters=chosen.map((item,index)=>({title:item.title,number:startNumber+index,text:item.text}));
+  try{
+   await submitPersistedCreation(window.localStorage,`chapter:${novelId}`,`chapter-batch:${novelId}`,newCreationToken(),async key=>{
+    const response=await fetch(`/api/novels/${novelId}/chapters/batch`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({chapters})});
+    const data:unknown=await response.json().catch(()=>null);
+    if(!response.ok){const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;const msg=mutationErrorMessage(response.status,detail);throw response.status>=500?new UncertainMutationError(msg):new Error(msg)}
+    if(!Array.isArray(data)||data.length!==chapters.length||!data.every(validChapter)||new Set(data.map(item=>item.id)).size!==data.length||data.some((item,index)=>(item as {novel_id?:unknown}).novel_id!==novelId||item.number!==chapters[index].number||item.title!==chapters[index].title||item.text!==chapters[index].text))throw new UncertainMutationError('The import may have completed, but its response was invalid. Refresh chapters before retrying.');
+    return data;
+   },()=>{setSections(current=>current.map(section=>({...section,selected:false})));onUncertain()});
+   setMinimumNextNumber(startNumber+chapters.length);setStartOverride('');setStartOverrideInvalid(false);setSections(current=>current.filter(section=>!section.selected));setPage(0);setMessage('Selected sections imported.');
+   try{await onChanged();setRefreshRequired(false)}catch{setRefreshRequired(true);setMessage('Sections were imported, but the chapter list could not refresh. Refresh before importing more.')}
+  }catch(error){setMessage(actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
+ }
+ function edit(id:number,patch:Partial<Section>){setSections(current=>current.map(item=>item.sourceIndex===id?{...item,...patch}:item))}
+ function split(index:number){
+  const section=sections[index],position=cursorBySection.current[section.sourceIndex];
+  if(sections.length>=500){setMessage('A preview can contain at most 500 sections.');return}
+  if(!Number.isInteger(position)||position<=0||position>=section.text.length||!section.text.slice(0,position).trim()||!section.text.slice(position).trim()) {setMessage('Place the cursor between two non-empty parts of the section.');return}
+  const before=section.text.charCodeAt(position-1),after=section.text.charCodeAt(position);
+  if(before>=0xd800&&before<=0xdbff&&after>=0xdc00&&after<=0xdfff){setMessage('Place the cursor outside the middle of a character.');return}
+  const suffix=' (continued)',newId=nextSectionId.current++;
+  setSections(current=>{if(current[index]!==section)return current;const copy=[...current];copy.splice(index,1,{...section,text:section.text.slice(0,position),selected:false},{...section,sourceIndex:newId,title:section.title.slice(0,200-suffix.length)+suffix,text:section.text.slice(position),selected:false,joinBefore:'',joinFrom:section.sourceIndex});for(let i=0;i<copy.length;i++)if(i!==index+1&&copy[i].joinFrom===section.sourceIndex)copy[i]={...copy[i],joinFrom:newId};return copy});
+  setMessage('Section split. Review and select both parts before importing.');
+ }
+ function move(index:number,direction:-1|1){
+  const target=index+direction,section=sections[index],neighbor=sections[target];if(!section||!neighbor)return;
+  setSections(current=>{if(current[index]!==section||current[target]!==neighbor)return current;const copy=[...current];[copy[index],copy[target]]=[copy[target],copy[index]];return copy});
+  setPage(Math.floor(target/20));setMessage('Section moved. Check the order and chapter boundaries before importing.');
+ }
+ function merge(index:number){
+  const first=sections[index],second=sections[index+1];if(!second)return;
+  const text=first.text+(second.joinFrom===first.sourceIndex?(second.joinBefore??'\n\n'):'\n\n')+second.text;
+  if(characterCount(text)>200000){setMessage('Merged text would exceed the 200,000-character chapter limit.');return}
+  setSections(current=>{if(current[index]!==first||current[index+1]!==second)return current;const copy=[...current];copy.splice(index,2,{...first,text,selected:false});for(let i=0;i<copy.length;i++)if(i!==index&&copy[i].joinFrom===first.sourceIndex)copy[i]={...copy[i],joinBefore:undefined,joinFrom:undefined};for(let i=0;i<copy.length;i++)if(i!==index&&copy[i].joinFrom===second.sourceIndex)copy[i]={...copy[i],joinFrom:first.sourceIndex};return copy});
+  setPage(Math.min(page,Math.floor((sections.length-2)/20)));setMessage('Sections merged. Review and select the result before importing.');
+ }
+
+ return <details><summary>Review EPUB, TXT or PDF sections before import</summary>
+  <p>EPUB reading-order sections, TXT chapter headings and extracted PDF pages may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Select up to 20 per import. Only use authorized, unencrypted text.</p>
+  <label htmlFor={`epub-preview-${novelId}`}>EPUB, UTF-8 TXT OR PDF FILE</label><input id={`epub-preview-${novelId}`} type="file" accept=".epub,.txt,.pdf" disabled={busy||disabled||refreshRequired} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void preview(file)}}/>
+  {sections.slice(page*20,page*20+20).map((section,offset)=>{const index=page*20+offset;return <details key={section.sourceIndex}><summary>Section {index+1}: {section.title}</summary>
+   <label className="effect-toggle"><input type="checkbox" checked={section.selected} disabled={busy||disabled} onChange={e=>edit(section.sourceIndex,{selected:e.target.checked})}/> Select for import</label>
+   <label htmlFor={`epub-title-${novelId}-${index}`}>CHAPTER TITLE</label><input id={`epub-title-${novelId}-${index}`} maxLength={200} value={section.title} disabled={busy||disabled} onChange={e=>edit(section.sourceIndex,{title:e.target.value})}/>
+   <label htmlFor={`epub-text-${novelId}-${index}`}>CHAPTER TEXT</label><textarea id={`epub-text-${novelId}-${index}`} maxLength={400000} value={section.text} disabled={busy||disabled} onSelect={e=>{cursorBySection.current[section.sourceIndex]=e.currentTarget.selectionStart}} onChange={e=>{cursorBySection.current[section.sourceIndex]=e.currentTarget.selectionStart;edit(section.sourceIndex,{text:e.target.value})}}/>
+   <div className="actions"><button type="button" className="secondary" disabled={busy||disabled||refreshRequired} onClick={()=>split(index)}>Split at cursor</button><button type="button" className="secondary" disabled={busy||disabled||refreshRequired||index===sections.length-1} onClick={()=>merge(index)}>Merge with next section</button><button type="button" className="secondary" disabled={busy||disabled||refreshRequired||index===0} onClick={()=>move(index,-1)}>Move section up</button><button type="button" className="secondary" disabled={busy||disabled||refreshRequired||index===sections.length-1} onClick={()=>move(index,1)}>Move section down</button></div>
+  </details>})}
+  {sections.length>20&&<div className="actions"><button type="button" className="secondary" disabled={busy||page===0} onClick={()=>setPage(page-1)}>Previous sections</button><span>Page {page+1} of {Math.ceil(sections.length/20)}</span><button type="button" className="secondary" disabled={busy||(page+1)*20>=sections.length} onClick={()=>setPage(page+1)}>Next sections</button></div>}
+  {refreshRequired&&<button type="button" className="secondary" disabled={busy} onClick={async()=>{if(!gate.current.begin())return;setBusy(true);try{await onChanged();setRefreshRequired(false);setMessage('Chapter list refreshed.')}catch{setMessage('Could not refresh chapters. Try again.')}finally{gate.current.end();setBusy(false)}}}>Refresh chapters before continuing</button>}
+  {sections.length>0&&<><label htmlFor={`epub-start-${novelId}`}>STARTING EPISODE NUMBER (OPTIONAL)</label><input id={`epub-start-${novelId}`} type="number" min={automaticStart} max={2147483647} value={startOverride} disabled={busy||disabled||refreshRequired} onChange={e=>{const valid=numericInputAllowed(e.currentTarget,true);setStartOverrideInvalid(!valid);if(valid)setStartOverride(e.currentTarget.value)}}/><p>Leave blank to start at episode {automaticStart}; a chosen number must be at least {automaticStart}.</p>{automaticStart>2147483647?<p role="alert">No episode numbers remain after the current highest number.</p>:!validStart&&<p role="alert">Enter a whole-number starting episode at or after {automaticStart}.</p>}{chosen.some(item=>characterCount(item.title)>200||characterCount(item.text)>200000)&&<p role="alert">A selected chapter exceeds the title or text character limit.</p>}<p>{chosen.length} selected; chapters will start at episode {validStart?startNumber:'—'} in the order shown. Unselected sections remain available after import.</p><button type="button" disabled={busy||disabled||refreshRequired||!validStart||chosen.length<1||chosen.length>20||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)} onClick={save}>Import selected sections</button></>}
+  {message&&<p role="status">{message}</p>}
+ </details>;
+}

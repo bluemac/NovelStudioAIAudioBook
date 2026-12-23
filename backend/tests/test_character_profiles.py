@@ -14,7 +14,7 @@ def test_profiles_and_aliases_are_scoped_and_do_not_leak_into_context(client):
     assert not any('Silver scar' in fact['content'] for fact in client.get(f"/api/chapters/{first['id']}/story-context").json())
     assert client.put(profile_url,json={'appearance':'x'*2001}).status_code == 422
     aliases_url = f'/api/characters/{character_id}/aliases'
-    alias = client.post(aliases_url,json={'name':'The   Wanderer'}).json()
+    alias = client.post(aliases_url,json={'name':'The   Wanderer','known_from':1}).json()
     assert client.post(aliases_url,json={'name':'the wanderer'}).status_code == 409
     assert client.post(aliases_url,json={'name':'MIRA'}).status_code == 409
     assert client.post(aliases_url,json={'name':'Narrator'}).status_code == 409
@@ -34,6 +34,45 @@ def test_profiles_and_aliases_are_scoped_and_do_not_leak_into_context(client):
     assert client.get(profile_url).json()['aliases'] == []
 
 
+def test_profile_revision_rejects_concurrent_edits_and_supports_legacy_clients(client):
+    from concurrent.futures import ThreadPoolExecutor
+    novel=client.post('/api/novels',json={'title':'Profile conflicts'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    url=f"/api/characters/{character['id']}/profile"
+    assert client.get(url).json()['revision'] == 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses=list(pool.map(lambda value:client.put(url,json={'appearance':value,'expected_revision':0}), ['A','B']))
+    assert sorted(response.status_code for response in responses)==[200,409]
+    current=client.get(url).json()
+    assert current['revision']==1 and current['profile']['appearance'] in ('A','B')
+    assert client.put(url,json={'appearance':'stale','expected_revision':0}).status_code == 409
+    assert client.get(url).json()['profile']['appearance']==current['profile']['appearance']
+    # Legacy clients remain supported, but do not receive conflict protection.
+    assert client.put(url,json={'appearance':'legacy'}).json()['revision']==2
+    assert client.put(url,json={'appearance':'latest','expected_revision':2}).json()['revision']==3
+
+
+def test_alias_revision_protects_chapter_updates_and_removal(client):
+    from concurrent.futures import ThreadPoolExecutor
+    novel=client.post('/api/novels',json={'title':'Alias conflicts'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    base=f"/api/characters/{character['id']}/aliases"
+    alias=client.post(base,json={'name':'Wanderer','known_from':1}).json()
+    assert alias['revision']==0
+    url=f"{base}/{alias['id']}"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses=list(pool.map(lambda value:client.patch(url,json={'name':'Wanderer','known_from':value,'expected_revision':0}), [2,3]))
+    assert sorted(response.status_code for response in responses)==[200,409]
+    assert client.delete(url,params={'expected_revision':0}).status_code==409
+    current=client.get(f"/api/characters/{character['id']}/profile").json()['aliases'][0]
+    assert current['revision']==1 and current['known_from'] in (2,3)
+    assert client.delete(url,params={'expected_revision':1}).status_code==204
+
+
 def test_character_suggestions_are_scoped_and_do_not_merge(client):
     novel = client.post('/api/novels', json={'title':'Suggestions'}).json()
     other = client.post('/api/novels', json={'title':'Other suggestions'}).json()
@@ -43,7 +82,7 @@ def test_character_suggestions_are_scoped_and_do_not_merge(client):
     discover(novel['id'],1,'Mira'); discover(novel['id'],2,'Mina'); discover(other['id'],1,'Mira')
     characters = client.get(f"/api/novels/{novel['id']}/characters").json()
     mira = next(c for c in characters if c['name']=='Mira')
-    assert client.post(f"/api/characters/{mira['id']}/aliases",json={'name':'Wanderer'}).status_code == 201
+    assert client.post(f"/api/characters/{mira['id']}/aliases",json={'name':'Wanderer','known_from':1}).status_code == 201
     endpoint = f"/api/novels/{novel['id']}/character-suggestions"
     suggestions = client.get(endpoint,params={'name':'wanderer'}).json()
     assert len(suggestions)==1 and suggestions[0]['name']=='Mira' and suggestions[0]['score']==1

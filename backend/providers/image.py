@@ -17,7 +17,9 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
 
 from . import media
-from ..services.costing.budget import dollars_to_micros, configured_monthly_limit
+from .http_safety import require_identity_encoding, bounded_json_request
+from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, paid_generation_enabled
+from ..jobs.retry import safe_read
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
@@ -50,17 +52,22 @@ class ImageSettings(BaseModel):
             if (url.scheme != 'http' or url.hostname not in ('localhost', '127.0.0.1', 'host.docker.internal')
                 or url.username or url.password or url.query or url.fragment or url.path not in ('', '/')):
                 raise ValueError('COMFYUI_URL must be a local HTTP server without credentials or a path')
+            try: url.port
+            except ValueError as exc: raise ValueError('COMFYUI_URL has an invalid port') from exc
             if not self.checkpoint.strip():
                 raise ValueError('Set COMFYUI_CHECKPOINT to an installed ComfyUI checkpoint filename')
         return self
 
-    def cache_key(self, prompt: str) -> str:
+    def cache_key(self, prompt: str, reference_key: str | None = None) -> str:
         exclude = {'price_micros'} | ({'seed_variant'} if not self.seed_variant else set())
         payload = {'schema': 'image-v2', 'settings': self.model_dump(exclude=exclude), 'prompt': prompt}
+        if reference_key is not None:
+            payload.update(reference_key=reference_key, reference_workflow='comfyui-img2img-v1', denoise=0.55)
         return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
-def configured_image_settings() -> ImageSettings:
-    provider = os.environ.get('IMAGE_PROVIDER', 'mock').lower()
+def configured_image_settings(provider_override: str | None = None, local_config: dict | None = None) -> ImageSettings:
+    local_config = local_config or {}
+    provider = (provider_override or os.environ.get('IMAGE_PROVIDER', 'mock')).lower()
     if provider == 'openai':
         configured_monthly_limit()
         price = dollars_to_micros(os.environ.get('OPENAI_IMAGE_MAX_COST_USD', '0'))
@@ -79,24 +86,15 @@ def configured_image_settings() -> ImageSettings:
         options = {'width': os.environ.get('COMFYUI_WIDTH', '1024'),
                    'height': os.environ.get('COMFYUI_HEIGHT', '576'),
                    'steps': os.environ.get('COMFYUI_STEPS', '20')}
-    return ImageSettings(provider=provider, url=os.environ.get('COMFYUI_URL', 'http://localhost:8188'),
-                         checkpoint=os.environ.get('COMFYUI_CHECKPOINT', ''),
-                         model_revision=os.environ.get('COMFYUI_MODEL_REVISION', ''), **options)
+    return ImageSettings(provider=provider, url=local_config.get('comfyui_url') or os.environ.get('COMFYUI_URL', 'http://localhost:8188'),
+                         checkpoint=local_config.get('comfyui_checkpoint') or os.environ.get('COMFYUI_CHECKPOINT', ''),
+                         model_revision=local_config.get('comfyui_model_revision') or os.environ.get('COMFYUI_MODEL_REVISION', ''), **options)
 
 def read_history(client: httpx.Client, url: str, check_cancel: Callable[[], None]) -> dict:
-    """Retry only idempotent reads; never automatically resubmit generation requests."""
-    for attempt in range(3):
-        check_cancel()
-        try:
-            response = client.get(url)
-            response.raise_for_status()
-            return response.json()
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code != 429 and exc.response.status_code < 500:
-                raise
-            if attempt == 2: raise RuntimeError('ComfyUI status check failed after retries') from exc
-            time.sleep(2 ** attempt)
-    raise AssertionError('unreachable')
+    """Retry only idempotent reads; never resubmit generation requests."""
+    def fetch():
+        return bounded_json_request(client,'GET',url,check_cancel)
+    return safe_read(fetch,check_cancel,time.sleep,'ComfyUI status check failed after retries')
 
 class ImageProvider(Protocol):
     def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None]) -> dict | None: ...
@@ -108,16 +106,19 @@ class MockImageProvider:
         seed_prompt = prompt if not self.settings.seed_variant else f'{prompt}\nseed-variant:{self.settings.seed_variant}'
         media.image(seed_prompt, output)
 
+def comfy_seed(prompt: str, seed_variant: int = 0) -> int:
+    seed_input = prompt if not seed_variant else f'{prompt}\nseed-variant:{seed_variant}'
+    return int(hashlib.sha256(seed_input.encode()).hexdigest()[:15], 16)
+
 class ComfyUIImageProvider:
     """Generate an image with a standard checkpoint and no arbitrary workflow nodes."""
     def __init__(self, settings: ImageSettings, timeout: float = 600):
         self.settings, self.timeout = settings, timeout
 
-    def workflow(self, prompt: str) -> dict:
+    def workflow(self, prompt: str, reference_name: str | None = None) -> dict:
         settings = self.settings
-        seed_input = prompt if not settings.seed_variant else f'{prompt}\nseed-variant:{settings.seed_variant}'
-        seed = int(hashlib.sha256(seed_input.encode()).hexdigest()[:15], 16)
-        return {
+        seed = comfy_seed(prompt, settings.seed_variant)
+        workflow = {
             '1': {'class_type': 'CheckpointLoaderSimple', 'inputs': {'ckpt_name': settings.checkpoint}},
             '2': {'class_type': 'CLIPTextEncode', 'inputs': {'text': prompt, 'clip': ['1', 1]}},
             '3': {'class_type': 'CLIPTextEncode', 'inputs': {'text': 'low quality, blurry, text, watermark', 'clip': ['1', 1]}},
@@ -126,17 +127,36 @@ class ComfyUIImageProvider:
             '6': {'class_type': 'VAEDecode', 'inputs': {'samples': ['5', 0], 'vae': ['1', 2]}},
             '7': {'class_type': 'SaveImage', 'inputs': {'filename_prefix': 'novelstudio', 'images': ['6', 0]}},
         }
+        if reference_name is not None:
+            # Standard ComfyUI nodes; this is image-to-image conditioning, not
+            # a guarantee of character identity or pose consistency.
+            workflow['8'] = {'class_type':'LoadImage', 'inputs':{'image':reference_name}}
+            workflow['9'] = {'class_type':'ImageScale', 'inputs':{'image':['8',0], 'upscale_method':'lanczos', 'width':settings.width, 'height':settings.height, 'crop':'center'}}
+            workflow['10'] = {'class_type':'VAEEncode', 'inputs':{'pixels':['9',0], 'vae':['1',2]}}
+            workflow['5']['inputs']['latent_image'] = ['10',0]
+            workflow['5']['inputs']['denoise'] = 0.55
+        return workflow
 
-    def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None]) -> None:
+    def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None], *, reference: Path | None = None) -> None:
         import re
         base = self.settings.url.rstrip('/')
         deadline = time.monotonic() + self.timeout
         check_cancel()
         with httpx.Client(timeout=30.0, trust_env=False, follow_redirects=False) as client:
+            reference_name = None
+            if reference is not None:
+                with reference.open('rb') as source: data = source.read(MAX_IMAGE_BYTES + 1)
+                if not data or len(data) > MAX_IMAGE_BYTES: raise RuntimeError('Reference image is empty or too large')
+                check_cancel()
+                filename = 'novelstudio-' + hashlib.sha256(data).hexdigest() + '.png'
+                result = bounded_json_request(client,'POST',base + '/upload/image',check_cancel,files={'image':(filename, data, 'image/png')},data={'type':'input', 'overwrite':'true'})
+                reference_name = result.get('name') if isinstance(result, dict) else None
+                if reference_name != filename or result.get('subfolder', '') not in ('', None) or result.get('type', 'input') != 'input':
+                    raise RuntimeError('ComfyUI returned an invalid reference upload response')
+                check_cancel()
             # Do not retry the submission: a timeout can still mean ComfyUI accepted it.
-            response = client.post(base + '/prompt', json={'prompt': self.workflow(prompt)})
-            response.raise_for_status()
-            prompt_id = response.json().get('prompt_id', '')
+            response = bounded_json_request(client,'POST',base + '/prompt',check_cancel,json={'prompt': self.workflow(prompt, reference_name)})
+            prompt_id = response.get('prompt_id', '')
             if not isinstance(prompt_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', prompt_id):
                 raise RuntimeError('ComfyUI did not return a valid prompt ID')
             while time.monotonic() < deadline:
@@ -150,8 +170,9 @@ class ComfyUIImageProvider:
                     if images:
                         image = images[0]
                         params = {key: image.get(key, '') for key in ('filename', 'subfolder', 'type')}
-                        with client.stream('GET', base + '/view', params=params) as result:
+                        with client.stream('GET', base + '/view', params=params, headers={'Accept-Encoding':'identity'}) as result:
                             result.raise_for_status()
+                            require_identity_encoding(result, 'ComfyUI image service')
                             chunks, total = [], 0
                             for chunk in result.iter_bytes():
                                 total += len(chunk)
@@ -180,15 +201,22 @@ class OpenAIImageProvider:
         if not self.api_key: raise RuntimeError('OPENAI_API_KEY is not configured on the worker')
 
     def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None]) -> dict | None:
+        # Enforce the safety gate at the adapter boundary as well as in the
+        # worker, so another caller cannot accidentally bypass the budget policy.
+        if not paid_generation_enabled():
+            raise RuntimeError('Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
         if len(prompt) > 8000: raise ValueError('Image prompts are limited to 8000 characters for paid generation')
         check_cancel()
         # POST requests are not retried: an interrupted response can still be billed.
-        with httpx.Client(timeout=300.0, follow_redirects=False) as client:
+        # Do not send the credential through environment-supplied proxies or
+        # trust configuration; provider routing must be explicit and direct.
+        with httpx.Client(timeout=300.0, trust_env=False, follow_redirects=False) as client:
             with client.stream('POST', 'https://api.openai.com/v1/images/generations',
-                headers={'Authorization': 'Bearer ' + self.api_key},
+                headers={'Authorization': 'Bearer ' + self.api_key, 'Accept-Encoding': 'identity'},
                 json={'model': self.settings.openai_model, 'prompt': prompt, 'size':'1536x1024',
                       'quality':self.settings.openai_quality, 'output_format':'png', 'n':1}) as response:
                 response.raise_for_status()
+                require_identity_encoding(response, 'OpenAI image service')
                 chunks, total = [], 0
                 for chunk in response.iter_bytes():
                     total += len(chunk)

@@ -1,37 +1,114 @@
 import asyncio
+from datetime import datetime, timezone
 from contextlib import suppress
 import hashlib
 import tempfile
+import shutil
 import io
 import json
+import logging
 import os
 from pathlib import Path
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query, WebSocket, WebSocketDisconnect
+from typing import Literal
+from uuid import UUID
+from urllib.parse import urlsplit
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query, Header, WebSocket, WebSocketDisconnect, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from sqlalchemy import select, update, delete, or_, func
+from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import select, update, delete, or_, func, text
 from sqlalchemy.exc import IntegrityError
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision
-from ..schemas import NovelCreate, NovelStyleUpdate, ChapterCreate, SyntheticSoundCreate, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, OverlapDecisionWrite
-from ..providers.director import configured_director
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
+from ..schemas import MAX_CHAPTER_NUMBER
+from ..providers.director import configured_director, abridge_plan
+from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
 from ..jobs.state import matches_plan
+from ..jobs.provider_limits import provider_slot
+from ..jobs.locks import cross_process_cache_lock
 from ..providers.media import VOICES, speech
-from ..providers.image import configured_image_settings
+from ..providers.image import configured_image_settings, comfy_seed
 from ..services.music import store_music
 from ..services.sound_synthesis import synthesize_sound
+from ..providers.sound.local_http import LocalSoundRecipe, SoundSubmissionUncertain, UNCERTAIN_SOUND_MESSAGE, SoundCacheDamaged, DAMAGED_SOUND_MESSAGE, configured_recipe, generate_cached
 from ..services.images import store_image
-from ..services.characters import name_index, normalize_name, suggest_characters
+from ..services.image_integrity import snapshot_image_hashes
+from ..services.cache_integrity import ensure_cache_integrity, ensure_missing_cache_may_be_created
+from ..services.audio_integrity import used_audio_paths, snapshot_audio_hashes
+from ..services.animation import validate_parallax_dimensions
+from ..services.reference_conditioning import snapshot_references
+from ..services.characters import name_index, normalize_name, suggest_characters, suggest_story_entities
+from ..services.creation_receipts import begin_creation, save_receipt, receipt_resources
 from ..services.timeline.projection import project_plan
+from ..services.timeline.document import TimelineDocument, document_from_plan, apply_document
+from ..services.timeline.multitrack import MultiTrackDocument, multitrack_from_plan, apply_multitrack
+from ..services.timeline.edit import TimelineWrite, apply_edits, VisualEdit, SoundEdit
 from ..services.provider_status import provider_status
-from ..services.imports import read_chapter
-from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, paid_generation_enabled
+from ..services.provider_preferences import selections as provider_selections
+from ..services.costing.planning import rates_for, estimate as planning_estimate
+from ..services.storage import measure as measure_storage
+from ..services.animation_planning import AnimationEstimateRequest, estimate as estimate_animation
+from ..providers.video import capabilities as video_capabilities
+from ..providers.video.local_http import configured_local_video
+from ..providers.video.lip_sync import configured_lip_sync
+from ..services.imports import read_chapter, read_epub_preview, read_text_preview, read_pdf_preview
+from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
+from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
+app.include_router(recurring_router)
+
+def local_browser_origin(origin: str) -> bool:
+    """Accept local browser origins without trusting arbitrary DNS names."""
+    try:
+        parsed = urlsplit(origin)
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            return False
+        return (parsed.scheme in ('http', 'https') and parsed.hostname in ('localhost', '127.0.0.1', '::1')
+                and not parsed.username and not parsed.password and parsed.path == ''
+                and not parsed.query and not parsed.fragment)
+    except ValueError:
+        return False
+
+def local_host_header(headers) -> bool:
+    """Reject non-loopback Host values, including DNS-rebinding names."""
+    values = headers.getlist('host')
+    if len(values) != 1 or any(char in values[0] for char in '/?#@'):
+        return False
+    try:
+        parsed = urlsplit('http://' + values[0])
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            return False
+        return (parsed.hostname in ('localhost', '127.0.0.1', '::1')
+                and parsed.path == '' and not parsed.query and not parsed.fragment)
+    except ValueError:
+        return False
+
+@app.middleware('http')
+async def reject_remote_browser_origins(request: Request, call_next):
+    if not local_host_header(request.headers):
+        return JSONResponse(status_code=400, content={'detail':'Host is not allowed'})
+    origin = request.headers.get('origin')
+    if origin is not None and not local_browser_origin(origin):
+        return JSONResponse(status_code=403, content={'detail':'Browser origin is not allowed'})
+    return await call_next(request)
+
+@app.exception_handler(RequestValidationError)
+async def validation_errors(request: Request, exc: RequestValidationError):
+    if request.url.path in ('/api/providers/preferences', '/api/pricing/planning-rates'):
+        # Do not echo accidental credentials in a rejected configuration body.
+        return JSONResponse(status_code=422, content={'detail':'Invalid non-secret provider configuration'})
+    return await request_validation_exception_handler(request, exc)
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5173', 'http://127.0.0.1:5173'], allow_methods=['*'], allow_headers=['*'])
-def obj(x): return {c.name: getattr(x, c.name) for c in x.__table__.columns if c.name not in ('plan_snapshot', 'voices_snapshot', 'voice_rates_snapshot', 'image_config', 'sound_snapshot', 'regenerated_sounds', 'image_assets_snapshot')}
+def obj(x):
+    result = {c.name: getattr(x, c.name) for c in x.__table__.columns if c.name not in ('plan_snapshot', 'voices_snapshot', 'voice_rates_snapshot', 'voice_config', 'voice_overrides_snapshot', 'animation_snapshot', 'lease_owner', 'image_config', 'sound_snapshot', 'sound_metadata_snapshot', 'music_metadata_snapshot', 'regenerated_sounds', 'image_assets_snapshot', 'image_hashes_snapshot', 'audio_hashes_snapshot', 'reference_snapshot', 'approved_estimate_token', 'normalized_subject', 'normalized_content', 'creation_marker', 'retry_marker')}
+    for field in ('scheduled_at','approval_expires_at','lease_heartbeat','lease_expires'):
+        if result.get(field) is not None: result[field] = result[field].replace(tzinfo=timezone.utc)
+    return result
 def normalized_plan_json(value):
     if not value: return value
     try: return Plan.model_validate_json(value).model_dump_json()
@@ -42,16 +119,118 @@ def require(db, cls, id):
     if not item: raise HTTPException(404, f'{cls.__name__} not found')
     return item
 @app.get('/api/health')
-def health(): return {'status':'ok', 'providers': {'director':os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':'offline system speech', 'image':os.environ.get('IMAGE_PROVIDER', 'mock'), 'video':'local FFmpeg', 'sound':'local procedural and uploaded audio'}}
+def health():
+    with Session() as db: preferences = provider_selections(db)
+    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'video':'local FFmpeg', 'sound':'local procedural and uploaded audio'}}
 @app.get('/api/providers/status')
-def check_provider_status(): return provider_status()
+def check_provider_status():
+    with Session() as db: preferences = provider_selections(db)
+    return provider_status(preferences)
+
+@app.get('/api/providers/preferences')
+def get_provider_preferences():
+    with Session() as db:
+        row = db.get(ProviderPreferences, 1)
+        return {**provider_selections(db), 'revision': row.revision if row else 0}
+
+@app.put('/api/providers/preferences')
+def update_provider_preferences(data: ProviderPreferencesWrite):
+    # Only selections are persisted; endpoints, model files and secrets remain
+    # backend configuration. Validation never contacts a provider.
+    try:
+        local = data.local_config.model_dump()
+        if data.director: configured_director(data.director, local)
+        if data.voice: configured_voice_settings(data.voice, local)
+        if data.image: configured_image_settings(data.image, local)
+        if data.video: configured_local_video(data.video, local)
+        if data.lip_sync: configured_lip_sync(data.lip_sync, local)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(400, 'Provider selection is not configured; check backend model, endpoint and voice settings') from exc
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        row = db.get(ProviderPreferences, 1)
+        if data.expected_revision is not None and data.expected_revision != (row.revision if row else 0):
+            raise HTTPException(409, 'Provider choices changed in another session; reload before saving')
+        if not row: row = ProviderPreferences(id=1); db.add(row)
+        for key in ('director', 'voice', 'image', 'video', 'lip_sync'): setattr(row, key, getattr(data, key))
+        row.local_config = data.local_config.model_dump_json()
+        row.revision = (row.revision or 0) + 1
+        db.commit(); return {**provider_selections(db), 'revision': row.revision}
+@app.get('/api/providers/capabilities')
+def image_capabilities():
+    with Session() as db: preferences = provider_selections(db)
+    provider = (preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock')).lower()
+    # Capability describes the implementation, not a live connectivity or quality check.
+    return {'image_provider':provider,
+            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'paid_providers':'unavailable'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'unavailable'},
+            'video':video_capabilities(preferences),
+            'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
+            'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
+            'image_details':{'seed_supported':provider in ('comfyui', 'runpod'), 'paid_generation':'disabled'},
+            'reference_conditioning':{'supported':provider == 'comfyui',
+                'workflow':'comfyui-img2img-v1' if provider == 'comfyui' else None,
+                'verification':'simulated-only' if provider == 'comfyui' else 'unavailable'},
+            'reference_sheet_generation':{'supported':provider in ('mock','comfyui'),
+                'mock':provider == 'mock', 'verification':'simulated-only' if provider in ('mock','comfyui') else 'unavailable'}}
+
 @app.get('/api/novels')
 def novels():
     with Session() as db: return [obj(x) for x in db.scalars(select(Novel).order_by(Novel.id.desc()))]
 @app.post('/api/novels', status_code=201)
-def create_novel(data: NovelCreate):
+def create_novel(data: NovelCreate, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
     with Session() as db:
-        x = Novel(**data.model_dump()); db.add(x); db.commit(); return obj(x)
+        payload=data.model_dump(); receipt=begin_creation(db,idempotency_key,'novel',payload)
+        if receipt: return obj(receipt_resources(db,receipt)[0])
+        x = Novel(**payload,creation_marker=str(idempotency_key) if idempotency_key else None); db.add(x); db.flush()
+        save_receipt(db,idempotency_key,'novel',payload,[x.id]); db.commit(); return obj(x)
+
+@app.get('/api/creation-receipts/{token}')
+def creation_receipt(token: UUID):
+    with Session() as db:
+        receipt=db.get(CreationReceipt,str(token))
+        if not receipt:
+            return JSONResponse(status_code=404,content={'code':'receipt_not_found','detail':'No committed creation receipt was found; the operation may still be processing'},headers={'Cache-Control':'no-store'})
+        if receipt.fingerprint=='':
+            return JSONResponse({'status':'abandoned','scope':receipt.scope,'resource_ids':[]},headers={'Cache-Control':'no-store'})
+        try: records=receipt_resources(db,receipt)
+        except HTTPException as exc:
+            if exc.status_code!=410: raise
+            return JSONResponse(status_code=410,content={'code':'receipt_unverifiable','detail':'The created records cannot be verified; manual review is required'},headers={'Cache-Control':'no-store'})
+        return JSONResponse({'status':'committed','scope':receipt.scope,'resource_ids':[record.id for record in records]},headers={'Cache-Control':'no-store'})
+
+@app.post('/api/creation-receipts/{token}/abandon')
+def abandon_creation(token: UUID, data: CreationAbandon):
+    with Session() as db:
+        # The tombstone and creation use the same write lock. A delayed import
+        # must observe the tombstone before creating any records.
+        db.execute(text('BEGIN IMMEDIATE'))
+        receipt=db.get(CreationReceipt,str(token))
+        if receipt:
+            if receipt.scope!=data.scope: raise HTTPException(409,'This operation key belongs to another scope')
+            if receipt.fingerprint!='': raise HTTPException(409,'This operation has already completed; refresh the created records')
+        else:
+            db.add(CreationReceipt(token=str(token),scope=data.scope,fingerprint='',resource_ids='[]'))
+            db.commit()
+        return {'status':'abandoned','scope':data.scope,'resource_ids':[]}
+
+@app.post('/api/creation-receipts/{token}/resolve-unverified')
+def resolve_unverified_creation(token: UUID, data: CreationResolve):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        receipt=db.get(CreationReceipt,str(token))
+        if not receipt: raise HTTPException(404,'Creation receipt not found')
+        if receipt.scope!=data.scope: raise HTTPException(409,'This operation key belongs to another scope')
+        if receipt.fingerprint=='': return {'status':'abandoned','scope':data.scope,'resource_ids':[]}
+        try: receipt_resources(db,receipt)
+        except HTTPException as exc:
+            if exc.status_code!=410: raise
+        else:
+            raise HTTPException(409,'This operation is verifiable; refresh the created records instead')
+        # The caller explicitly reviewed the records; preserve the token as a
+        # tombstone so a delayed keyed request cannot create anything later.
+        receipt.fingerprint='';receipt.resource_ids='[]';db.commit()
+        return {'status':'abandoned','scope':data.scope,'resource_ids':[]}
 
 @app.patch('/api/novels/{novel_id}/style')
 def update_novel_style(novel_id: int, data: NovelStyleUpdate):
@@ -63,13 +242,22 @@ async def upload_music(novel_id: int, file: UploadFile = File(...)):
     with Session() as db: require(db, Novel, novel_id)
     path = await store_music(novel_id, file)
     with Session() as db:
-        novel = require(db, Novel, novel_id); novel.music_path = path; db.commit(); return obj(novel)
+        novel = require(db, Novel, novel_id); novel.music_path = path; novel.music_metadata = '{}'; db.commit(); return obj(novel)
+
+@app.put('/api/novels/{novel_id}/music/metadata')
+def update_music_metadata(novel_id: int, data: MusicMetadataWrite):
+    with Session() as db:
+        novel = require(db, Novel, novel_id)
+        if not novel.music_path or novel.music_path != data.expected_music_path:
+            raise HTTPException(409, 'The background track changed; reload before saving its notes')
+        novel.music_metadata = json.dumps(data.model_dump(exclude={'expected_music_path'}), ensure_ascii=False)
+        db.commit(); return obj(novel)
 
 @app.delete('/api/novels/{novel_id}/music')
 def remove_music(novel_id: int):
     # Retain content-addressed files so old jobs remain reproducible.
     with Session() as db:
-        novel = require(db, Novel, novel_id); novel.music_path = None; db.commit(); return obj(novel)
+        novel = require(db, Novel, novel_id); novel.music_path = None; novel.music_metadata = '{}'; db.commit(); return obj(novel)
 
 @app.get('/api/novels/{novel_id}/sounds')
 def sound_library(novel_id: int):
@@ -97,6 +285,36 @@ def create_synthetic_sound(novel_id: int, data: SyntheticSoundCreate):
         sound = SoundAsset(novel_id=novel_id, name=data.name, path=path, source_type='procedural', generation_json=config)
         db.add(sound); db.commit(); return obj(sound)
 
+@app.get('/api/sound-provider')
+def sound_provider_status():
+    with Session() as db: preferences = provider_selections(db)
+    try:
+        configured_recipe('configuration check', 1, 0, preferences['local_config'])
+    except (RuntimeError, ValueError):
+        return {'available':False, 'detail':'Local sound configuration is invalid or incomplete; check the backend settings.'}
+    return {'available':True, 'detail':'Local sound service configured; connectivity and model quality have not been checked.'}
+
+@app.post('/api/novels/{novel_id}/sounds/generate-local', status_code=201)
+def create_local_sound(novel_id: int, data: LocalSoundCreate):
+    with Session() as db:
+        require(db, Novel, novel_id)
+        preferences = provider_selections(db)
+    try:
+        recipe=configured_recipe(data.prompt,data.duration,data.seed,preferences['local_config'])
+        with provider_slot('sound'):
+            path=generate_cached(novel_id,recipe,'library',lambda:None)
+    except SoundSubmissionUncertain as exc:
+        raise HTTPException(409, UNCERTAIN_SOUND_MESSAGE) from exc
+    except SoundCacheDamaged as exc:
+        raise HTTPException(409, DAMAGED_SOUND_MESSAGE) from exc
+    except Exception as exc:
+        logging.warning('Local sound generation failed: %s', type(exc).__name__)
+        raise HTTPException(503, 'Local sound generation failed; check the provider configuration and backend logs.') from exc
+    with Session() as db:
+        require(db, Novel, novel_id)
+        sound=SoundAsset(novel_id=novel_id,name=data.name,path=path,source_type='local_http',generation_json=recipe.model_dump_json())
+        db.add(sound); db.commit(); return obj(sound)
+
 @app.get('/api/sounds/{sound_id}/file')
 def sound_file(sound_id: int):
     with Session() as db:
@@ -104,6 +322,15 @@ def sound_file(sound_id: int):
         path = (ROOT / sound.path).resolve()
         if not path.is_relative_to(ROOT) or not path.is_file(): raise HTTPException(404, 'Sound effect file not found')
         return FileResponse(path, filename=path.name, content_disposition_type='inline')
+
+@app.put('/api/novels/{novel_id}/sounds/{sound_id}/metadata')
+def update_sound_metadata(novel_id: int, sound_id: int, data: SoundMetadataWrite):
+    with Session() as db:
+        require(db, Novel, novel_id)
+        sound = require(db, SoundAsset, sound_id)
+        if sound.novel_id != novel_id: raise HTTPException(404, 'Sound asset not found in this novel')
+        for key, value in data.model_dump().items(): setattr(sound, key, value)
+        db.commit(); return obj(sound)
 
 @app.get('/api/novels/{novel_id}/images')
 def image_library(novel_id: int):
@@ -131,39 +358,151 @@ def image_file(image_id: int):
         return FileResponse(path, media_type='image/png', filename=path.name, content_disposition_type='inline')
 
 @app.get('/api/novels/{novel_id}/chapters')
-def chapters(novel_id: int, q: str = ''):
+def chapters(novel_id: int, q: str = Query(default='', max_length=200)):
     with Session() as db:
         require(db, Novel, novel_id)
         query = select(Chapter).where(Chapter.novel_id == novel_id)
-        if q: query = query.where(Chapter.title.contains(q))
+        if q:
+            query = query.where(or_(Chapter.title.contains(q, autoescape=True), Chapter.text.contains(q, autoescape=True)))
         return [{**obj(x), 'plan': normalized_plan_json(x.plan)} for x in db.scalars(query.order_by(Chapter.number))]
 @app.post('/api/novels/{novel_id}/chapters', status_code=201)
-def create_chapter(novel_id: int, data: ChapterCreate):
+def create_chapter(novel_id: int, data: ChapterCreate, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
     with Session() as db:
+        scope=f'chapter:{novel_id}';payload=data.model_dump()
+        receipt=begin_creation(db,idempotency_key,scope,payload)
+        if receipt: return obj(receipt_resources(db,receipt)[0])
         require(db, Novel, novel_id)
         if db.scalar(select(Chapter).where(Chapter.novel_id == novel_id, Chapter.number == data.number)): raise HTTPException(409, 'Episode number already exists')
-        x = Chapter(novel_id=novel_id, **data.model_dump()); db.add(x)
-        try: db.commit()
+        x = Chapter(novel_id=novel_id, creation_marker=str(idempotency_key) if idempotency_key else None, **payload); db.add(x)
+        try:
+            db.flush(); save_receipt(db,idempotency_key,scope,payload,[x.id]); db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'Episode number already exists') from exc
         return obj(x)
+@app.post('/api/novels/{novel_id}/epub-preview')
+async def preview_epub(novel_id: int, file: UploadFile = File(...)):
+    with Session() as db: require(db, Novel, novel_id)
+    sections=await read_epub_preview(file)
+    return {'sections':sections, 'note':'Reading-order sections are candidates, not guaranteed chapter boundaries. Review before import.'}
+
+@app.post('/api/novels/{novel_id}/pdf-preview')
+async def preview_pdf(novel_id: int, file: UploadFile = File(...)):
+    with Session() as db: require(db, Novel, novel_id)
+    sections = await read_pdf_preview(file)
+    return {'sections': sections, 'note': 'Pages are candidates, not guaranteed chapter boundaries. Review and merge as needed.'}
+
+@app.post('/api/novels/{novel_id}/text-preview')
+async def preview_text(novel_id: int, file: UploadFile = File(...)):
+    with Session() as db: require(db, Novel, novel_id)
+    sections = await read_text_preview(file)
+    return {'sections': sections, 'note': 'Detected headings are candidates, not guaranteed chapter boundaries. Review before import.'}
+
+@app.post('/api/novels/{novel_id}/chapters/batch', status_code=201)
+def create_chapter_batch(novel_id: int, data: ChapterBatchCreate, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+    with Session() as db:
+        scope=f'chapter-batch:{novel_id}';payload=[chapter.model_dump() for chapter in data.chapters]
+        receipt=begin_creation(db,idempotency_key,scope,payload)
+        if receipt:return [obj(record) for record in receipt_resources(db,receipt)]
+        require(db, Novel, novel_id)
+        records=[Chapter(novel_id=novel_id,creation_marker=str(idempotency_key) if idempotency_key else None,**chapter.model_dump()) for chapter in data.chapters]
+        db.add_all(records)
+        try:
+            db.flush();save_receipt(db,idempotency_key,scope,payload,[record.id for record in records]);db.commit()
+        except IntegrityError as exc:
+            db.rollback();raise HTTPException(409,'An episode number is already in use; no chapters were imported') from exc
+        return [obj(record) for record in records]
+
 @app.post('/api/novels/{novel_id}/import', status_code=201)
-async def import_file(novel_id: int, file: UploadFile = File(...), number: int = Query(default=1, ge=1)):
-    return create_chapter(novel_id, await read_chapter(file, number))
+async def import_file(novel_id: int, file: UploadFile = File(...), number: int = Query(default=1, ge=1, le=MAX_CHAPTER_NUMBER), idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+    return create_chapter(novel_id, await read_chapter(file, number), idempotency_key)
 
 @app.post('/api/novels/{novel_id}/import-many', status_code=201)
-async def import_files(novel_id: int, files: list[UploadFile] = File(...), number: int = Query(default=1, ge=1)):
+async def import_files(novel_id: int, files: list[UploadFile] = File(...), number: int = Query(default=1, ge=1, le=MAX_CHAPTER_NUMBER), idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
     if not 1 <= len(files) <= 20: raise HTTPException(400, 'Import between 1 and 20 files at a time')
+    if number + len(files) - 1 > MAX_CHAPTER_NUMBER: raise HTTPException(400, 'Batch episode numbers exceed the supported limit')
     with Session() as db: require(db, Novel, novel_id)
     parsed = [await read_chapter(file, number + index) for index, file in enumerate(files)]
     with Session() as db:
+        scope=f'chapter-batch:{novel_id}'; payload=[chapter.model_dump() for chapter in parsed]
+        receipt=begin_creation(db,idempotency_key,scope,payload)
+        if receipt: return [obj(record) for record in receipt_resources(db,receipt)]
         require(db, Novel, novel_id)
-        records = [Chapter(novel_id=novel_id, **chapter.model_dump()) for chapter in parsed]
+        records = [Chapter(novel_id=novel_id, creation_marker=str(idempotency_key) if idempotency_key else None, **chapter.model_dump()) for chapter in parsed]
         db.add_all(records)
-        try: db.commit()
+        try:
+            db.flush(); save_receipt(db,idempotency_key,scope,payload,[record.id for record in records]); db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'An episode number is already in use; no files were imported') from exc
         return [obj(record) for record in records]
+
+@app.get('/api/novels/{novel_id}/story-entities')
+def list_story_entities(novel_id: int, chapter: int | None = Query(default=None, ge=1, le=MAX_CHAPTER_NUMBER), q: str = Query(default='', max_length=200)):
+    with Session() as db:
+        require(db, Novel, novel_id)
+        query = select(StoryEntity).where(StoryEntity.novel_id == novel_id)
+        if chapter is not None: query = query.where(StoryEntity.known_from <= chapter)
+        entities = list(db.scalars(query.order_by(StoryEntity.name, StoryEntity.id)))
+        needle = normalize_name(q)
+        return [obj(entity) for entity in entities if not needle or needle in entity.normalized_name][:100]
+
+@app.post('/api/novels/{novel_id}/story-entities', status_code=201)
+def create_story_entity(novel_id: int, data: StoryEntityCreate):
+    with Session() as db:
+        require(db, Novel, novel_id)
+        name = data.name
+        if data.character_id is not None:
+            character = require(db, Character, data.character_id)
+            if character.novel_id != novel_id: raise HTTPException(404, 'Character not found in this novel')
+            name = character.name
+        entity = StoryEntity(novel_id=novel_id, category=data.category, name=name,
+                             normalized_name=normalize_name(name), known_from=data.known_from, character_id=data.character_id)
+        db.add(entity)
+        try: db.commit()
+        except IntegrityError as exc:
+            db.rollback(); raise HTTPException(409, 'This character already has a linked story entity in this novel') from exc
+        return obj(entity)
+
+@app.get('/api/story-facts/{fact_id}/entities')
+def fact_entities(fact_id: int):
+    with Session() as db:
+        require(db, StoryFact, fact_id)
+        rows=db.execute(select(StoryEntity,StoryFactEntity.id).join(StoryFactEntity,StoryFactEntity.entity_id==StoryEntity.id).where(StoryFactEntity.fact_id==fact_id).order_by(StoryEntity.name))
+        return [{**obj(entity),'link_id':link_id} for entity,link_id in rows]
+
+@app.post('/api/story-facts/{fact_id}/entities', status_code=201)
+def link_fact_entity(fact_id: int, data: StoryEntityLinkWrite):
+    with Session() as db:
+        # Keep the chapter-validity check atomic with fact edits and deletion.
+        db.execute(text('BEGIN IMMEDIATE'))
+        fact = require(db, StoryFact, fact_id)
+        entity = require(db, StoryEntity, data.entity_id)
+        if entity.novel_id != fact.novel_id: raise HTTPException(404, 'Entity not found in this novel')
+        if entity.known_from > fact.start_chapter: raise HTTPException(400, 'Entity is not known when this fact starts')
+        link = StoryFactEntity(fact_id=fact.id, entity_id=entity.id); db.add(link)
+        try: db.commit()
+        except IntegrityError as exc:
+            db.rollback(); raise HTTPException(409, 'This entity is already linked') from exc
+        return {**obj(entity),'link_id':link.id}
+
+@app.delete('/api/story-facts/{fact_id}/entities/{entity_id}', status_code=204)
+def unlink_fact_entity(fact_id: int, entity_id: int, expected_link_id: int | None = Query(default=None, gt=0, le=9223372036854775807)):
+    from fastapi import Response
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        require(db, StoryFact, fact_id)
+        link = db.scalar(select(StoryFactEntity).where(StoryFactEntity.fact_id == fact_id, StoryFactEntity.entity_id == entity_id))
+        if not link: raise HTTPException(404, 'Entity link not found')
+        if expected_link_id is not None and expected_link_id != link.id:
+            raise HTTPException(409, 'Entity link changed; refresh it before unlinking')
+        db.delete(link); db.commit()
+    return Response(status_code=204)
+
+@app.get('/api/story-facts/{fact_id}/evidence')
+def fact_evidence(fact_id: int):
+    with Session() as db:
+        require(db, StoryFact, fact_id)
+        proposals = db.scalars(select(ContinuityProposal).where(ContinuityProposal.accepted_fact_id == fact_id))
+        return [{'chapter_id': proposal.chapter_id, 'proposal_id':proposal.id, 'source':json.loads(proposal.data_json)} for proposal in proposals]
 
 @app.get('/api/novels/{novel_id}/story-facts')
 def story_facts(novel_id: int):
@@ -174,53 +513,77 @@ def story_facts(novel_id: int):
 @app.get('/api/novels/{novel_id}/story-fact-overlaps')
 def story_fact_overlaps(novel_id: int):
     with Session() as db:
+        # Keep the facts and their link signatures in the same SQLite snapshot.
+        db.execute(text('BEGIN'))
         require(db, Novel, novel_id)
         return possible_overlaps(db, novel_id)
 
 @app.get('/api/novels/{novel_id}/story-fact-decisions')
 def story_fact_decisions(novel_id: int):
     with Session() as db:
+        db.execute(text('BEGIN'))
         require(db, Novel, novel_id)
-        decisions = list(db.scalars(select(OverlapDecision).where(OverlapDecision.novel_id == novel_id)))
+        decisions = list(db.scalars(select(OverlapDecision).where(OverlapDecision.novel_id == novel_id, OverlapDecision.decision != 'reopened')))
         result = []
         for decision in decisions:
             first, second = db.get(StoryFact, decision.first_id), db.get(StoryFact, decision.second_id)
             if first and second:
-                result.append({**obj(decision), 'current':decision.signature == pair_signature(first, second),
+                result.append({**obj(decision), 'current':decision.signature == pair_signature(first, second, db),
                                'first':obj(first), 'second':obj(second)})
         return result
 
 @app.post('/api/novels/{novel_id}/story-fact-decisions')
 def decide_story_fact_overlap(novel_id: int, data: OverlapDecisionWrite):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         require(db, Novel, novel_id)
         first_id, second_id = sorted([data.first_id, data.second_id])
         first, second = require(db, StoryFact, first_id), require(db, StoryFact, second_id)
         if first.novel_id != novel_id or second.novel_id != novel_id:
             raise HTTPException(404, 'Facts not found in this novel')
-        if (first.category != second.category or first.subject.strip().lower() != second.subject.strip().lower()
-            or first.content.strip().lower() == second.content.strip().lower()
+        first_entities = set(db.scalars(select(StoryFactEntity.entity_id).where(StoryFactEntity.fact_id == first.id)))
+        second_entities = set(db.scalars(select(StoryFactEntity.entity_id).where(StoryFactEntity.fact_id == second.id)))
+        same_subject = first.normalized_subject == second.normalized_subject
+        if (first.category != second.category or not (same_subject or first_entities.intersection(second_entities))
+            or first.normalized_content == second.normalized_content
             or (first.end_chapter is not None and first.end_chapter < second.start_chapter)
             or (second.end_chapter is not None and second.end_chapter < first.start_chapter)):
             raise HTTPException(400, 'These facts are not an overlapping pair')
+        signature = pair_signature(first, second, db)
+        if data.expected_signature is not None and data.expected_signature != signature:
+            raise HTTPException(409, 'These facts or their links changed; refresh before reviewing')
         decision = db.scalar(select(OverlapDecision).where(OverlapDecision.first_id == first_id, OverlapDecision.second_id == second_id))
+        review_version = f'{decision.id}:{decision.revision}' if decision else 'none'
+        if data.expected_review_version is not None and data.expected_review_version != review_version:
+            raise HTTPException(409, 'This pair was reviewed elsewhere; refresh before reviewing')
         if not decision:
             decision = OverlapDecision(novel_id=novel_id, first_id=first_id, second_id=second_id)
             db.add(decision)
-        decision.signature = pair_signature(first, second); decision.decision = data.decision
+        else:
+            decision.revision += 1
+        decision.signature = signature; decision.decision = data.decision
         try: db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'This pair was already reviewed; refresh and retry') from exc
         return obj(decision)
 
 @app.delete('/api/novels/{novel_id}/story-fact-decisions/{decision_id}', status_code=204)
-def reopen_story_fact_overlap(novel_id: int, decision_id: int):
+def reopen_story_fact_overlap(novel_id: int, decision_id: int, expected_signature: str | None = None, expected_decision: str | None = None, expected_revision: int | None = None):
     from fastapi import Response
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         require(db, Novel, novel_id)
         decision = require(db, OverlapDecision, decision_id)
         if decision.novel_id != novel_id: raise HTTPException(404, 'Decision not found in this novel')
-        db.delete(decision); db.commit()
+        if decision.decision == 'reopened': raise HTTPException(404, 'Review is already reopened')
+        if ((expected_signature is not None and expected_signature != decision.signature)
+                or (expected_decision is not None and expected_decision != decision.decision)
+                or (expected_revision is not None and expected_revision != decision.revision)):
+            raise HTTPException(409, 'This review changed; refresh before reopening it')
+        # Preserve the review identity and monotonic version across reopen cycles.
+        decision.decision = 'reopened'
+        decision.revision += 1
+        db.commit()
     return Response(status_code=204)
 
 @app.post('/api/novels/{novel_id}/story-facts', status_code=201)
@@ -230,25 +593,39 @@ def create_story_fact(novel_id: int, data: StoryFactWrite):
         fact = StoryFact(novel_id=novel_id, **data.model_dump()); db.add(fact); db.commit(); return obj(fact)
 
 @app.put('/api/story-facts/{fact_id}')
-def update_story_fact(fact_id: int, data: StoryFactWrite):
+def update_story_fact(fact_id: int, data: StoryFactUpdate):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         fact = require(db, StoryFact, fact_id)
-        for key, value in data.model_dump().items(): setattr(fact, key, value)
+        if data.expected_revision is not None and data.expected_revision != fact.revision:
+            raise HTTPException(409, 'Story fact changed; reload it before saving')
+        source_chapters = db.scalars(select(Chapter.number).join(ContinuityProposal, ContinuityProposal.chapter_id == Chapter.id).where(ContinuityProposal.accepted_fact_id == fact_id))
+        if any(data.start_chapter < number for number in source_chapters):
+            raise HTTPException(400, 'A fact cannot start before its source chapter')
+        linked = db.scalars(select(StoryEntity).join(StoryFactEntity, StoryFactEntity.entity_id == StoryEntity.id).where(StoryFactEntity.fact_id == fact_id))
+        if any(data.start_chapter < entity.known_from for entity in linked):
+            raise HTTPException(400, 'A linked entity is not known when this fact starts')
+        for key, value in data.model_dump(exclude={'expected_revision'}).items(): setattr(fact, key, value)
+        fact.revision += 1
         db.commit(); return obj(fact)
 
 @app.delete('/api/story-facts/{fact_id}', status_code=204)
-def delete_story_fact(fact_id: int):
+def delete_story_fact(fact_id: int, expected_revision: int | None = Query(default=None, ge=0)):
     from fastapi import Response
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         fact = require(db, StoryFact, fact_id)
+        if expected_revision is not None and expected_revision != fact.revision:
+            raise HTTPException(409, 'Story fact changed; reload it before deleting')
+        db.execute(delete(StoryFactEntity).where(StoryFactEntity.fact_id == fact_id))
         db.execute(delete(OverlapDecision).where(or_(OverlapDecision.first_id == fact_id, OverlapDecision.second_id == fact_id)))
-        db.execute(update(ContinuityProposal).where(ContinuityProposal.accepted_fact_id == fact_id).values(accepted_fact_id=None))
+        db.execute(update(ContinuityProposal).where(ContinuityProposal.accepted_fact_id == fact_id).values(accepted_fact_id=None,revision=ContinuityProposal.revision+1))
         db.delete(fact); db.commit()
     return Response(status_code=204)
 
 def proposal_object(proposal):
     return {'id':proposal.id, 'chapter_id':proposal.chapter_id, 'status':proposal.status,
-            'accepted_fact_id':proposal.accepted_fact_id, 'data':json.loads(proposal.data_json)}
+            'revision':proposal.revision, 'accepted_fact_id':proposal.accepted_fact_id, 'data':json.loads(proposal.data_json)}
 
 @app.get('/api/chapters/{chapter_id}/continuity-proposals')
 def list_continuity_proposals(chapter_id: int):
@@ -261,10 +638,12 @@ def extract_continuity_proposals(chapter_id: int):
     with Session() as db:
         chapter = require(db, Chapter, chapter_id)
         try:
-            proposals = configured_extractor().extract(chapter, context_for_chapter(db, chapter))
+            with provider_slot('director'):
+                proposals = configured_extractor(provider_selections(db)['local_config']).extract(chapter, context_for_chapter(db, chapter))
             validate_sources(proposals, chapter)
         except Exception as exc:
-            raise HTTPException(502, f'Continuity extraction failed: {exc}') from exc
+            logging.warning('Continuity extraction failed: %s', type(exc).__name__)
+            raise HTTPException(502, 'Continuity extraction failed; check the provider and review the chapter.') from exc
         existing = {p.fingerprint for p in db.scalars(select(ContinuityProposal).where(ContinuityProposal.chapter_id == chapter_id))}
         for fact in proposals.facts:
             data = fact.model_dump_json()
@@ -277,45 +656,83 @@ def extract_continuity_proposals(chapter_id: int):
             db.rollback(); raise HTTPException(409, 'Another extraction saved proposals; refresh and retry') from exc
         return [proposal_object(p) for p in db.scalars(select(ContinuityProposal).where(ContinuityProposal.chapter_id == chapter_id).order_by(ContinuityProposal.id))]
 
-@app.post('/api/continuity-proposals/{proposal_id}/accept')
-def accept_continuity_proposal(proposal_id: int, data: StoryFactWrite):
+@app.get('/api/continuity-proposals/{proposal_id}/entity-suggestions')
+def proposal_entity_suggestions(proposal_id: int, subject: str = Query(min_length=1, max_length=200), chapter: int | None = Query(default=None, ge=1, le=MAX_CHAPTER_NUMBER)):
     with Session() as db:
         proposal = require(db, ContinuityProposal, proposal_id)
+        source = require(db, Chapter, proposal.chapter_id)
+        effective = chapter if chapter is not None else source.number
+        if effective < source.number: raise HTTPException(400, 'A fact cannot start before its source chapter')
+        return suggest_story_entities(db, source.novel_id, subject, effective)
+
+@app.post('/api/continuity-proposals/{proposal_id}/accept')
+def accept_continuity_proposal(proposal_id: int, data: ProposalAccept):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        proposal = require(db, ContinuityProposal, proposal_id)
+        if data.expected_revision is not None and data.expected_revision != proposal.revision:
+            raise HTTPException(409, 'Proposal changed; reload it before reviewing')
         chapter = require(db, Chapter, proposal.chapter_id)
         if data.start_chapter < chapter.number: raise HTTPException(400, 'A fact cannot start before its source chapter')
         if proposal.status == 'accepted':
             fact = db.get(StoryFact, proposal.accepted_fact_id) if proposal.accepted_fact_id else None
             if fact: return obj(fact)
             raise HTTPException(409, 'This proposal was already accepted; its fact no longer exists')
-        claimed = db.execute(update(ContinuityProposal).where(ContinuityProposal.id == proposal_id, ContinuityProposal.status == 'pending').values(status='accepting'))
+        if data.entity_id is not None:
+            entity = require(db, StoryEntity, data.entity_id)
+            if entity.novel_id != chapter.novel_id: raise HTTPException(404, 'Entity not found in this novel')
+            if entity.known_from > data.start_chapter: raise HTTPException(400, 'Entity is not known when this fact starts')
+        claimed = db.execute(update(ContinuityProposal).where(ContinuityProposal.id == proposal_id, ContinuityProposal.status == 'pending').values(status='accepting',revision=ContinuityProposal.revision+1))
         if not claimed.rowcount: raise HTTPException(409, 'Proposal has already been reviewed')
-        fact = StoryFact(novel_id=chapter.novel_id, **data.model_dump()); db.add(fact); db.flush()
+        fact = StoryFact(novel_id=chapter.novel_id, **data.model_dump(exclude={'entity_id','expected_revision'})); db.add(fact); db.flush()
+        if data.entity_id is not None: db.add(StoryFactEntity(fact_id=fact.id, entity_id=data.entity_id))
         proposal.status = 'accepted'; proposal.accepted_fact_id = fact.id; db.commit()
         return obj(fact)
 
 @app.post('/api/continuity-proposals/{proposal_id}/reject')
-def reject_continuity_proposal(proposal_id: int):
+def reject_continuity_proposal(proposal_id: int, expected_revision: int | None = Query(default=None, ge=0, le=9223372036854775807)):
     with Session() as db:
         require(db, ContinuityProposal, proposal_id)
-        result = db.execute(update(ContinuityProposal).where(ContinuityProposal.id == proposal_id, ContinuityProposal.status == 'pending').values(status='rejected'))
+        conditions=[ContinuityProposal.id == proposal_id, ContinuityProposal.status == 'pending']
+        if expected_revision is not None: conditions.append(ContinuityProposal.revision == expected_revision)
+        result = db.execute(update(ContinuityProposal).where(*conditions).values(status='rejected',revision=ContinuityProposal.revision+1))
         if not result.rowcount: raise HTTPException(409, 'Proposal has already been reviewed')
         db.commit(); return {'status':'rejected'}
+
+@app.post('/api/continuity-proposals/{proposal_id}/reopen')
+def reopen_continuity_proposal(proposal_id: int, expected_revision: int | None = Query(default=None, ge=0, le=9223372036854775807)):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        require(db, ContinuityProposal, proposal_id)
+        conditions=[ContinuityProposal.id==proposal_id,ContinuityProposal.status.in_(['rejected','accepted']),ContinuityProposal.accepted_fact_id.is_(None)]
+        if expected_revision is not None: conditions.append(ContinuityProposal.revision==expected_revision)
+        changed=db.execute(update(ContinuityProposal).where(*conditions).values(status='pending',revision=ContinuityProposal.revision+1))
+        if not changed.rowcount:
+            raise HTTPException(409, 'Only rejected proposals or proposals whose accepted fact was removed can be reopened')
+        db.commit()
+        proposal=db.get(ContinuityProposal,proposal_id);db.refresh(proposal)
+        return proposal_object(proposal)
 
 @app.get('/api/chapters/{chapter_id}/story-context')
 def story_context(chapter_id: int):
     with Session() as db: return context_for_chapter(db, require(db, Chapter, chapter_id))
 
-def resolve_plan_characters(db, novel_id: int, plan: Plan):
+def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
     characters = list(db.scalars(select(Character).where(Character.novel_id == novel_id)))
     by_id = {c.id: c for c in characters}
-    index = name_index(db, novel_id)
+    index = name_index(db, novel_id, chapter_number)
+    all_names = name_index(db, novel_id)
     def resolve(name):
         name = name.strip()
-        if not name or name == 'Narrator': return name
+        if not name: return name
+        if len(name) > 200:
+            raise HTTPException(422, 'Character names in a scene cannot exceed 200 characters')
         normalized = normalize_name(name)
+        if normalized == normalize_name('Narrator'): return 'Narrator'
         matches = index.get(normalized, set())
         if len(matches) > 1: raise HTTPException(409, f'Ambiguous character name: {name}; resolve aliases first')
         if matches: return by_id[next(iter(matches))].name
+        if normalized in all_names: raise HTTPException(409, 'This name is an alias with no applicable chapter; review its known-from chapter before using it')
         used = {c.voice_id for c in characters} | {'en-us'}
         voice = next((v for v in VOICES if v not in used), [v for v in VOICES if v != 'en-us'][len(characters) % (len(VOICES) - 1)])
         character = Character(novel_id=novel_id, name=name, voice_id=voice, description='')
@@ -323,13 +740,17 @@ def resolve_plan_characters(db, novel_id: int, plan: Plan):
         characters.append(character); by_id[character.id] = character; index[normalized] = {character.id}
         return character.name
     for scene in plan.scenes:
-        scene.characters = list(dict.fromkeys(resolve(name) for name in scene.characters if name.strip()))
+        scene.characters = list(dict.fromkeys(resolved for name in scene.characters if name.strip()
+                                              if (resolved := resolve(name)) != 'Narrator'))
         for segment in scene.segments: segment.speaker = resolve(segment.speaker)
 
 def persist_plan_revision(db, chapter, plan, expected_revision):
     if any(scene.chapter_id != chapter.id for scene in plan.scenes):
         raise HTTPException(400, 'Scene chapter ID mismatch')
-    resolve_plan_characters(db, chapter.novel_id, plan)
+    # Serialize identity resolution with other plan saves and alias creation.
+    # Director/provider work has already finished before this short write lock.
+    db.execute(text('BEGIN IMMEDIATE'))
+    resolve_plan_characters(db, chapter.novel_id, plan, chapter.number)
     serialized = plan.model_dump_json()
     result = db.execute(update(Chapter).where(Chapter.id == chapter.id, Chapter.plan_revision == expected_revision)
                         .values(plan=serialized, status='review', plan_revision=Chapter.plan_revision + 1))
@@ -349,6 +770,112 @@ def chapter_timeline(chapter_id: int):
         if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
         return project_plan(Plan.model_validate_json(chapter.plan), chapter.plan_revision)
 
+@app.patch('/api/chapters/{chapter_id}/timeline')
+def edit_chapter_timeline(chapter_id: int, data: TimelineWrite):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        if chapter.plan_revision != data.expected_revision:
+            raise HTTPException(409, 'The plan changed since it was opened; reload before saving')
+        for edit in data.edits:
+            if isinstance(edit, VisualEdit) and 'image_asset_id' in edit.model_fields_set and edit.image_asset_id is not None:
+                asset = db.get(ImageAsset, edit.image_asset_id)
+                if not asset or asset.novel_id != chapter.novel_id: raise HTTPException(400, 'Image asset is not available in this novel')
+            if isinstance(edit, SoundEdit) and 'asset_id' in edit.model_fields_set and edit.asset_id is not None:
+                asset = db.get(SoundAsset, edit.asset_id)
+                if not asset or asset.novel_id != chapter.novel_id: raise HTTPException(400, 'Sound asset is not available in this novel')
+        try: plan = apply_edits(Plan.model_validate_json(chapter.plan), data.edits)
+        except ValueError as exc: raise HTTPException(422, str(exc)) from exc
+        revision = persist_plan_revision(db, chapter, plan, data.expected_revision)
+        return {'plan': plan, 'timeline': project_plan(plan, revision)}
+
+@app.get('/api/chapters/{chapter_id}/timeline-v2')
+def chapter_timeline_v2(chapter_id: int):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        return document_from_plan(Plan.model_validate_json(chapter.plan), chapter.plan_revision)
+
+@app.get('/api/chapters/{chapter_id}/timeline-v2/revisions/{revision}')
+def historical_timeline_v2(chapter_id: int, revision: int):
+    with Session() as db:
+        require(db, Chapter, chapter_id)
+        saved = db.scalar(select(PlanRevision).where(PlanRevision.chapter_id == chapter_id, PlanRevision.version == revision))
+        if not saved: raise HTTPException(404, 'Timeline revision not found')
+        return document_from_plan(Plan.model_validate_json(saved.plan_json), revision)
+
+@app.put('/api/chapters/{chapter_id}/timeline-v2')
+def save_timeline_v2(chapter_id: int, document: TimelineDocument):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        if document.revision is None or document.revision != chapter.plan_revision:
+            raise HTTPException(409, 'The timeline changed since it was opened; reload before saving')
+        try: plan = apply_document(Plan.model_validate_json(chapter.plan), document)
+        except ValueError as exc: raise HTTPException(422, str(exc)) from exc
+        image_ids = {scene.image_asset_id for scene in plan.scenes if scene.image_asset_id is not None} | {scene.parallax_mask_asset_id for scene in plan.scenes if scene.parallax_mask_asset_id is not None}
+        sound_ids = {cue.asset_id for scene in plan.scenes for cue in scene.sound_cues}
+        images = set(db.scalars(select(ImageAsset.id).where(ImageAsset.novel_id == chapter.novel_id, ImageAsset.id.in_(image_ids)))) if image_ids else set()
+        sounds = set(db.scalars(select(SoundAsset.id).where(SoundAsset.novel_id == chapter.novel_id, SoundAsset.id.in_(sound_ids)))) if sound_ids else set()
+        if images != image_ids or sounds != sound_ids: raise HTTPException(400, 'A timeline asset is not available in this novel')
+        reference_ids = {scene.reference_item_id for scene in plan.scenes if scene.reference_item_id is not None}
+        if reference_ids:
+            references = set(db.scalars(select(CharacterReferenceItem.id).join(Character, Character.id == CharacterReferenceItem.character_id)
+                .where(Character.novel_id == chapter.novel_id, CharacterReferenceItem.id.in_(reference_ids))))
+            if references != reference_ids: raise HTTPException(400, 'A timeline reference is not available in this novel')
+        revision = persist_plan_revision(db, chapter, plan, document.revision)
+        return {'plan':plan, 'timeline':document_from_plan(plan, revision)}
+
+@app.get('/api/chapters/{chapter_id}/timeline-v3')
+def chapter_timeline_v3(chapter_id: int):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        return multitrack_from_plan(Plan.model_validate_json(chapter.plan), chapter.plan_revision)
+
+@app.get('/api/chapters/{chapter_id}/timeline-v3/revisions/{revision}')
+def historical_timeline_v3(chapter_id: int, revision: int):
+    with Session() as db:
+        require(db, Chapter, chapter_id)
+        saved = db.scalar(select(PlanRevision).where(PlanRevision.chapter_id == chapter_id, PlanRevision.version == revision))
+        if not saved: raise HTTPException(404, 'Timeline revision not found')
+        return multitrack_from_plan(Plan.model_validate_json(saved.plan_json), revision)
+
+@app.put('/api/chapters/{chapter_id}/timeline-v3')
+def save_timeline_v3(chapter_id: int, document: MultiTrackDocument):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        if document.revision is None or document.revision != chapter.plan_revision:
+            raise HTTPException(409, 'The timeline changed since it was opened; reload before saving')
+        try: plan = apply_multitrack(Plan.model_validate_json(chapter.plan), document)
+        except ValueError as exc: raise HTTPException(422, str(exc)) from exc
+        image_ids = {scene.image_asset_id for scene in plan.scenes if scene.image_asset_id is not None} | {scene.parallax_mask_asset_id for scene in plan.scenes if scene.parallax_mask_asset_id is not None} | {cut.image_asset_id for scene in plan.scenes for cut in scene.visual_cuts}
+        sound_ids = {cue.asset_id for scene in plan.scenes for cue in [*scene.sound_cues, *scene.music_clips]}
+        images = set(db.scalars(select(ImageAsset.id).where(ImageAsset.novel_id == chapter.novel_id, ImageAsset.id.in_(image_ids)))) if image_ids else set()
+        sounds = set(db.scalars(select(SoundAsset.id).where(SoundAsset.novel_id == chapter.novel_id, SoundAsset.id.in_(sound_ids)))) if sound_ids else set()
+        if images != image_ids or sounds != sound_ids: raise HTTPException(400, 'A timeline asset is not available in this novel')
+        reference_ids = {scene.reference_item_id for scene in plan.scenes if scene.reference_item_id is not None}
+        if reference_ids:
+            references = set(db.scalars(select(CharacterReferenceItem.id).join(Character, Character.id == CharacterReferenceItem.character_id).where(Character.novel_id == chapter.novel_id, CharacterReferenceItem.id.in_(reference_ids))))
+            if references != reference_ids: raise HTTPException(400, 'A timeline reference is not available in this novel')
+        revision = persist_plan_revision(db, chapter, plan, document.revision)
+        return {'plan':plan, 'timeline':multitrack_from_plan(plan, revision)}
+
+@app.get('/api/jobs/{job_id}/timeline-v3')
+def job_timeline_v3(job_id: int):
+    with Session() as db:
+        job = require(db, Job, job_id)
+        if not job.plan_snapshot: raise HTTPException(400, 'This legacy job has no saved plan snapshot')
+        return multitrack_from_plan(Plan.model_validate_json(job.plan_snapshot), job.plan_revision_snapshot)
+
+@app.get('/api/jobs/{job_id}/timeline-v2')
+def job_timeline_v2(job_id: int):
+    with Session() as db:
+        job = require(db, Job, job_id)
+        if not job.plan_snapshot: raise HTTPException(400, 'This legacy job has no saved plan snapshot')
+        return document_from_plan(Plan.model_validate_json(job.plan_snapshot), job.plan_revision_snapshot)
+
 @app.get('/api/chapters/{chapter_id}/plan-revisions')
 def list_plan_revisions(chapter_id: int):
     with Session() as db:
@@ -359,17 +886,44 @@ def list_plan_revisions(chapter_id: int):
 
 @app.put('/api/chapters/{chapter_id}/plan-revisions')
 def save_plan_revision(chapter_id: int, data: PlanRevisionWrite):
+    # Validate new edits without making historical plan snapshots unreadable.
+    for scene in data.plan.scenes:
+        if scene.target_duration is not None:
+            if any(item.offset >= scene.target_duration for item in scene.sound_cues):
+                raise HTTPException(422, 'Sound cue starts outside the scene target duration')
+            if any(item.start_offset is not None and item.start_offset >= scene.target_duration for item in scene.segments):
+                raise HTTPException(422, 'Speech starts outside the scene target duration')
     with Session() as db:
         chapter = require(db, Chapter, chapter_id)
+        # Match the v3 timeline endpoint's ownership checks when saving from the studio.
+        image_ids = {scene.image_asset_id for scene in data.plan.scenes if scene.image_asset_id is not None} | {scene.parallax_mask_asset_id for scene in data.plan.scenes if scene.parallax_mask_asset_id is not None} | {cut.image_asset_id for scene in data.plan.scenes for cut in scene.visual_cuts}
+        sound_ids = {cue.asset_id for scene in data.plan.scenes for cue in [*scene.sound_cues, *scene.music_clips]}
+        images = set(db.scalars(select(ImageAsset.id).where(ImageAsset.novel_id == chapter.novel_id, ImageAsset.id.in_(image_ids)))) if image_ids else set()
+        sounds = set(db.scalars(select(SoundAsset.id).where(SoundAsset.novel_id == chapter.novel_id, SoundAsset.id.in_(sound_ids)))) if sound_ids else set()
+        if images != image_ids or sounds != sound_ids: raise HTTPException(400, 'A timeline asset is not available in this novel')
+        reference_ids = {scene.reference_item_id for scene in data.plan.scenes if scene.reference_item_id is not None}
+        if reference_ids:
+            references = set(db.scalars(select(CharacterReferenceItem.id).join(Character, Character.id == CharacterReferenceItem.character_id).where(Character.novel_id == chapter.novel_id, CharacterReferenceItem.id.in_(reference_ids))))
+            if references != reference_ids: raise HTTPException(400, 'A timeline reference is not available in this novel')
         version = persist_plan_revision(db, chapter, data.plan, data.expected_revision)
         return {'current_revision':version, 'plan':data.plan}
 
 @app.post('/api/chapters/{chapter_id}/analyze')
-def analyze_chapter(chapter_id: int):
+def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0)):
     with Session() as db:
         chapter = require(db, Chapter, chapter_id); novel = require(db, Novel, chapter.novel_id)
-        try: plan = configured_director().analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
-        except Exception as exc: raise HTTPException(502, f'Director failed: {exc}')
+        if expected_revision is not None and chapter.plan_revision != expected_revision:
+            raise HTTPException(409, 'The plan changed since it was opened; reload before analyzing')
+        try:
+            with provider_slot('director'):
+                preferences = provider_selections(db)
+                plan = configured_director(preferences['director'], preferences['local_config']).analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
+        except Exception as exc:
+            logging.warning('Director failed: %s', type(exc).__name__)
+            raise HTTPException(502, 'Director failed; check the provider and review the chapter.') from exc
+        if mode == 'abridged':
+            try: plan=abridge_plan(plan)
+            except ValueError as exc: raise HTTPException(400, str(exc)) from exc
         persist_plan_revision(db, chapter, plan, chapter.plan_revision)
         return plan
 @app.put('/api/chapters/{chapter_id}/plan')
@@ -397,41 +951,152 @@ def character_profile(character_id: int):
         require(db, Character, character_id)
         profile = db.get(CharacterProfile, character_id)
         aliases = list(db.scalars(select(CharacterAlias).where(CharacterAlias.character_id == character_id).order_by(CharacterAlias.id)))
-        return {'profile': json.loads(profile.profile_json) if profile else {}, 'aliases': [obj(alias) for alias in aliases]}
+        return {'profile': json.loads(profile.profile_json) if profile else {}, 'revision': profile.revision if profile else 0, 'aliases': [obj(alias) for alias in aliases]}
 
 @app.put('/api/characters/{character_id}/profile')
 def update_character_profile(character_id: int, data: CharacterProfileWrite):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         require(db, Character, character_id)
         profile = db.get(CharacterProfile, character_id)
-        if not profile: profile = CharacterProfile(character_id=character_id); db.add(profile)
-        profile.profile_json = data.model_dump_json(); db.commit()
-        return data
+        revision = profile.revision if profile else 0
+        if data.expected_revision is not None and data.expected_revision != revision:
+            raise HTTPException(409, 'Character profile changed; reload it before saving')
+        if not profile: profile = CharacterProfile(character_id=character_id, revision=0); db.add(profile)
+        profile.profile_json = data.model_dump_json(exclude={'expected_revision'})
+        profile.revision = revision + 1
+        db.commit()
+        return {**data.model_dump(exclude={'expected_revision'}), 'revision': profile.revision}
 
 @app.post('/api/characters/{character_id}/aliases', status_code=201)
 def add_character_alias(character_id: int, data: CharacterAliasWrite):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         character = require(db, Character, character_id)
         normalized = normalize_name(data.name)
         if len(normalized) > 200: raise HTTPException(422, 'Normalized alias is too long')
         if normalize_name('Narrator') == normalized: raise HTTPException(409, 'Narrator is reserved')
         if name_index(db, character.novel_id).get(normalized): raise HTTPException(409, 'This name or alias is already in use in this novel')
-        alias = CharacterAlias(novel_id=character.novel_id, character_id=character_id, name=data.name, normalized=normalized)
+        alias = CharacterAlias(novel_id=character.novel_id, character_id=character_id, name=data.name, normalized=normalized, known_from=data.known_from)
         db.add(alias)
         try: db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'This alias is already in use in this novel') from exc
         return obj(alias)
 
+@app.patch('/api/characters/{character_id}/aliases/{alias_id}')
+def update_character_alias(character_id: int, alias_id: int, data: CharacterAliasWrite):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        character = require(db, Character, character_id)
+        alias = require(db, CharacterAlias, alias_id)
+        if alias.character_id != character.id: raise HTTPException(404, 'Alias not found for this character')
+        if data.expected_revision is not None and data.expected_revision != alias.revision:
+            raise HTTPException(409, 'Alias changed; reload it before saving')
+        if normalize_name(data.name) != alias.normalized: raise HTTPException(400, 'Changing the alias name requires creating a new alias')
+        alias.known_from = data.known_from
+        alias.revision += 1
+        db.commit(); return obj(alias)
+
 @app.delete('/api/characters/{character_id}/aliases/{alias_id}', status_code=204)
-def remove_character_alias(character_id: int, alias_id: int):
+def remove_character_alias(character_id: int, alias_id: int, expected_revision: int | None = Query(default=None, ge=0)):
     from fastapi import Response
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         require(db, Character, character_id)
         alias = require(db, CharacterAlias, alias_id)
         if alias.character_id != character_id: raise HTTPException(404, 'Alias not found for this character')
+        if expected_revision is not None and expected_revision != alias.revision:
+            raise HTTPException(409, 'Alias changed; reload it before removing')
         db.delete(alias); db.commit()
     return Response(status_code=204)
+
+def reference_job_object(job):
+    return {'id':job.id, 'character_id':job.character_id, 'status':job.status, 'error':job.error,
+            'reference_id':job.reference_id, 'cancel_requested':bool(job.cancel_requested), 'created_at':job.created_at}
+
+@app.get('/api/characters/{character_id}/reference-jobs')
+def character_reference_jobs(character_id: int, before_id: int | None = Query(default=None, gt=0, le=9223372036854775807), limit: int = Query(default=20, ge=1, le=100)):
+    with Session() as db:
+        require(db, Character, character_id)
+        query=select(ReferenceGenerationJob).where(ReferenceGenerationJob.character_id == character_id)
+        if before_id is not None: query=query.where(ReferenceGenerationJob.id < before_id)
+        return [reference_job_object(job) for job in db.scalars(query.order_by(ReferenceGenerationJob.id.desc()).limit(limit))]
+
+@app.get('/api/reference-jobs/{job_id}')
+def get_reference_job(job_id: int):
+    with Session() as db:
+        return reference_job_object(require(db,ReferenceGenerationJob,job_id))
+
+@app.post('/api/characters/{character_id}/reference-jobs', status_code=202)
+def create_reference_job(character_id: int, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+    with Session() as db:
+        scope=f'reference-job:{character_id}';payload={'character_id':character_id}
+        receipt=begin_creation(db,idempotency_key,scope,payload)
+        if receipt:return reference_job_object(receipt_resources(db,receipt)[0])
+        character = require(db, Character, character_id)
+        novel = require(db, Novel, character.novel_id)
+        preferences = provider_selections(db)
+        try: settings = configured_image_settings(preferences['image'], preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
+        if settings.provider not in ('mock', 'comfyui'):
+            raise HTTPException(403, 'Reference-sheet generation is unavailable for this provider')
+        profile = db.get(CharacterProfile, character.id)
+        data = json.loads(profile.profile_json) if profile else {}
+        details = '; '.join(str(data.get(field, '')) for field in ('appearance','apparent_age','hair','eyes','clothing') if data.get(field))
+        prompt = (f'{novel.style}. Character reference sheet: {character.name}. {character.description}. {details}. '
+                  'Show the same character in front, side, and back views, with varied expressions and poses. Clear consistent costume, neutral background.')[:8000]
+        job = ReferenceGenerationJob(character_id=character.id, status='queued', prompt=prompt, image_config=settings.model_dump_json(),creation_marker=str(idempotency_key) if idempotency_key else None)
+        db.add(job)
+        try:
+            db.flush();save_receipt(db,idempotency_key,scope,payload,[job.id]);db.commit()
+        except IntegrityError as exc:
+            db.rollback(); raise HTTPException(409, 'A reference-sheet job is already active for this character') from exc
+        return reference_job_object(job)
+
+@app.post('/api/reference-jobs/{job_id}/cancel')
+def cancel_reference_job(job_id: int):
+    with Session() as db:
+        require(db, ReferenceGenerationJob, job_id)
+        queued=db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id==job_id, ReferenceGenerationJob.status=='queued')
+                          .values(status='cancelled',cancel_requested=1))
+        if not queued.rowcount:
+            running=db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id==job_id, ReferenceGenerationJob.status=='running')
+                               .values(cancel_requested=1))
+            if not running.rowcount: raise HTTPException(409, 'Reference job is not active')
+        db.commit()
+        job=db.get(ReferenceGenerationJob,job_id); db.refresh(job)
+        return reference_job_object(job)
+
+@app.post('/api/reference-jobs/{job_id}/retry')
+def retry_reference_job(job_id: int, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+    with Session() as db:
+        scope=f'reference-retry:{job_id}';payload={'job_id':job_id}
+        receipt=begin_creation(db,idempotency_key,scope,payload)
+        if receipt:return reference_job_object(receipt_resources(db,receipt)[0])
+        require(db, ReferenceGenerationJob, job_id)
+        try:
+            changed=db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id==job_id, ReferenceGenerationJob.status.in_(['failed','cancelled']))
+                               .values(status='queued',cancel_requested=0,error=None,retry_marker=str(idempotency_key) if idempotency_key else None))
+            if not changed.rowcount: raise HTTPException(409, 'Only failed or cancelled reference jobs can be retried')
+            save_receipt(db,idempotency_key,scope,payload,[job_id])
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback(); raise HTTPException(409, 'Another reference-sheet job is active for this character') from exc
+        job=db.get(ReferenceGenerationJob,job_id);db.refresh(job)
+        return reference_job_object(job)
+
+@app.get('/api/chapters/{chapter_id}/available-references')
+def chapter_available_references(chapter_id: int):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        rows = db.execute(select(CharacterReferenceItem, Character).join(Character, Character.id == CharacterReferenceItem.character_id)
+            .join(ImageAsset, ImageAsset.id == CharacterReferenceItem.image_asset_id)
+            .where(Character.novel_id == chapter.novel_id, ImageAsset.novel_id == chapter.novel_id, CharacterReferenceItem.approved == 1,
+                   CharacterReferenceItem.start_chapter.is_not(None), CharacterReferenceItem.start_chapter <= chapter.number,
+                   or_(CharacterReferenceItem.end_chapter.is_(None), CharacterReferenceItem.end_chapter >= chapter.number))
+            .order_by(Character.name, CharacterReferenceItem.id))
+        return [{**obj(item), 'character_name':character.name} for item, character in rows]
 
 @app.get('/api/characters/{character_id}/references')
 def list_character_references(character_id: int):
@@ -447,9 +1112,15 @@ def save_reference_item(db, character, data, item=None):
     if item is None:
         item = CharacterReferenceItem(character_id=character.id, image_asset_id=image.id)
         db.add(item)
+    else:
+        if data.expected_revision is not None and data.expected_revision != item.revision:
+            raise HTTPException(409, 'Reference changed since it was loaded; reload it before saving')
+        item.revision += 1
     if item.id and legacy and legacy.image_asset_id == item.image_asset_id and (not data.approved or data.image_asset_id != item.image_asset_id):
         db.delete(legacy)
-    for key, value in data.model_dump().items(): setattr(item, key, value)
+    if item.id and item.image_asset_id != image.id:
+        item.generation_json = None
+    for key, value in data.model_dump(exclude={'expected_revision'}).items(): setattr(item, key, value)
     try: db.commit()
     except IntegrityError as exc:
         db.rollback(); raise HTTPException(409, 'This illustration is already in the character reference library') from exc
@@ -463,24 +1134,30 @@ def add_character_reference_item(character_id: int, data: ReferenceItemWrite):
 @app.put('/api/characters/{character_id}/references/{item_id}')
 def update_character_reference_item(character_id: int, item_id: int, data: ReferenceItemWrite):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         character = require(db, Character, character_id); item = require(db, CharacterReferenceItem, item_id)
         if item.character_id != character_id: raise HTTPException(404, 'Reference not found for this character')
         return save_reference_item(db, character, data, item)
 
 @app.delete('/api/characters/{character_id}/references/{item_id}', status_code=204)
-def delete_character_reference_item(character_id: int, item_id: int):
+def delete_character_reference_item(character_id: int, item_id: int, expected_revision: int | None = Query(default=None, ge=0)):
     from fastapi import Response
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         require(db, Character, character_id); item = require(db, CharacterReferenceItem, item_id)
         if item.character_id != character_id: raise HTTPException(404, 'Reference not found for this character')
+        if expected_revision is not None and expected_revision != item.revision:
+            raise HTTPException(409, 'Reference changed since it was loaded; reload it before removing')
         legacy = db.get(CharacterReference, character_id)
         if legacy and legacy.image_asset_id == item.image_asset_id: db.delete(legacy)
+        db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.reference_id == item.id).values(reference_id=None))
         db.delete(item); db.commit()
     return Response(status_code=204)
 
 @app.put('/api/characters/{character_id}/reference')
 def update_character_reference(character_id: int, data: CharacterReferenceUpdate):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         character = require(db, Character, character_id)
         reference = db.get(CharacterReference, character_id)
         if data.image_asset_id is not None:
@@ -490,55 +1167,121 @@ def update_character_reference(character_id: int, data: CharacterReferenceUpdate
         old_id = reference.image_asset_id if reference else None
         if old_id is not None and old_id != data.image_asset_id:
             old_item = db.scalar(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id == character_id, CharacterReferenceItem.image_asset_id == old_id))
-            if old_item: old_item.approved = 0
+            if old_item and old_item.approved:
+                old_item.approved = 0; old_item.revision += 1
         if data.image_asset_id is None:
             if reference: db.delete(reference)
         else:
             if reference: reference.image_asset_id = image.id
             else: db.add(CharacterReference(character_id=character.id, image_asset_id=image.id))
             item = db.scalar(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id == character_id, CharacterReferenceItem.image_asset_id == image.id))
-            if item: item.approved = 1
+            if item:
+                if not item.approved:
+                    item.approved = 1; item.revision += 1
             else: db.add(CharacterReferenceItem(character_id=character_id, image_asset_id=image.id, label='Legacy reference', approved=1))
         db.commit()
         return {'character_id': character_id, 'reference_image_id': data.image_asset_id}
+
+@app.get('/api/characters/{character_id}')
+def get_character(character_id: int):
+    with Session() as db: return obj(require(db, Character, character_id))
 
 @app.put('/api/characters/{character_id}')
 def update_character(character_id: int, data: CharacterUpdate):
     if data.voice_id not in VOICES: raise HTTPException(400, 'Unknown offline voice')
     with Session() as db:
-        c = require(db, Character, character_id); c.description = data.description; c.voice_id = data.voice_id
-        if data.speaking_rate is not None: c.speaking_rate = data.speaking_rate
-        db.commit(); return obj(c)
-@app.get('/api/characters/{character_id}/voice-preview')
-def voice_preview(character_id: int):
+        require(db, Character, character_id)
+        values={'description':data.description, 'voice_id':data.voice_id, 'revision':Character.revision+1}
+        if data.speaking_rate is not None: values['speaking_rate']=data.speaking_rate
+        if 'voice_provider' in data.model_fields_set: values['voice_provider']=data.voice_provider
+        conditions=[Character.id==character_id]
+        if data.expected_revision is not None: conditions.append(Character.revision==data.expected_revision)
+        changed=db.execute(update(Character).where(*conditions).values(**values))
+        if not changed.rowcount:
+            db.rollback();raise HTTPException(409, 'Character changed elsewhere; review the current version before saving')
+        db.commit()
+        c=db.get(Character,character_id);db.refresh(c);return obj(c)
+def voice_preview_configuration(character_id: int):
     with Session() as db:
         character = require(db, Character, character_id)
-        name, voice, rate = character.name, character.voice_id, character.speaking_rate
+        name, voice, rate, provider_override = character.name, character.voice_id, character.speaking_rate, character.voice_provider
+        preferences = provider_selections(db)
+    try: voice_settings = configured_voice_settings(provider_override or preferences['voice'], preferences['local_config'])
+    except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
+    if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.model_dump_json()).encode()).hexdigest()
+    return content, voice, rate, voice_settings, key
+
+@app.get('/api/characters/{character_id}/voice-preview')
+def voice_preview(character_id: int):
+    content, voice, rate, voice_settings, key = voice_preview_configuration(character_id)
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
     path = folder / (key + '.wav')
-    if not path.exists():
-        with tempfile.NamedTemporaryFile(dir=folder, suffix='.wav', delete=False) as tmp:
-            temp = Path(tmp.name)
-        try:
-            speech(content, voice, temp, speed=rate); temp.replace(path)
-        except Exception as exc:
-            temp.unlink(missing_ok=True)
-            raise HTTPException(503, f'Voice preview failed: {exc}') from exc
+    pending = folder / (key + '.preview.pending')
+    def check_cache(check):
+        try: check()
+        except ValueError as exc:
+            raise HTTPException(409, 'Voice preview cache is missing or changed; reset the voice preview and press play.') from exc
+    try:
+        with cross_process_cache_lock(folder/'preview-locks'/key):
+            if path.is_symlink(): raise RuntimeError('Invalid preview cache path')
+            if not path.exists():
+                check_cache(lambda: ensure_missing_cache_may_be_created(path, 'preview'))
+                if voice_settings.provider=='local_http' and (pending.exists() or pending.is_symlink()):
+                    raise HTTPException(409, 'The previous preview may still have run. Check the local voice service, then reset the preview before trying again.')
+                with tempfile.NamedTemporaryFile(dir=folder, suffix='.wav', delete=False) as tmp:
+                    temp = Path(tmp.name)
+                try:
+                    with provider_slot('voice'):
+                        if voice_settings.provider == 'system': speech(content, voice, temp, speed=rate)
+                        else:
+                            if voice_settings.provider=='local_http':
+                                with pending.open('x',encoding='utf-8') as marker:
+                                    marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
+                            def piper_revision():
+                                with Session() as db:
+                                    return effective_piper_revision(provider_selections(db)['local_config'])
+                            provider = voice_provider(voice_settings, piper_revision) if voice_settings.provider == 'piper' else voice_provider(voice_settings)
+                            provider.synthesize(content, voice, temp, '', rate, lambda: None)
+                    temp.replace(path)
+                finally: temp.unlink(missing_ok=True)
+            check_cache(lambda: ensure_cache_integrity(path, 'preview'))
+            if voice_settings.provider=='local_http': pending.unlink(missing_ok=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.warning('Voice preview failed: %s', type(exc).__name__)
+        raise HTTPException(503, 'Voice preview failed; check the voice provider and backend logs.') from exc
     return FileResponse(path, filename='voice-preview.wav', media_type='audio/wav', content_disposition_type='inline')
+
+@app.delete('/api/characters/{character_id}/voice-preview', status_code=204)
+def clear_voice_preview(character_id: int):
+    _, _, _, _, key = voice_preview_configuration(character_id)
+    folder=ROOT/'cache';folder.mkdir(exist_ok=True)
+    path=folder/(key+'.wav');sidecar=path.with_name(path.name+'.sha256');pending=folder/(key+'.preview.pending')
+    try:
+        with cross_process_cache_lock(folder/'preview-locks'/key):
+            path.unlink(missing_ok=True)
+            sidecar.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
+    except OSError as exc:
+        raise HTTPException(500, 'Could not clear the voice preview cache; check storage.') from exc
+    from fastapi import Response
+    return Response(status_code=204)
 
 @app.get('/api/voices')
 def voices(): return VOICES
 def generation_image_count(plan, regenerated: set[int] | None = None):
     regenerated = regenerated or set()
-    return len({scene.visual_prompt for index, scene in enumerate(plan.scenes)
+    return len({(scene.visual_prompt, scene.reference_item_id) for index, scene in enumerate(plan.scenes)
                 if index not in regenerated and scene.image_asset_id is None}) + len(regenerated)
 
-def estimate_for_chapter(db, chapter):
+def estimate_for_chapter(db, chapter, preferences=None):
     if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
     try:
-        settings = configured_image_settings()
+        preferences = preferences if preferences is not None else provider_selections(db)
+        settings = configured_image_settings(preferences['image'], preferences['local_config'])
         plan = Plan.model_validate_json(chapter.plan)
         if settings.provider in ('openai', 'runpod') and any(not scene.visual_prompt.strip() or len(scene.visual_prompt) > 8000 for scene in plan.scenes):
             raise ValueError('Paid image prompts must contain 1 to 8000 characters')
@@ -546,32 +1289,164 @@ def estimate_for_chapter(db, chapter):
         total = count * settings.price_micros
         month_limit = configured_monthly_limit() if settings.provider in ('openai', 'runpod') else None
     except ValueError as exc:
-        raise HTTPException(400, f'Invalid image configuration or plan: {exc}') from exc
+        raise HTTPException(400, 'Invalid image configuration or production plan; check the provider settings and saved plan.') from exc
     digest = hashlib.sha256((str(chapter.id) + ':' + plan.model_dump_json() + ':' + settings.model_dump_json() + ':' + str(month_limit)).encode()).hexdigest()
-    current = monthly_reserved(db) if month_limit is not None else 0
-    return settings, plan, {'provider':settings.provider, 'image_count':count, 'image_unit_micros':settings.price_micros,
+    # Prior unresolved paid exposure remains relevant even while the selected
+    # image provider is local and no monthly limit is configured for this job.
+    current = monthly_reserved(db)
+    return settings, plan, {'provider':settings.provider, 'plan_revision':chapter.plan_revision, 'image_count':count, 'image_unit_micros':settings.price_micros,
         'estimated_max_micros':total, 'monthly_limit_micros':month_limit, 'monthly_reserved_micros':current,
+        'category_estimates': {
+            'language_model': {'estimated_micros': None, 'status': 'not estimated'},
+            'voice': {'estimated_micros': None, 'status': 'not estimated'},
+            'image': {'estimated_micros': total, 'status': 'configured estimate' if settings.price_micros else 'local or mock; external costs not estimated'},
+            'video': {'estimated_micros': None, 'status': 'not estimated'},
+            'sound': {'estimated_micros': None, 'status': 'not estimated'}},
+        'total_estimate_complete': False,
         'confirmed_actual_micros':None, 'estimate_token':digest,
-        'note':'Configured reservations are estimates, not provider-confirmed charges; verify rates and provider spending controls.'}
+        'note':'The configured image estimate is not a complete episode total. Other categories and local infrastructure costs are not estimated; confirmed charges are unavailable.'}
+
+@app.get('/api/video/capabilities')
+def get_video_capabilities():
+    with Session() as db: preferences = provider_selections(db)
+    return video_capabilities(preferences)
+
+@app.post('/api/chapters/{chapter_id}/animation-estimate')
+def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
+    with Session() as db:
+        chapter = require(db, Chapter, chapter_id)
+        if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+        if chapter.plan_revision != data.expected_plan_revision:
+            raise HTTPException(409, 'The plan changed; reload it before estimating animation')
+        plan = Plan.model_validate_json(chapter.plan)
+        if data.mode != 'economy' and any(scene.parallax_mask_asset_id for scene in plan.scenes):
+            raise HTTPException(400, 'Mask-based parallax is available only in Economy mode')
+        result = estimate_animation(plan, chapter.id, chapter.plan_revision, data)
+        preferences = provider_selections(db)
+        try: video_settings = configured_local_video(preferences['video'], preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
+        if video_settings and data.mode != 'economy':
+            result['estimate_token'] = hashlib.sha256((result['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
+            result['generation_available'] = True
+            result['note'] = 'Local service configured, not verified. Costs entered here are estimates; only a trusted non-billable local service is supported.'
+        return result
 
 @app.get('/api/chapters/{chapter_id}/estimate')
-def estimate_chapter(chapter_id: int):
+def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=None, ge=0, le=10000000),
+                     video_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
+                     sound_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False)):
     with Session() as db:
-        return estimate_for_chapter(db, require(db, Chapter, chapter_id))[2]
+        settings, plan, result = estimate_for_chapter(db, require(db, Chapter, chapter_id))
+        planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
+                                  video_seconds=video_seconds,sound_seconds=sound_seconds)
+        image=planned['category_estimates']['image']
+        if image['estimated_micros'] is None and settings.price_micros:
+            image.update(estimated_micros=result['estimated_max_micros'],status='configured image provider estimate')
+            known=[item['estimated_micros'] for item in planned['category_estimates'].values() if item['estimated_micros'] is not None]
+            planned['partial_planning_total_micros']=sum(known)
+            planned['total_estimate_complete']=len(known)==len(planned['category_estimates'])
+        result.update(planned)
+        result['note']='This is not a complete episode total unless all rates and quantities are supplied. Planning estimates exclude infrastructure and are not confirmed charges or spending limits.'
+        return result
 
 @app.get('/api/usage')
 def usage():
     with Session() as db:
         rows = list(db.scalars(select(UsageReservation).order_by(UsageReservation.id.desc()).limit(100)))
-        return {'monthly_reserved_micros': monthly_reserved(db), 'confirmed_actual_micros': None,
-                'reservations': [obj(row) for row in rows]}
+        attempts = list(db.scalars(select(ProviderAttempt).order_by(ProviderAttempt.id.desc()).limit(100)))
+        start=month_start()
+        known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.created_at>=start,ProviderAttempt.confirmed_micros.is_not(None))) or 0)
+        lifetime_known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.confirmed_micros.is_not(None))) or 0)
+        # Unresolved exposure carries across month boundaries; count it as
+        # outstanding even when the submission originated in a previous month.
+        unknown=int(db.scalar(select(func.count()).select_from(ProviderAttempt).where(ProviderAttempt.confirmed_micros.is_(None))) or 0)
+        linked=select(ProviderAttempt.legacy_reservation_id).where(ProviderAttempt.legacy_reservation_id.is_not(None))
+        unknown+=int(db.scalar(select(func.count()).select_from(UsageReservation).where(UsageReservation.id.not_in(linked))) or 0)
+        estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
+        return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
+                'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
+                'lifetime_known_confirmed_micros':lifetime_known,
+                'confirmed_actual_micros': None, 'reservations': [obj(row) for row in rows],
+                'attempts': [{'id':a.id,'job_id':a.job_id,'provider':a.provider,'category':a.category,'status':a.status,
+                              'estimate_micros':a.estimate_micros,'reserved_micros':a.reserved_micros,
+                              'confirmed_micros':a.confirmed_micros,'evidence_kind':a.evidence_kind,'created_at':a.created_at}
+                             for a in attempts]}
 
-def prepare_job(db, chapter: Chapter, data: JobCreate):
+@app.get('/api/cost-capabilities')
+def cost_capabilities():
+    """Static capability statement; never treats credentials as cap evidence."""
+    return {'paid_enabled':False, 'providers':[
+        {'id':'openai','status':'blocked','reason':'Published spend-limit enforcement can lag; a strict invoice ceiling is not demonstrated.', 'source':'https://developers.openai.com/api/docs/guides/spend-limits'},
+        {'id':'runpod','status':'blocked','reason':'Hourly account controls and worker/storage billing do not demonstrate a strict per-episode invoice ceiling.', 'source':'https://docs.runpod.io/serverless/pricing'}],
+        'confirmed_costs':'Only trusted provider receipts or invoices can confirm a charge; estimates and reservations are not confirmed costs.'}
+
+@app.get('/api/pricing/planning-rates')
+def get_planning_rates():
+    with Session() as db:
+        row = db.get(PlanningRates, 1)
+        return {**rates_for(db).model_dump(mode='json', exclude={'expected_revision'}), 'revision': row.revision if row else 0}
+
+@app.put('/api/pricing/planning-rates')
+def put_planning_rates(data: PlanningRatesWrite):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        row=db.get(PlanningRates,1)
+        if data.expected_revision is not None and data.expected_revision != (row.revision if row else 0):
+            raise HTTPException(409, 'Planning rates changed in another session; reload before saving')
+        if not row: row=PlanningRates(id=1);db.add(row)
+        row.rates_json=data.model_dump_json(exclude={'expected_revision'});row.revision=(row.revision or 0)+1;db.commit()
+        return {**data.model_dump(mode='json', exclude={'expected_revision'}), 'revision': row.revision}
+
+def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
+    preferences = preferences if preferences is not None else provider_selections(db)
     if not chapter.plan: raise HTTPException(400, 'Analyze and review the plan first')
+    scheduled_at = data.scheduled_at.astimezone(timezone.utc).replace(tzinfo=None) if data.scheduled_at else None
+    if scheduled_at and scheduled_at <= datetime.now(timezone.utc).replace(tzinfo=None):
+        raise HTTPException(400, 'Scheduled time must be in the future')
+    approval_expires_at = data.approval_expires_at.astimezone(timezone.utc).replace(tzinfo=None) if data.approval_expires_at else None
+    if approval_expires_at and approval_expires_at <= datetime.now(timezone.utc).replace(tzinfo=None):
+        raise HTTPException(400, 'Approval expiration must be in the future')
+    if approval_expires_at and scheduled_at and approval_expires_at <= scheduled_at:
+        raise HTTPException(400, 'Approval must expire after the scheduled time')
+    if data.animation_mode != 'economy' and chapter.plan:
+        try: has_parallax = any(scene.parallax_mask_asset_id for scene in Plan.model_validate_json(chapter.plan).scenes)
+        except ValueError as exc: raise HTTPException(400, 'The saved production plan is invalid; review it before queueing.') from exc
+        if has_parallax: raise HTTPException(400, 'Mask-based parallax is available only in Economy mode')
+    animation_snapshot = None
+    if data.animation_mode != 'economy':
+        try: video_settings = configured_local_video(preferences['video'], preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
+        if not video_settings: raise HTTPException(403, 'Generative animation is unavailable; configure a local animation service or select Economy mode')
+        if data.expected_plan_revision is None: raise HTTPException(400, 'An animation job requires a saved plan revision')
+        request = AnimationEstimateRequest(mode=data.animation_mode, max_seconds=data.max_animated_seconds, expected_plan_revision=data.expected_plan_revision)
+        allocation = estimate_animation(Plan.model_validate_json(chapter.plan), chapter.id, chapter.plan_revision, request)
+        token = hashlib.sha256((allocation['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
+        if data.expected_plan_revision != chapter.plan_revision or data.animation_estimate_token != token:
+            raise HTTPException(409, 'Review and approve the current local animation allocation before generation')
+        if not allocation['allocations']: raise HTTPException(400, 'No animation was allocated under the approved limit')
+        animation_snapshot = json.dumps({'settings':video_settings.model_dump(), 'mode':data.animation_mode, 'allocations':allocation['allocations']})
+    if data.lip_sync:
+        if not data.lip_sync_authorized: raise HTTPException(400, 'Confirm authorization for the synthetic voices and visual assets before using lip sync')
+        if not animation_snapshot: raise HTTPException(400, 'Lip sync requires an approved local animation allocation')
+        try: lip_settings = configured_lip_sync(preferences['lip_sync'], preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400, 'Invalid local lip-sync settings; check the provider configuration.') from exc
+        if not lip_settings: raise HTTPException(403, 'Lip synchronization is unavailable')
+        snapshot = json.loads(animation_snapshot)
+        snapshot['lip_sync'] = {'settings':lip_settings.model_dump(), 'authorized_by_user':True}
+        animation_snapshot = json.dumps(snapshot)
     if data.expected_plan_revision is not None and data.expected_plan_revision != chapter.plan_revision:
         raise HTTPException(409, 'The plan changed before the job was queued; reload and review it')
     if db.scalar(select(Job).where(Job.chapter_id == chapter.id, Job.status.in_(['queued','running']))): raise HTTPException(409, 'A job is already active for this chapter')
-    settings, plan, estimate = estimate_for_chapter(db, chapter)
+    settings, plan, estimate = estimate_for_chapter(db, chapter, preferences)
+    try: voice_settings = configured_voice_settings(preferences['voice'], preferences['local_config'])
+    except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
+    for index, scene in enumerate(plan.scenes):
+        incoming = plan.scenes[index - 1].overlap_to_next if index else 0
+        if incoming and (scene.segments[0].start_offset or 0) < incoming:
+            raise HTTPException(400, f'Scene {index + 1} needs at least {incoming:g}s leading silence before speech for its transition')
+        if scene.target_duration is not None and incoming + scene.overlap_to_next >= scene.target_duration:
+            raise HTTPException(400, f'Scene {index + 1} target duration is too short for its transitions')
     regenerated = set(data.regenerate_images)
     scene_by_id = {scene.timeline_id: index for index, scene in enumerate(plan.scenes)}
     if any(scene_id not in scene_by_id for scene_id in data.regenerate_image_scene_ids):
@@ -585,16 +1460,20 @@ def prepare_job(db, chapter: Chapter, data: JobCreate):
     selected = {(selection.scene, selection.segment) for selection in data.regenerate_speech}
     selected.update(by_id[item_id] for item_id in data.regenerate_speech_ids)
     speech_snapshot = [{'scene':si, 'segment':index, 'item_id':str(plan.scenes[si].segments[index].id)} for si, index in sorted(selected)]
-    if any(index >= len(plan.scenes) for index in regenerated):
+    if any(index < 0 or index >= len(plan.scenes) for index in regenerated):
         raise HTTPException(400, 'An image regeneration selection is outside the saved plan')
+    if any(plan.scenes[index].parallax_mask_asset_id is not None for index in regenerated):
+        raise HTTPException(400, 'Remove the parallax mask before regenerating its source illustration')
     if settings.provider in ('openai', 'runpod') and regenerated:
         raise HTTPException(403, 'Paid image regeneration is unavailable')
     # Fresh variations have job-specific seeds and cannot be cached before the job exists.
     # For ordinary images, count only cache misses; the worker reserves each actual
     # attempt again, so deleting a cache entry after queueing cannot bypass the limit.
-    uncached = {scene.visual_prompt for index, scene in enumerate(plan.scenes)
+    references = snapshot_references(db, chapter, plan, settings, regenerated)
+    uncached = {settings.cache_key(scene.visual_prompt, (str(references[str(scene.timeline_id)]['reference_id']) + ':' + references[str(scene.timeline_id)]['sha256']) if str(scene.timeline_id) in references else None)
+                for index, scene in enumerate(plan.scenes)
                 if index not in regenerated and scene.image_asset_id is None
-                and not (ROOT / 'cache' / (settings.cache_key(scene.visual_prompt) + '.png')).is_file()}
+                and not (ROOT / 'cache' / (settings.cache_key(scene.visual_prompt, (str(references[str(scene.timeline_id)]['reference_id']) + ':' + references[str(scene.timeline_id)]['sha256']) if str(scene.timeline_id) in references else None) + '.png')).is_file()}
     image_count = len(uncached) + len(regenerated)
     if image_count > data.max_images:
         raise HTTPException(400, f'Plan requires up to {image_count} uncached image attempts; the approved limit is {data.max_images}')
@@ -611,11 +1490,14 @@ def prepare_job(db, chapter: Chapter, data: JobCreate):
     elif budget != 0:
         raise HTTPException(400, 'Paid budgets are only supported when a paid provider is configured')
     novel = require(db, Novel, chapter.novel_id)
-    cue_ids = {cue.asset_id for scene in plan.scenes for cue in scene.sound_cues}
+    cue_ids = {cue.asset_id for scene in plan.scenes for cue in [*scene.sound_cues, *scene.music_clips]}
     sounds = list(db.scalars(select(SoundAsset).where(SoundAsset.novel_id == novel.id, SoundAsset.id.in_(cue_ids)))) if cue_ids else []
     if {sound.id for sound in sounds} != cue_ids:
         raise HTTPException(400, 'A sound cue references an unavailable sound in this novel')
     sound_snapshot = {str(sound.id): sound.path for sound in sounds}
+    sound_metadata_snapshot = {str(sound.id): {'name': sound.name, 'source_type': sound.source_type,
+        'creator': sound.creator, 'source_description': sound.source_description,
+        'license_description': sound.license_description, 'attribution': sound.attribution} for sound in sounds}
     sounds_by_id = {sound.id: sound for sound in sounds}
     cues_by_id = {cue.id: cue for scene in plan.scenes for cue in scene.sound_cues}
     regenerated_sounds = {}
@@ -623,34 +1505,78 @@ def prepare_job(db, chapter: Chapter, data: JobCreate):
         cue = cues_by_id.get(cue_id)
         if not cue: raise HTTPException(400, 'A selected sound cue is not in the saved plan')
         sound = sounds_by_id[cue.asset_id]
-        if sound.source_type != 'procedural' or not sound.generation_json:
-            raise HTTPException(400, 'Only locally synthesized sounds can be regenerated')
+        if sound.source_type not in ('procedural','local_http') or not sound.generation_json:
+            raise HTTPException(400, 'Only procedural or configured local-service sounds can be regenerated')
         try:
             recipe = json.loads(sound.generation_json)
-            if recipe.get('algorithm') not in ('procedural-v1', 'procedural-v2'): raise ValueError('Unsupported algorithm')
-            validated = SyntheticSoundCreate(name='Sound', kind=recipe['kind'], duration=recipe['duration'], seed=recipe['seed'])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise HTTPException(400, 'The selected synthesized sound has invalid generation settings') from exc
-        regenerated_sounds[str(cue_id)] = {**validated.model_dump(exclude={'name'}), 'algorithm':'procedural-v2'}
-    image_ids = {scene.image_asset_id for index, scene in enumerate(plan.scenes) if scene.image_asset_id is not None and index not in regenerated}
+            if sound.source_type == 'local_http':
+                validated_local = LocalSoundRecipe.model_validate(recipe)
+                # Explicit configuration authorizes the endpoint; changing it requires a new source sound.
+                configured = configured_recipe(validated_local.prompt, validated_local.duration, validated_local.seed, preferences['local_config'])
+                if configured.url != validated_local.url or configured.model_revision != validated_local.model_revision:
+                    raise ValueError('The saved local sound provider no longer matches the configured service')
+                regenerated_sounds[str(cue_id)] = validated_local.model_dump()
+            else:
+                if recipe.get('algorithm') not in ('procedural-v1', 'procedural-v2'): raise ValueError('Unsupported algorithm')
+                validated = SyntheticSoundCreate(name='Sound', kind=recipe['kind'], duration=recipe['duration'], seed=recipe['seed'])
+                regenerated_sounds[str(cue_id)] = {**validated.model_dump(exclude={'name'}), 'algorithm':'procedural-v2'}
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            raise HTTPException(400, 'The selected sound has invalid or unavailable generation settings; check its provider configuration.') from exc
+    image_ids = {scene.image_asset_id for index, scene in enumerate(plan.scenes) if scene.image_asset_id is not None and index not in regenerated} | {scene.parallax_mask_asset_id for scene in plan.scenes if scene.parallax_mask_asset_id is not None} | {cut.image_asset_id for scene in plan.scenes for cut in scene.visual_cuts}
     images = list(db.scalars(select(ImageAsset).where(ImageAsset.novel_id == novel.id, ImageAsset.id.in_(image_ids)))) if image_ids else []
     if {image.id for image in images} != image_ids:
         raise HTTPException(400, 'A scene references an unavailable illustration in this novel')
     image_assets_snapshot = {str(image.id): image.path for image in images}
+    try: image_hashes_snapshot = snapshot_image_hashes(ROOT, image_assets_snapshot)
+    except ValueError as exc: raise HTTPException(400, str(exc)) from exc
+    try:
+        audio_paths = used_audio_paths(plan, sound_snapshot, regenerated_sounds, plan.music_source, novel.music_path)
+        audio_hashes_snapshot = snapshot_audio_hashes(ROOT, audio_paths)
+    except ValueError as exc: raise HTTPException(400, str(exc)) from exc
+    for scene in plan.scenes:
+        if scene.parallax_mask_asset_id is not None:
+            source = (ROOT / image_assets_snapshot[str(scene.image_asset_id)]).resolve()
+            mask = (ROOT / image_assets_snapshot[str(scene.parallax_mask_asset_id)]).resolve()
+            if not source.is_relative_to(ROOT.resolve()) or not mask.is_relative_to(ROOT.resolve()):
+                raise HTTPException(400, 'The parallax illustration or mask is unavailable')
+            try: validate_parallax_dimensions(source, mask)
+            except ValueError as exc: raise HTTPException(400, str(exc)) from exc
     characters = list(db.scalars(select(Character).where(Character.novel_id == chapter.novel_id)))
     voices = {c.name: c.voice_id for c in characters}
     rates = {c.name: c.speaking_rate for c in characters}
-    job = Job(chapter_id=chapter.id, plan_snapshot=plan.model_dump_json(), voices_snapshot=json.dumps(voices),
-              voice_rates_snapshot=json.dumps(rates),
+    speakers = {segment.speaker for scene in plan.scenes for segment in scene.segments}
+    try:
+        overrides = {}
+        provider_configs = {voice_settings.provider: voice_settings.model_dump(mode='json')}
+        for c in characters:
+            if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
+            if c.voice_provider not in provider_configs:
+                provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')
+            overrides[c.name] = provider_configs[c.voice_provider]
+    except ValueError as exc:
+        raise HTTPException(400, 'A speaking character has invalid voice-provider configuration; check character and local voice settings.') from exc
+    job = Job(chapter_id=chapter.id, scheduled_at=scheduled_at, approval_expires_at=approval_expires_at, status='scheduled' if scheduled_at else 'queued', stage='Scheduled' if scheduled_at else 'queued', plan_snapshot=plan.model_dump_json(), plan_revision_snapshot=chapter.plan_revision, approved_estimate_token=data.approved_estimate_token, voices_snapshot=json.dumps(voices),
+              voice_rates_snapshot=json.dumps(rates), voice_config=voice_settings.model_dump_json(), voice_overrides_snapshot=json.dumps(overrides), animation_snapshot=animation_snapshot,
               image_config=settings.model_dump_json(), max_images=data.max_images,
               regenerate_images=json.dumps(sorted(regenerated)),
               regenerate_speech=json.dumps(speech_snapshot),
               sound_snapshot=json.dumps(sound_snapshot),
+              sound_metadata_snapshot=json.dumps(sound_metadata_snapshot),
+              music_metadata_snapshot=novel.music_metadata if novel.music_path and plan.music_source == 'novel' else '{}',
               regenerated_sounds=json.dumps(regenerated_sounds),
-              image_assets_snapshot=json.dumps(image_assets_snapshot),
-              resolution=data.resolution, render_quality=data.render_quality, embed_subtitles=data.embed_subtitles, normalize_audio=data.normalize_audio, aspect_ratio=data.aspect_ratio, music_path=novel.music_path, music_volume=data.music_volume, ducking_ratio=data.ducking_ratio, narrator_volume=data.narrator_volume,
+              image_assets_snapshot=json.dumps(image_assets_snapshot), image_hashes_snapshot=json.dumps(image_hashes_snapshot), audio_hashes_snapshot=json.dumps(audio_hashes_snapshot),
+              reference_snapshot=json.dumps(references),
+              resolution=data.resolution, render_quality=data.render_quality, video_encoder=data.video_encoder, embed_subtitles=data.embed_subtitles, normalize_audio=data.normalize_audio, aspect_ratio=data.aspect_ratio, music_path=novel.music_path, music_source=plan.music_source, music_volume=data.music_volume, ducking_ratio=data.ducking_ratio, narrator_volume=data.narrator_volume,
               max_cost_micros=budget, monthly_limit_micros=estimate['monthly_limit_micros'] or 0, estimate_micros=estimate['estimated_max_micros'])
-    chapter.status='queued'; db.add(job)
+    chapter.status='scheduled' if scheduled_at else 'queued'; db.add(job)
+    if references:
+        db.flush()
+        for index, scene in enumerate(plan.scenes):
+            reference = references.get(str(scene.timeline_id))
+            if reference:
+                reference['seed'] = comfy_seed(scene.visual_prompt, job.id * 1000 + index + 1 if index in regenerated else settings.seed_variant)
+                reference['width'], reference['height'], reference['steps'] = settings.width, settings.height, settings.steps
+        job.reference_snapshot = json.dumps(references)
     return job
 
 @app.post('/api/chapters/{chapter_id}/jobs', status_code=202)
@@ -666,8 +1592,9 @@ def start_job(chapter_id: int, data: JobCreate):
 def start_batch(novel_id: int, data: BatchJobCreate):
     with Session() as db:
         require(db, Novel, novel_id)
-        try: settings = configured_image_settings()
-        except ValueError as exc: raise HTTPException(400, f'Invalid image configuration: {exc}') from exc
+        preferences = provider_selections(db)
+        try: settings = configured_image_settings(preferences['image'], preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
         if settings.provider in ('openai', 'runpod'):
             raise HTTPException(403, 'Batch paid generation is unavailable')
         pending = []
@@ -675,7 +1602,7 @@ def start_batch(novel_id: int, data: BatchJobCreate):
             for chapter_id in data.chapter_ids:
                 chapter = require(db, Chapter, chapter_id)
                 if chapter.novel_id != novel_id: raise HTTPException(404, 'Chapter not found in this novel')
-                pending.append(prepare_job(db, chapter, data))
+                pending.append(prepare_job(db, chapter, data, preferences))
             db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'A chapter already has an active job; no jobs were queued') from exc
@@ -706,53 +1633,152 @@ def cancel(job_id: int):
         # The worker may claim a queued job between the read and this write.
         # Conditional updates ensure that case requests cancellation of the
         # running job instead of silently changing its status underneath it.
-        queued = db.execute(update(Job).where(Job.id == job_id, Job.status == 'queued')
+        future = db.execute(update(Job).where(Job.id == job_id, Job.status.in_(['scheduled','paused']))
                             .values(status='cancelled', stage='cancelled'))
-        if queued.rowcount:
+        queued = None if future.rowcount else db.execute(update(Job).where(Job.id == job_id, Job.status == 'queued')
+                            .values(status='cancelled', stage='cancelled'))
+        if future.rowcount or (queued is not None and queued.rowcount):
+            if future.rowcount:
+                series = db.scalar(select(RecurringSeries).join(RecurringOccurrence, RecurringOccurrence.series_id == RecurringSeries.id).where(RecurringOccurrence.job_id == job_id))
+                if series and series.status in ('active', 'paused'): series.status = 'cancelled'
             chapter = db.get(Chapter, job.chapter_id)
-            if matches_plan(job, chapter): chapter.status = 'cancelled'
+            active = db.scalar(select(Job.id).where(Job.chapter_id==job.chapter_id,Job.status.in_(['queued','running'])).limit(1))
+            if not active and matches_plan(job, chapter): chapter.status = 'cancelled'
         else:
             running = db.execute(update(Job).where(Job.id == job_id, Job.status == 'running')
                                  .values(cancel_requested=1))
             if not running.rowcount: raise HTTPException(409, 'Job is not active')
         db.commit(); db.refresh(job); return obj(job)
-@app.post('/api/jobs/{job_id}/retry')
-def retry(job_id: int, data: RetryRequest | None = None):
+@app.post('/api/jobs/{job_id}/pause')
+def pause_scheduled_job(job_id: int):
     with Session() as db:
+        require(db, Job, job_id)
+        changed=db.execute(update(Job).where(Job.id==job_id, Job.status=='scheduled').values(status='paused',stage='Paused'))
+        if not changed.rowcount: raise HTTPException(409, 'Only scheduled jobs can be paused')
+        db.commit(); return obj(db.get(Job,job_id))
+
+@app.post('/api/jobs/{job_id}/resume')
+def resume_scheduled_job(job_id: int):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        require(db, Job, job_id)
+        series = db.scalar(select(RecurringSeries).join(RecurringOccurrence, RecurringOccurrence.series_id == RecurringSeries.id).where(RecurringOccurrence.job_id == job_id))
+        if series and series.status != 'active': raise HTTPException(409, 'Resume the recurring series before resuming this occurrence')
+        changed=db.execute(update(Job).where(Job.id==job_id, Job.status=='paused', Job.scheduled_at.is_not(None)).values(status='scheduled',stage='Scheduled'))
+        if not changed.rowcount: raise HTTPException(409, 'Only paused scheduled jobs can be resumed')
+        db.commit(); return obj(db.get(Job,job_id))
+
+@app.post('/api/jobs/{job_id}/retry')
+def retry(job_id: int, data: RetryRequest | None = None, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+    with Session() as db:
+        # Serialize receipt, budget and state against retries and worker claims.
+        scope=f'episode-retry:{job_id}';payload={'job_id':job_id,'max_images':data.max_images if data else None}
+        if idempotency_key:
+            receipt=begin_creation(db,idempotency_key,scope,payload)
+            if receipt:return obj(receipt_resources(db,receipt)[0])
+        else:
+            db.execute(text('BEGIN IMMEDIATE'))
         job = require(db, Job, job_id)
         if job.status not in ('failed', 'cancelled'): raise HTTPException(409, 'Only failed or cancelled jobs can be retried')
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if job.scheduled_at and job.scheduled_at > now:
+            raise HTTPException(409, 'This job was scheduled for the future; create a new job to start now')
+        if job.approval_expires_at and job.approval_expires_at <= now: raise HTTPException(409, 'Production approval expired; create a newly approved job')
         if db.scalar(select(Job.id).where(Job.chapter_id == job.chapter_id, Job.id != job.id, Job.status.in_(['queued','running']))):
             raise HTTPException(409, 'Another job is active for this chapter')
+        occurrence = db.scalar(select(RecurringOccurrence).where(RecurringOccurrence.job_id == job.id))
+        if occurrence:
+            series = db.get(RecurringSeries, occurrence.series_id)
+            template = db.get(Job, series.template_job_id) if series else None
+            try: validate_occurrence_snapshot(job, template)
+            except ValueError as exc: raise HTTPException(409, 'Recurring snapshot is incomplete or changed; create a new approved job') from exc
+            if not series or series.status not in ('active', 'exhausted'):
+                raise HTTPException(409, 'This recurring series is not active; resume it or create a new approved job')
+            if data and data.max_images is not None and data.max_images != job.max_images:
+                raise HTTPException(409, 'Recurring jobs retain their approved image limit; create a new approved job to change it')
         if data and data.max_images is not None:
             if data.max_images < job.images_attempted:
                 raise HTTPException(400, 'The limit cannot be lower than the number of image attempts already reserved')
             job.max_images = data.max_images
         job.status='queued'; job.stage='queued'; job.progress=0; job.error=None; job.cancel_requested=0
+        job.retry_marker=str(idempotency_key) if idempotency_key else None
+        save_receipt(db,idempotency_key,scope,payload,[job_id])
         chapter = db.get(Chapter, job.chapter_id)
         if matches_plan(job, chapter): chapter.status = 'queued'
         try: db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'Another job is active for this chapter') from exc
         return obj(job)
+@app.get('/api/storage')
+def storage_usage(): return measure_storage(ROOT)
+
+@app.delete('/api/jobs/{job_id}/output')
+def archive_job_output(job_id: int):
+    with Session() as db:
+        # Serialize archive with cancellation and retry before touching files.
+        db.execute(text('BEGIN IMMEDIATE'))
+        job=require(db,Job,job_id)
+        if job.status not in ('completed','failed','cancelled','archived'):
+            raise HTTPException(409, 'Only finished jobs can have their outputs removed')
+        episodes_path=ROOT/'episodes'
+        episodes=episodes_path.resolve()
+        raw=episodes_path/str(job_id)
+        if episodes_path.is_symlink() or not episodes.is_relative_to(ROOT.resolve()) or raw.is_symlink() or not raw.resolve().is_relative_to(episodes):
+            raise HTTPException(400, 'Episode storage path is invalid')
+        if job.status=='completed':
+            chapter=db.get(Chapter,job.chapter_id)
+            if chapter and matches_plan(job,chapter): chapter.status='review'
+        # Mark first: a crash or deletion error can leave a retryable orphan, but
+        # never a completed record that promises media already deleted.
+        job.status='archived';job.stage='Output removed';job.output=None
+        db.commit()
+    try:
+        if raw.exists(): shutil.rmtree(raw)
+    except OSError as exc:
+        raise HTTPException(500, 'Job archived, but output removal failed; retry removal') from exc
+    return {'id':job_id,'status':'archived'}
+
+def episode_output_path(job_id: int, filename: str):
+    """Reject symlinked output paths rather than serving unrelated local files."""
+    episodes = ROOT / 'episodes'
+    folder = episodes / str(job_id)
+    path = folder / filename
+    try:
+        if episodes.is_symlink() or folder.is_symlink() or path.is_symlink(): return None
+        if not folder.resolve().is_relative_to(ROOT.resolve()) or not path.resolve().is_relative_to(folder.resolve()): return None
+        return path if path.is_file() else None
+    except (OSError, RuntimeError):
+        return None
+
 @app.get('/api/jobs/{job_id}/files/{kind}')
 def file(job_id: int, kind: str):
     if kind not in ('mp4','mp3','srt'): raise HTTPException(404, 'Unknown export')
     with Session() as db:
         job = require(db, Job, job_id)
         if job.status != 'completed': raise HTTPException(409, 'Episode is not complete')
-    path = ROOT / 'episodes' / str(job_id) / ('episode.' + kind)
-    if not path.is_file(): raise HTTPException(404, 'Export not found')
+    path = episode_output_path(job_id, 'episode.' + kind)
+    if path is None: raise HTTPException(404, 'Export not found')
     return FileResponse(path, filename=path.name, media_type={'mp4':'video/mp4','mp3':'audio/mpeg','srt':'application/x-subrip'}[kind], content_disposition_type='inline' if kind == 'mp4' else 'attachment')
+
+@app.get('/api/jobs/{job_id}/reference-provenance')
+def job_reference_provenance(job_id: int):
+    with Session() as db:
+        job = require(db, Job, job_id)
+        references = json.loads(job.reference_snapshot or '{}')
+        return {'job_id':job.id, 'scenes':{scene_id:{key:value for key,value in item.items() if key != 'path'} for scene_id,item in references.items()}}
 
 @app.get('/api/jobs/{job_id}/timeline')
 def job_timeline(job_id: int):
     with Session() as db:
         job = require(db, Job, job_id)
         if job.status != 'completed': raise HTTPException(409, 'Episode is not complete')
-    path = ROOT / 'episodes' / str(job_id) / 'timeline.json'
-    if not path.is_file(): raise HTTPException(404, 'Timing data is unavailable for this older episode')
-    try: return json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc: raise HTTPException(500, 'Episode timing data is unreadable') from exc
+    path = episode_output_path(job_id, 'timeline.json')
+    if path is None: raise HTTPException(404, 'Timing data is unavailable for this older episode')
+    try:
+        with path.open('rb') as source: data = source.read(10 * 1024 * 1024 + 1)
+        if len(data) > 10 * 1024 * 1024: raise ValueError('Timing data exceeds the size limit')
+        return json.loads(data)
+    except (OSError, ValueError, UnicodeError) as exc: raise HTTPException(500, 'Episode timing data is unreadable') from exc
 
 @app.get('/api/jobs/{job_id}/scenes')
 def job_scenes(job_id: int):
@@ -762,7 +1788,7 @@ def job_scenes(job_id: int):
         chapter = require(db, Chapter, job.chapter_id)
         plan = Plan.model_validate_json(job.plan_snapshot or chapter.plan)
         return [{'index': index, 'id': scene.id, 'description': scene.description,
-                 'available': (ROOT / 'episodes' / str(job_id) / f'scene-{index:04}.mp4').is_file()}
+                 'available': episode_output_path(job_id, f'scene-{index:04}.mp4') is not None}
                 for index, scene in enumerate(plan.scenes)]
 
 @app.get('/api/jobs/{job_id}/scenes/{index}/preview')
@@ -770,10 +1796,15 @@ def scene_preview(job_id: int, index: int):
     if index < 0: raise HTTPException(404, 'Scene not found')
     scenes = job_scenes(job_id)
     if index >= len(scenes) or not scenes[index]['available']: raise HTTPException(404, 'Scene preview not found')
-    path = ROOT / 'episodes' / str(job_id) / f'scene-{index:04}.mp4'
+    path = episode_output_path(job_id, f'scene-{index:04}.mp4')
+    if path is None: raise HTTPException(404, 'Scene preview not found')
     return FileResponse(path, filename=f'scene-{index+1}.mp4', media_type='video/mp4', content_disposition_type='inline')
 @app.websocket('/api/ws/jobs/{job_id}')
 async def job_socket(ws: WebSocket, job_id: int):
+    origin = ws.headers.get('origin')
+    if not local_host_header(ws.headers) or (origin is not None and not local_browser_origin(origin)):
+        await ws.close(code=1008)
+        return
     await ws.accept(); last = None
     try:
         while True:
@@ -781,7 +1812,7 @@ async def job_socket(ws: WebSocket, job_id: int):
                 job = db.get(Job, job_id); state = obj(job) if job else {'error':'Job not found'}
             data = json.dumps(state, default=str)
             if data != last: await ws.send_text(data); last = data
-            if not job or state['status'] in ('completed','failed','cancelled'): break
+            if not job or state['status'] in ('completed','failed','cancelled','archived'): break
             await asyncio.sleep(1)
     except (WebSocketDisconnect, OSError, RuntimeError): pass
     finally:

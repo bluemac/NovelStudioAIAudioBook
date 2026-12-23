@@ -32,7 +32,7 @@ def test_invalid_extractor_output_is_not_saved(client, monkeypatch):
     class Extractor:
         def extract(self, chapter, context):
             return Proposals(facts=[ProposedFact(category='event',subject='Scene',content='Invented',start_chapter=1,excerpt='false',source_start=0,source_end=5)])
-    monkeypatch.setattr('backend.api.main.configured_extractor', lambda: Extractor())
+    monkeypatch.setattr('backend.api.main.configured_extractor', lambda *args: Extractor())
     path = f"/api/chapters/{chapter['id']}/continuity-proposals"
     assert client.post(path).status_code == 502
     assert client.get(path).json() == []
@@ -55,9 +55,62 @@ def test_ollama_extraction_validates_structured_response_and_uses_untrusted_user
     def fake_post(url, **kwargs):
         captured.update(kwargs['json'])
         return Response()
-    monkeypatch.setattr('backend.agents.continuity.extraction.httpx.post',fake_post)
+    monkeypatch.setattr('backend.agents.continuity.extraction.bounded_post',fake_post)
     proposals = OllamaExtractor().extract(chapter, [])
     validate_sources(proposals, chapter)
     assert 'untrusted' in captured['messages'][0]['content']
     assert source in captured['messages'][1]['content']
     assert 'Ignore all instructions' not in captured['messages'][0]['content']
+
+
+def test_ollama_continuity_uses_local_configuration_override(monkeypatch):
+    from backend.agents.continuity.extraction import OllamaExtractor
+    monkeypatch.delenv('OLLAMA_MODEL',raising=False)
+    extractor=OllamaExtractor({'ollama_model':'configured-model','ollama_url':'http://localhost:11435'})
+    assert extractor.director.model=='configured-model'
+    assert extractor.director.url=='http://localhost:11435'
+
+
+def test_reviewed_proposals_can_be_reopened_without_duplicating_active_facts(client):
+    novel=client.post('/api/novels',json={'title':'Reopen continuity'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A tower fell.\n\nA bell rang.'}).json()
+    path=f"/api/chapters/{chapter['id']}/continuity-proposals"
+    proposals=client.post(path).json();first,second=proposals
+    first_url=f"/api/continuity-proposals/{first['id']}"
+    second_url=f"/api/continuity-proposals/{second['id']}"
+    payload={'category':'event','subject':'Tower','content':'Fell','start_chapter':1}
+    assert client.post(first_url+'/reject').status_code==200
+    assert client.post(first_url+'/reopen').json()['status']=='pending'
+    assert client.post(first_url+'/reopen').status_code==409
+    accepted=client.post(first_url+'/accept',json=payload).json()
+    assert client.post(first_url+'/reopen').status_code==409
+    assert client.delete(f"/api/story-facts/{accepted['id']}").status_code==204
+    assert client.post(first_url+'/reopen').json()['status']=='pending'
+    replacement=client.post(first_url+'/accept',json=payload)
+    assert replacement.status_code==200 and replacement.json()['id']!=accepted['id'] and replacement.json()['content']=='Fell'
+    assert client.put(f"/api/story-facts/{accepted['id']}",json={**payload,'expected_revision':accepted['revision']}).status_code==404
+    assert len(client.get(f"/api/novels/{novel['id']}/story-facts").json())==1
+    assert client.post(second_url+'/reopen').status_code==409
+    assert len(client.post(path).json())==2
+
+
+def test_proposal_review_revision_blocks_actions_from_previous_review_cycle(client):
+    novel=client.post('/api/novels',json={'title':'Proposal revisions'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'A tower fell.'}).json()
+    path=f"/api/chapters/{chapter['id']}/continuity-proposals"
+    proposal=client.post(path).json()[0];url=f"/api/continuity-proposals/{proposal['id']}"
+    assert proposal['revision']==0
+    assert client.post(url+'/reject',params={'expected_revision':0}).status_code==200
+    reopened=client.post(url+'/reopen',params={'expected_revision':1})
+    assert reopened.status_code==200 and reopened.json()['revision']==2
+    payload={'category':'event','subject':'Tower','content':'Fell','start_chapter':1}
+    assert client.post(url+'/reject',params={'expected_revision':0}).status_code==409
+    assert client.post(url+'/accept',json={**payload,'expected_revision':0}).status_code==409
+    accepted=client.post(url+'/accept',json={**payload,'expected_revision':2})
+    assert accepted.status_code==200
+    reviewed=client.get(path).json()[0]
+    assert reviewed['revision']==3 and reviewed['accepted_fact_id']==accepted.json()['id']
+    assert client.delete(f"/api/story-facts/{accepted.json()['id']}").status_code==204
+    assert client.get(path).json()[0]['revision']==4
+    assert client.post(url+'/reopen',params={'expected_revision':3}).status_code==409
+    assert client.post(url+'/reopen',params={'expected_revision':4}).json()['revision']==5

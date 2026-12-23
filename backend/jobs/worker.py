@@ -1,27 +1,129 @@
 import hashlib
 from contextvars import ContextVar
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
 import json
 import logging
+import math
 import os
+import re
+import shutil
 import subprocess
+import tempfile
 import time
+import uuid
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
-from sqlalchemy import select, update
+import httpx
+from pydantic import ValidationError
+from sqlalchemy import select, update, case, text, exists
+from sqlalchemy.orm import aliased
 from ..database.db import ROOT, Session
-from ..models import Chapter, Character, Job, Novel
+from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence
 from ..providers import media
-from ..providers.image import ImageSettings, image_provider
+from ..providers.voice import VoiceSettings, effective_piper_revision, voice_provider
+from ..providers.image import ImageSettings, image_provider, comfy_seed
+from ..providers.video.local_http import LocalVideoSettings, LocalHTTPVideoProvider, probe_video
+from ..providers.video.lip_sync import LocalLipSyncSettings, LocalLipSyncProvider
+from ..providers.video.comfy_svd import ComfySVDSettings, ComfySVDProvider
 from ..schemas import Plan
 from .state import matches_plan
-from ..services.costing.budget import reserve_image_attempt, record_provider_usage, paid_generation_enabled, reserve_or_resume_runpod, record_runpod_submission
-from ..services.animation import camera_filter, transition_filter, visual_crossfade_graph
+from .single_worker import exclusive_worker
+from .locks import cache_lock
+from .provider_limits import provider_slot
+from ..services.costing.budget import reserve_image_attempt, reserve_openai_image_attempt, record_provider_usage, paid_generation_enabled, reserve_or_resume_runpod, record_runpod_submission
+from ..services.animation import overlapping_scenes_graph, visual_cuts_graph, camera_filter, transition_filter, visual_crossfade_graph, masked_parallax_graph, validate_parallax_dimensions
 from ..services.sound_synthesis import synthesize_sound
-from ..services.audio_mixing import music_mix_filter
+from ..services.image_integrity import verify_image_hashes
+from ..services.audio_integrity import used_audio_paths, verify_audio_hashes
+from ..services.asset_copies import copy_snapshot_paths
+from ..services.cache_integrity import ensure_image_cache_integrity, ensure_audio_cache_integrity, ensure_cache_integrity, ensure_missing_cache_may_be_created
+from ..providers.sound.local_http import LocalSoundRecipe, SoundSubmissionUncertain, UNCERTAIN_SOUND_MESSAGE, SoundCacheDamaged, DAMAGED_SOUND_MESSAGE, generate_cached as generate_local_sound
+from ..services.audio_mixing import music_mix_filter, multitrack_music_filter
+from ..services.provider_preferences import selections as provider_selections
+from ..services.encoding import video_encoder_args
+from ..services.recurring import advance_series, validate_occurrence_snapshot
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
 _active_job: ContextVar[int | None] = ContextVar('active_job', default=None)
+_active_lease: ContextVar[str | None] = ContextVar('active_lease', default=None)
+INPUT_COPY_MARKER = '.novelstudio-input-copy-v1'
+ATTEMPT_MARKER = '.novelstudio-render-attempt-v1'
+
+
+def cleanup_render_attempt(root, job_id, owner):
+    """Remove only a marked directory belonging to one worker attempt."""
+    if not re.fullmatch(r'[0-9]+', str(job_id)) or not isinstance(owner, str) or not re.fullmatch(r'[a-f0-9]{32}', owner): return
+    episodes = root / 'episodes'; job = episodes / str(job_id); attempts = job / '.attempts'; path = attempts / owner
+    marker = path / ATTEMPT_MARKER
+    try:
+        if any(part.is_symlink() for part in (episodes, job, attempts, path, marker)): return
+        if not path.resolve().is_relative_to(root.resolve()) or not path.is_dir() or not marker.is_file(): return
+        shutil.rmtree(path)
+        try: attempts.rmdir()
+        except OSError: pass  # Other attempts or user-owned files remain.
+    except (OSError, RuntimeError) as exc:
+        logging.warning('Could not remove render attempt: %s', type(exc).__name__)
+
+
+def cleanup_abandoned_render_attempts(root):
+    """Call only while the exclusive supervisor lock excludes live workers."""
+    episodes = root / 'episodes'
+    try:
+        if episodes.is_symlink() or not episodes.is_dir(): return
+        for job in episodes.iterdir():
+            if job.is_symlink() or not job.is_dir() or not re.fullmatch(r'[0-9]+', job.name): continue
+            attempts = job / '.attempts'
+            if attempts.is_symlink() or not attempts.is_dir(): continue
+            for path in attempts.iterdir(): cleanup_render_attempt(root, job.name, path.name)
+    except OSError as exc:
+        logging.warning('Could not inspect abandoned render attempts: %s', type(exc).__name__)
+
+
+def cleanup_abandoned_input_copies(root):
+    """Run only while holding the sole worker lock and before claiming jobs."""
+    cache = root / 'cache'
+    if not cache.is_dir() or not cache.resolve().is_relative_to(root.resolve()): return
+    for path in cache.iterdir():
+        if not re.fullmatch(r'job-[0-9]+-inputs-[a-z0-9_]{8}', path.name): continue
+        marker = path / INPUT_COPY_MARKER
+        if path.is_symlink() or not path.is_dir() or marker.is_symlink() or not marker.is_file(): continue
+        try: shutil.rmtree(path)
+        except OSError as exc: logging.warning('Could not remove abandoned input copy: %s', type(exc).__name__)
+
+def current_piper_revision():
+    with Session() as db:
+        return effective_piper_revision(provider_selections(db)['local_config'])
+
+def public_job_error(exc: Exception) -> str:
+    """Keep provider response bodies and URLs out of persistent job history."""
+    if isinstance(exc, SoundSubmissionUncertain):
+        return UNCERTAIN_SOUND_MESSAGE
+    if isinstance(exc, SoundCacheDamaged):
+        return DAMAGED_SOUND_MESSAGE
+    if isinstance(exc, InterruptedError):
+        return 'Cancelled by user' if str(exc) == 'Cancelled by user' else 'Worker interrupted; retry the job.'
+    if isinstance(exc, httpx.HTTPError):
+        return 'A local provider request failed; check the provider connection and configuration.'
+    if isinstance(exc, ValidationError):
+        return 'Provider or job data failed validation; check the plan and provider configuration.'
+    if isinstance(exc, OSError):
+        return 'A local file or executable is unavailable; check storage and backend configuration.'
+    return str(exc)
+
+@contextmanager
+def provider_failure_boundary(category: str):
+    """Do not persist arbitrary external service payloads in job history."""
+    try:
+        yield
+    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged):
+        raise
+    except Exception as exc:
+        logging.warning('%s provider failed: %s', category, type(exc).__name__)
+        raise RuntimeError(f'{category.capitalize()} provider failed; check its configuration and logs.') from exc
 
 def run(args):
     """Run a media command while allowing a running job to be cancelled."""
@@ -29,16 +131,19 @@ def run(args):
     try:
         while True:
             try:
-                _, stderr = process.communicate(timeout=1)
+                process.communicate(timeout=1)
                 break
             except subprocess.TimeoutExpired:
                 job_id = _active_job.get()
                 if job_id is not None:
                     with Session() as db:
                         job = db.get(Job, job_id)
-                        if job is None or job.cancel_requested:
-                            raise InterruptedError('Cancelled by user')
-        if process.returncode: raise RuntimeError(stderr[-2000:])
+                        if job is None or job.cancel_requested: raise InterruptedError('Cancelled by user')
+                        if job.status != 'running' or (_active_lease.get() and job.lease_owner != _active_lease.get()):
+                            raise InterruptedError('Worker lease lost')
+        if process.returncode:
+            logging.warning('Media process failed with exit code %s', process.returncode)
+            raise RuntimeError(f'Media processing failed (exit code {process.returncode}); check render settings and input assets.')
     finally:
         # Also stop the child if the database check itself fails. Otherwise an
         # exceptional exit could leave a long render running in the background.
@@ -48,8 +153,13 @@ def run(args):
             except subprocess.TimeoutExpired:
                 process.kill(); process.communicate()
 def duration(path):
-    p = subprocess.run([FFPROBE, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(path)], capture_output=True, text=True, check=True)
-    return float(p.stdout.strip())
+    try:
+        p = subprocess.run([FFPROBE, '-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(path)], capture_output=True, text=True, check=True, timeout=30)
+        seconds = float(p.stdout.strip())
+        if not math.isfinite(seconds) or seconds <= 0: raise ValueError('Invalid duration')
+        return seconds
+    except (ValueError, subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError(f'Could not measure a valid media duration for {Path(path).name}') from exc
 def subtitle_text(text):
     # SRT uses blank lines and arrows as structure. Flatten arbitrary source
     # text so a novel cannot inject or split cues, and escape display markup.
@@ -62,20 +172,39 @@ def stamp(seconds):
     return f'{h:02}:{m:02}:{s:02},{ms:03}'
 def checkpoint(job_id, stage, progress):
     with Session() as db:
-        job = db.get(Job, job_id)
-        if job.cancel_requested: raise InterruptedError('Cancelled by user')
-        job.stage = stage; job.progress = progress; db.commit()
+        condition=[Job.id==job_id,Job.status=='running',Job.cancel_requested==0]
+        if _active_lease.get(): condition.append(Job.lease_owner==_active_lease.get())
+        result=db.execute(update(Job).where(*condition).values(stage=stage,progress=progress))
+        if not result.rowcount:
+            db.rollback()
+            job=db.get(Job,job_id)
+            raise InterruptedError('Cancelled by user' if not job or job.cancel_requested else 'Worker lease lost')
+        db.commit()
 def produce(job_id):
+    # Copies are scoped to this attempt and removed even if generation fails.
+    # A process crash can leave a directory behind for storage cleanup.
+    cache = ROOT / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f'job-{job_id}-inputs-', dir=cache) as directory:
+        (Path(directory) / INPUT_COPY_MARKER).touch(exist_ok=False)
+        return produce_with_inputs(job_id, Path(directory))
+
+
+def produce_with_inputs(job_id, input_dir):
     with Session() as db:
         job = db.get(Job, job_id); chapter = db.get(Chapter, job.chapter_id); novel = db.get(Novel, chapter.novel_id)
         plan = Plan.model_validate_json(job.plan_snapshot or chapter.plan)
         voices = json.loads(job.voices_snapshot) if job.voices_snapshot else {c.name: c.voice_id for c in db.scalars(select(Character).where(Character.novel_id == novel.id))}
         # Pre-migration jobs have no rate snapshot and keep the original 1x behavior.
         voice_rates = json.loads(job.voice_rates_snapshot) if job.voice_rates_snapshot else {}
+        voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
+        voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
         # Existing jobs created before this migration remain on the original mock provider.
         settings = ImageSettings.model_validate_json(job.image_config) if job.image_config else ImageSettings()
         dimensions = {'preview': (640, 360), '720p': (1280, 720), '1080p': (1920, 1080), '4k': (3840, 2160)}
         music_path = job.music_path
+        music_metadata = json.loads(job.music_metadata_snapshot or '{}')
+        music_source = job.music_source or 'novel'
         music_volume = job.music_volume
         ducking_ratio = job.ducking_ratio
         narrator_volume = job.narrator_volume
@@ -84,31 +213,109 @@ def produce(job_id):
         regenerated = set(json.loads(job.regenerate_images or '[]'))
         regenerated_speech = {(item['scene'], item['segment']) for item in json.loads(job.regenerate_speech or '[]')}
         sound_paths = json.loads(job.sound_snapshot or '{}')
+        sound_metadata = json.loads(job.sound_metadata_snapshot or '{}')
         regenerated_sounds = json.loads(job.regenerated_sounds or '{}')
         novel_id = novel.id
         image_paths = json.loads(job.image_assets_snapshot or '{}')
-        preset, crf = {'fast': ('ultrafast', '23'), 'balanced': ('veryfast', '21'), 'high': ('medium', '18')}[job.render_quality]
+        image_hashes = json.loads(job.image_hashes_snapshot) if job.image_hashes_snapshot is not None else None
+        audio_hashes = json.loads(job.audio_hashes_snapshot) if job.audio_hashes_snapshot is not None else None
+        references = json.loads(job.reference_snapshot or '{}')
+        animation_snapshot = json.loads(job.animation_snapshot) if job.animation_snapshot else None
+        animation_allocations = {item['scene_id']: item for item in animation_snapshot['allocations']} if animation_snapshot else {}
+        video_data = animation_snapshot['settings'] if animation_snapshot else None
+        video_settings = (ComfySVDSettings.model_validate(video_data) if video_data and video_data.get('provider') == 'comfyui_svd' else LocalVideoSettings.model_validate(video_data)) if video_data else None
+        lip_config = animation_snapshot.get('lip_sync') if animation_snapshot else None
+        lip_settings = LocalLipSyncSettings.model_validate(lip_config['settings']) if lip_config else None
+        video_encoder = job.video_encoder
+        encoding = video_encoder_args(video_encoder, job.render_quality, job.resolution)
         width, height = dimensions[job.resolution]
         if job.aspect_ratio == '9:16': width, height = height, width
         if any(index < 0 or index >= len(plan.scenes) for index in regenerated):
             raise RuntimeError('An image regeneration selection is outside the saved plan')
     if settings.provider in ('openai', 'runpod') and not paid_generation_enabled():
         raise RuntimeError('Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
-    folder = ROOT / 'episodes' / str(job_id); folder.mkdir(parents=True, exist_ok=True)
+    last_asset_check = 0.0
+    def check_asset_cancel():
+        nonlocal last_asset_check
+        now = time.monotonic()
+        if not last_asset_check or now - last_asset_check >= 0.5:
+            checkpoint(job_id, 'Verifying saved assets', 2)
+            last_asset_check = now
+    if image_hashes is not None:
+        try:
+            image_paths = copy_snapshot_paths(ROOT, input_dir / 'images', image_paths, check_asset_cancel)
+            verify_image_hashes(ROOT, image_paths, image_hashes, check_asset_cancel)
+        except ValueError as exc: raise RuntimeError(str(exc)) from exc
+    if audio_hashes is not None:
+        try:
+            audio_paths = used_audio_paths(plan, sound_paths, regenerated_sounds, music_source, music_path)
+            audio_paths = copy_snapshot_paths(ROOT, input_dir / 'audio', audio_paths, check_asset_cancel)
+            verify_audio_hashes(ROOT, audio_paths, audio_hashes, check_asset_cancel)
+            for key, path in audio_paths.items():
+                if key == 'music': music_path = path
+                elif key.startswith('sound:'): sound_paths[key[6:]] = path
+        except ValueError as exc: raise RuntimeError(str(exc)) from exc
+    if references:
+        try:
+            reference_paths = {key: value['path'] for key, value in references.items()}
+            reference_hashes = {key: value['sha256'] for key, value in references.items()}
+            reference_paths = copy_snapshot_paths(ROOT, input_dir / 'references', reference_paths, check_asset_cancel)
+            verify_image_hashes(ROOT, reference_paths, reference_hashes, check_asset_cancel)
+            references = {key: {**value, 'path': reference_paths[key]} for key, value in references.items()}
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise RuntimeError('The saved character reference snapshot is missing or damaged') from exc
+    episodes_root = ROOT / 'episodes'
+    episode_folder = episodes_root / str(job_id)
+    attempts = episode_folder / '.attempts'
+    folder = attempts / _active_lease.get() if _active_lease.get() else episode_folder
+    try:
+        unsafe = any(path.is_symlink() for path in (episodes_root, episode_folder, attempts, folder))
+        contained = folder.resolve().is_relative_to(ROOT.resolve())
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError('Episode output directory is unavailable or unsafe; check storage') from exc
+    if unsafe or not contained:
+        raise RuntimeError('Episode output directory is unavailable or unsafe; check storage')
+    folder.mkdir(parents=True, exist_ok=True)
+    if _active_lease.get() and re.fullmatch(r'[a-f0-9]{32}', _active_lease.get()):
+        (folder / ATTEMPT_MARKER).touch(exist_ok=True)
     cache = ROOT / 'cache'; cache.mkdir(exist_ok=True)
-    scenes = []; subtitles = []; timeline_scenes = []; offset = 0.0; sub_no = 0
+    scenes = []; subtitles = []; timeline_scenes = []; music_clips = []; offset = 0.0; sub_no = 0
+    # These procedural assets are cheap, local, and deterministic. Keep them
+    # scoped to the attempt so a stale shared cache cannot change a render.
+    attempt_silences = {}
+    attempt_particles = None
+    def particle_asset():
+        nonlocal attempt_particles
+        if attempt_particles is None:
+            result = folder / 'particles-v1.png'
+            temporary = folder / 'particles-v1.tmp.png'
+            try:
+                media.particle_overlay(temporary)
+                temporary.replace(result)
+            finally: temporary.unlink(missing_ok=True)
+            attempt_particles = result
+        return attempt_particles
     for si, scene in enumerate(plan.scenes):
+        incoming_overlap = plan.scenes[si-1].overlap_to_next if si else 0
+        if incoming_overlap:
+            if incoming_overlap >= timeline_scenes[-1]['duration']:
+                raise RuntimeError(f'Scene {si} is too short for its transition')
+            offset -= incoming_overlap
         checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
         audio = []; scene_subtitles = []; scene_offset = 0.0
         def append_silence(seconds):
             nonlocal scene_offset
             silence_key = hashlib.sha256(f'silence-v1:{seconds:.6f}'.encode()).hexdigest()
-            silence = cache / (silence_key + '.wav')
-            if not silence.exists():
-                tmp_silence = cache / (silence_key + '.tmp.wav')
-                run([FFMPEG, '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
-                     '-t', str(seconds), '-c:a', 'pcm_s16le', str(tmp_silence)])
-                tmp_silence.replace(silence)
+            silence = attempt_silences.get(silence_key)
+            if silence is None:
+                silence = folder / (silence_key + '.wav')
+                tmp_silence = folder / (silence_key + '.tmp.wav')
+                try:
+                    run([FFMPEG, '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+                         '-t', str(seconds), '-c:a', 'pcm_s16le', str(tmp_silence)])
+                    tmp_silence.replace(silence)
+                finally: tmp_silence.unlink(missing_ok=True)
+                attempt_silences[silence_key] = silence
             audio.append(silence)
             scene_offset += duration(silence)
         for segment_index, segment in enumerate(scene.segments):
@@ -119,25 +326,52 @@ def produce(job_id):
                     append_silence(segment.start_offset - scene_offset)
             voice = voices.get(segment.speaker, 'en-us')
             speed = voice_rates.get(segment.speaker, 1.0)
+            segment_settings = voice_overrides.get(segment.speaker, voice_settings)
             speech_key = ['speech-v2', voice, segment.emotion, segment.text]
             if speed != 1.0: speech_key.extend(['speed', speed])
+            if segment_settings.provider != 'system': speech_key.extend(['provider', segment_settings.model_dump(mode='json')])
             if (si, segment_index) in regenerated_speech:
                 speech_key.extend(['regenerate', job_id, si, segment_index])
             key = hashlib.sha256(json.dumps(speech_key, ensure_ascii=False).encode()).hexdigest()
             wav = cache / (key + '.wav')
-            if not wav.exists():
-                tmp = cache / (key + '.tmp.wav'); media.speech(segment.text, voice, tmp, segment.emotion, speed); tmp.replace(wav)
+            pending_voice = cache / (key + '.voice.pending')
+            with cache_lock(wav, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                if not wav.exists() and not wav.is_symlink():
+                    try: ensure_missing_cache_may_be_created(wav, 'audio')
+                    except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                    if segment_settings.provider=='local_http' and (pending_voice.exists() or pending_voice.is_symlink()):
+                        raise RuntimeError('The previous voice submission may still have run. Check the local voice service, then select this segment for regeneration in a new episode job if needed.')
+                    tmp = folder / (key + '.tmp.wav')
+                    try:
+                        with provider_slot('voice', lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                            if segment_settings.provider=='local_http':
+                                checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                                with pending_voice.open('x',encoding='utf-8') as marker:
+                                    marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
+                            with provider_failure_boundary('voice'):
+                                provider = voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper' else voice_provider(segment_settings)
+                                provider.synthesize(segment.text, voice, tmp, segment.emotion, speed, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))))
+                        tmp.replace(wav)
+                    finally: tmp.unlink(missing_ok=True)
+                try: ensure_audio_cache_integrity(wav, check_asset_cancel)
+                except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                if segment_settings.provider=='local_http': pending_voice.unlink(missing_ok=True)
             # Normalize every segment before concatenation; local voices can have
             # different sample rates and channel layouts across providers.
             gain = (narrator_volume if segment.speaker == 'Narrator' else 1.0) * segment.volume
             normal_key = f'pcm-v1:{key}' if gain == 1.0 else f'pcm-v2:{key}:gain:{gain}'
             normalized = cache / (hashlib.sha256(normal_key.encode()).hexdigest() + '.wav')
-            if not normalized.exists():
-                tmp_normalized = normalized.with_suffix('.tmp.wav')
-                command = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(wav), '-ar', '44100', '-ac', '2']
-                if gain != 1.0: command += ['-af', f'volume={gain},alimiter=limit=0.95:level=0:latency=1']
-                run(command + ['-c:a', 'pcm_s16le', str(tmp_normalized)])
-                tmp_normalized.replace(normalized)
+            with cache_lock(normalized, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                if not normalized.exists():
+                    try: ensure_missing_cache_may_be_created(normalized, 'audio')
+                    except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                    tmp_normalized = folder / (normalized.stem + '.tmp.wav')
+                    command = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(wav), '-ar', '44100', '-ac', '2']
+                    if gain != 1.0: command += ['-af', f'volume={gain},alimiter=limit=0.95:level=0:latency=1']
+                    run(command + ['-c:a', 'pcm_s16le', str(tmp_normalized)])
+                    tmp_normalized.replace(normalized)
+                try: ensure_audio_cache_integrity(normalized, check_asset_cancel)
+                except ValueError as exc: raise RuntimeError(str(exc)) from exc
             d = duration(normalized); audio.append(normalized)
             scene_subtitles.append((scene_offset, scene_offset + d, segment.text))
             scene_offset += d
@@ -151,20 +385,54 @@ def produce(job_id):
                 raise RuntimeError('An illustration in the saved job is unavailable')
         else:
             scene_settings = settings.model_copy(update={'seed_variant': job_id * 1000 + si + 1}) if si in regenerated else settings
-            key = scene_settings.cache_key(scene.visual_prompt)
+            reference = references.get(str(scene.timeline_id))
+            if scene.reference_item_id is not None and not reference:
+                raise RuntimeError('The saved character reference snapshot is unavailable')
+            key = scene_settings.cache_key(scene.visual_prompt, str(reference['reference_id']) + ':' + reference['sha256'] if reference else None)
             pic = cache / (key + '.png')
-            if not pic.exists():
-                tmp = cache / (key + '.tmp.png')
-                check = lambda: checkpoint(job_id, f'Generating image {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
-                if settings.provider == 'runpod':
-                    intent_id, reservation_id, remote_id = reserve_or_resume_runpod(job_id, key, settings.price_micros)
-                    usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check, remote_id=remote_id,
-                        on_submitted=lambda remote: record_runpod_submission(intent_id, remote))
-                else:
-                    reservation_id = reserve_image_attempt(job_id, settings.price_micros, settings.provider)
-                    usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check)
-                record_provider_usage(reservation_id, usage)
-                tmp.replace(pic)
+            pending_image = cache / (key + '.image.pending')
+            with cache_lock(pic, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                if not pic.exists() and not pic.is_symlink():
+                    try: ensure_missing_cache_may_be_created(pic, 'image')
+                    except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                    if settings.provider == 'comfyui' and (pending_image.exists() or pending_image.is_symlink()):
+                        raise RuntimeError('The previous scene image submission may still have run. Check ComfyUI, then select this scene for regeneration in a new episode job if needed.')
+                    tmp = folder / (key + '.tmp.png')
+                    try:
+                        check = lambda: checkpoint(job_id, f'Generating image {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                        if settings.provider == 'runpod':
+                            intent_id, reservation_id, remote_id = reserve_or_resume_runpod(job_id, key, settings.price_micros)
+                            with provider_slot('comfyui' if settings.provider == 'comfyui' else 'image', check):
+                                with provider_failure_boundary('image'):
+                                    usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check, remote_id=remote_id,
+                                        on_submitted=lambda remote: record_runpod_submission(intent_id, remote))
+                        else:
+                            reference_path = None
+                            if reference:
+                                if settings.provider != 'comfyui': raise RuntimeError('Image provider cannot condition on a reference')
+                                reference_path = (ROOT / reference['path']).resolve()
+                                if not reference_path.is_relative_to(ROOT) or not reference_path.is_file() or hashlib.sha256(reference_path.read_bytes()).hexdigest() != reference['sha256']:
+                                    raise RuntimeError('The saved character reference snapshot is missing or damaged')
+                            reservation_id = (reserve_openai_image_attempt(job_id, key, settings.price_micros) if settings.provider == 'openai'
+                                              else reserve_image_attempt(job_id, settings.price_micros, settings.provider))
+                            with provider_slot('comfyui' if settings.provider == 'comfyui' else 'image', check):
+                                if settings.provider == 'comfyui':
+                                    check()
+                                    with pending_image.open('x',encoding='utf-8') as marker:
+                                        marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
+                                with provider_failure_boundary('image'):
+                                    if reference_path:
+                                        usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check, reference=reference_path)
+                                    else:
+                                        usage = image_provider(scene_settings).generate(scene.visual_prompt, tmp, check)
+                        record_provider_usage(reservation_id, usage)
+                        tmp.replace(pic)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                try: ensure_image_cache_integrity(pic, check_asset_cancel)
+                except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                if settings.provider == 'comfyui': pending_image.unlink(missing_ok=True)
+        image_provenance = ({'source':'upload', 'asset_id':scene.image_asset_id} if scene.image_asset_id is not None and si not in regenerated else {'source':'generated', 'provider':scene_settings.provider, 'model':scene_settings.checkpoint or scene_settings.openai_model or None, 'model_revision':scene_settings.model_revision or None, 'seed':comfy_seed(scene.visual_prompt, scene_settings.seed_variant) if scene_settings.provider == 'comfyui' else None, 'reference_id':reference['reference_id'] if reference else None, 'workflow':'comfyui-img2img-v1' if reference else None, 'cache_key':key})
         clip = folder / f'scene-{si:04}.mp4'
         # Rebuild the inexpensive assembly on retry, while reusing costly source assets.
         scene_audio = folder / f'scene-{si:04}.wav'
@@ -181,6 +449,7 @@ def produce(job_id):
                      '-t', str(scene.target_duration), '-c:a', 'pcm_s16le', str(padded_audio)])
                 scene_audio = padded_audio
                 d = duration(scene_audio)
+        sound_provenance = {}
         if scene.sound_cues:
             inputs = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(scene_audio)]
             filters = []
@@ -193,7 +462,14 @@ def produce(job_id):
                     key = f'{job_id}:{cue.id}:{recipe["seed"]}'.encode()
                     variant_seed = int(hashlib.sha256(key).hexdigest()[:8], 16) % 2147483648
                     if variant_seed == recipe['seed']: variant_seed = (variant_seed + 1) % 2147483648
-                    relative, _ = synthesize_sound(novel_id, recipe['kind'], recipe['duration'], variant_seed, recipe.get('algorithm', 'procedural-v2'))
+                    sound_provenance[str(cue.id)] = {**{key:value for key,value in recipe.items() if key != 'url'}, 'seed':variant_seed}
+                    if recipe.get('provider') == 'local-http-v1':
+                        local_recipe = LocalSoundRecipe.model_validate({**recipe, 'seed':variant_seed})
+                        with provider_slot('sound', lambda: checkpoint(job_id, f'Generating sound for scene {si+1}', 5 + int(75 * si / len(plan.scenes)))):
+                            with provider_failure_boundary('sound'):
+                                relative = generate_local_sound(novel_id, local_recipe, f'job:{job_id}:cue:{cue.id}', lambda: checkpoint(job_id, f'Generating sound for scene {si+1}', 5 + int(75 * si / len(plan.scenes))))
+                    else:
+                        relative, _ = synthesize_sound(novel_id, recipe['kind'], recipe['duration'], variant_seed, recipe.get('algorithm', 'procedural-v2'))
                 else:
                     relative = sound_paths.get(str(cue.asset_id))
                 path = (ROOT / relative).resolve() if relative else None
@@ -201,7 +477,7 @@ def produce(job_id):
                     raise RuntimeError('A sound effect in the saved job is unavailable')
                 inputs += ['-protocol_whitelist', 'file,pipe', '-i', str(path)]
                 delay = round(cue.offset * 1000)
-                cue_filters = ['aresample=44100', 'aformat=channel_layouts=stereo', f'volume={cue.volume}']
+                cue_filters = ['aresample=44100', 'aformat=channel_layouts=stereo', f'volume={cue.volume * scene.sound_gain}']
                 if cue.fade_in or cue.fade_out:
                     available = min(duration(path), d - cue.offset)
                     if cue.fade_in:
@@ -217,23 +493,164 @@ def produce(job_id):
             run(inputs + ['-filter_complex', ';'.join(filters), '-map', '[a]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(mixed_audio)])
             scene_audio = mixed_audio
             d = duration(scene_audio)
-        if 'particles' in scene.visual_effects:
-            particles = cache / 'particles-v1.png'
-            if not particles.exists():
-                temp_particles = cache / 'particles-v1.tmp.png'; media.particle_overlay(temp_particles); temp_particles.replace(particles)
+        for cue in scene.music_clips:
+            if cue.offset >= d:
+                raise RuntimeError(f'Scene {si + 1} music clip starts outside the measured scene duration')
+            relative = sound_paths.get(str(cue.asset_id))
+            path = (ROOT / relative).resolve() if relative else None
+            if not path or not path.is_relative_to(ROOT) or not path.is_file():
+                raise RuntimeError('A music clip in the saved job is unavailable')
+            music_clips.append({**cue.model_dump(mode='json'), 'start': offset + cue.offset, 'path': str(path), 'scene': si})
+        animation = animation_allocations.get(str(scene.timeline_id))
+        if animation and scene.parallax_mask_asset_id is not None:
+            raise RuntimeError('Mask-based parallax cannot be combined with generated animation')
+        animation_path = None
+        animation_status = 'economy'
+        if animation and not scene.visual_cuts and not scene.visual_effects and d <= animation['allocated_seconds']:
+            # Actual measured scene duration must fit the immutable approved allocation.
+            digest = hashlib.sha256(json.dumps({'job':job_id, 'scene':str(scene.timeline_id),
+                'image_sha256':hashlib.sha256(pic.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
+                'duration':d, 'settings':video_settings.model_dump()},sort_keys=True).encode()).hexdigest()
+            animation_path = cache / ('video-' + digest + '.mp4')
+            marker = cache / ('video-' + digest + '.pending')
+            temp_video = cache / ('video-' + digest + '.tmp.mp4')
+            try:
+                if animation_path.exists() or animation_path.is_symlink():
+                    ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
+                    probe_video(animation_path, d)
+                    marker.unlink(missing_ok=True)
+                else:
+                    ensure_missing_cache_may_be_created(animation_path, 'animation')
+                    if marker.exists() or marker.is_symlink():
+                        raise RuntimeError('A previous local animation submission has an unknown outcome; review it before retrying')
+                    provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
+                    with provider_slot('comfyui' if video_settings.provider == 'comfyui_svd' else 'video', lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                        checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                        with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
+                        with provider_failure_boundary('animation'):
+                            provider.generate(pic,scene.animation_prompt,d,temp_video,
+                                lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))),digest)
+                    temp_video.replace(animation_path)
+                    ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
+                    marker.unlink(missing_ok=True)
+                animation_status = video_settings.provider
+            except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
+                if isinstance(exc, InterruptedError): raise
+                # Preserve uncertain-submission markers so a later retry never
+                # resubmits automatically. Render the approved still instead.
+                logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
+                animation_path = None
+                animation_status = 'economy_fallback'
+            finally: temp_video.unlink(missing_ok=True)
+        elif animation:
+            animation_status = 'economy_fallback'
+        lip_status = 'not_requested' if not lip_settings else 'unsupported_scene'
+        if (lip_settings and animation_path and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
+                and scene.segments[0].speaker != 'Narrator' and not scene.sound_cues and not scene.music_clips
+                and (scene.segments[0].start_offset or 0) == 0):
+            sync_key = hashlib.sha256(json.dumps({'job':job_id, 'scene':str(scene.timeline_id),
+                'video':hashlib.sha256(animation_path.read_bytes()).hexdigest(), 'speech':hashlib.sha256(scene_audio.read_bytes()).hexdigest(),
+                'duration':d, 'settings':lip_settings.model_dump()},sort_keys=True).encode()).hexdigest()
+            sync_path = cache / ('lip-' + sync_key + '.mp4')
+            marker = cache / ('lip-' + sync_key + '.pending')
+            temp_sync = cache / ('lip-' + sync_key + '.tmp.mp4')
+            try:
+                if sync_path.exists() or sync_path.is_symlink():
+                    ensure_cache_integrity(sync_path, 'lip sync', check_asset_cancel)
+                    probe_video(sync_path,d)
+                    marker.unlink(missing_ok=True)
+                else:
+                    ensure_missing_cache_may_be_created(sync_path, 'lip sync')
+                    if marker.exists() or marker.is_symlink():
+                        raise RuntimeError('A previous lip-sync submission has an unknown outcome; review it before retrying')
+                    with provider_slot('lip_sync', lambda: checkpoint(job_id, f'Lip-syncing scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
+                        checkpoint(job_id, f'Lip-syncing scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                        with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
+                        with provider_failure_boundary('lip sync'):
+                            LocalLipSyncProvider(lip_settings).synchronize(animation_path,scene_audio,d,temp_sync,
+                                lambda: checkpoint(job_id, f'Lip-syncing scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))),sync_key)
+                    temp_sync.replace(sync_path)
+                    ensure_cache_integrity(sync_path, 'lip sync', check_asset_cancel)
+                    marker.unlink(missing_ok=True)
+                animation_path=sync_path;lip_status='local_http'
+            except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
+                # A failed or uncertain local submission retains the original animation.
+                # InterruptedError must still cancel the job.
+                if isinstance(exc, InterruptedError): raise
+                logging.warning('Lip sync unavailable for scene %s: %s', si+1, type(exc).__name__)
+                lip_status='original_animation_fallback'
+            finally: temp_sync.unlink(missing_ok=True)
+        if scene.parallax_mask_asset_id is not None and (animation_path or si in regenerated or scene.visual_cuts):
+            raise RuntimeError('Mask-based parallax requires its original still illustration without cuts or animation')
+        if animation_path:
+            filters = f'tpad=stop_mode=clone:stop_duration=0.15,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
+            run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
+        elif scene.parallax_mask_asset_id is not None:
+            relative = image_paths.get(str(scene.parallax_mask_asset_id))
+            mask = (ROOT / relative).resolve() if relative else None
+            if not mask or not mask.is_relative_to(ROOT) or not mask.is_file():
+                raise RuntimeError('The saved parallax mask is unavailable')
+            try: validate_parallax_dimensions(pic, mask)
+            except ValueError as exc: raise RuntimeError(str(exc)) from exc
+            particles_enabled = 'particles' in scene.visual_effects
+            filters = masked_parallax_graph(scene.camera, width, height, d, scene.transition, particles_enabled, 'animated_lighting' in scene.visual_effects)
+            inputs = [FFMPEG, '-loglevel', 'error', '-y', '-loop', '1', '-framerate', '24', '-i', str(pic),
+                      '-loop', '1', '-framerate', '24', '-i', str(mask)]
+            if particles_enabled:
+                particles = particle_asset()
+                inputs += ['-loop', '1', '-framerate', '24', '-i', str(particles)]
+            inputs += ['-i', str(scene_audio)]
+            run(inputs + ['-filter_complex', filters, '-map', '[v]', '-map', f'{3 if particles_enabled else 2}:a', '-t', str(d),
+                          *encoding, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
+        elif scene.visual_cuts:
+            cuts = [pic]
+            for cut in scene.visual_cuts:
+                relative = image_paths.get(str(cut.image_asset_id))
+                path = (ROOT / relative).resolve() if relative else None
+                if not path or not path.is_relative_to(ROOT) or not path.is_file():
+                    raise RuntimeError('A visual cut in the saved job is unavailable')
+                cuts.append(path)
+            try:
+                filters = visual_cuts_graph([scene.camera] + [cut.camera for cut in scene.visual_cuts],
+                    [0] + [cut.offset for cut in scene.visual_cuts], width, height, d, scene.transition, 'particles' in scene.visual_effects, 'animated_lighting' in scene.visual_effects)
+            except ValueError as exc: raise RuntimeError(str(exc)) from exc
+            inputs = [FFMPEG, '-loglevel', 'error', '-y']
+            for path in cuts: inputs += ['-loop', '1', '-framerate', '24', '-i', str(path)]
+            if 'particles' in scene.visual_effects:
+                particles = particle_asset()
+                inputs += ['-loop', '1', '-framerate', '24', '-i', str(particles)]
+            audio_index = len(cuts) + ('particles' in scene.visual_effects)
+            run(inputs + ['-i', str(scene_audio), '-filter_complex', filters, '-map', '[v]', '-map', f'{audio_index}:a', '-t', str(d),
+                *encoding, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
+        elif 'particles' in scene.visual_effects:
+            particles = particle_asset()
             filters = (f"[0:v]{camera_filter(scene.camera, width, height, d)}[base];"
                        f"[1:v]scale={width}:{height},format=rgba,split=2[p1][p2];"
                        "[base][p1]overlay=x=0:y='-mod(t*12,H)':shortest=1[v1];"
-                       f"[v1][p2]overlay=x=0:y='H-mod(t*12,H)':shortest=1[composite];[composite]{transition_filter(scene.transition, d)}[v]")
+                       f"[v1][p2]overlay=x=0:y='H-mod(t*12,H)':shortest=1[composite];[composite]"
+                       + ("eq=brightness='0.035*sin(t*0.6)':eval=frame," if 'animated_lighting' in scene.visual_effects else '')
+                       + f"{transition_filter(scene.transition, d)}[v]")
             run([FFMPEG, '-loglevel', 'error', '-y', '-loop', '1', '-framerate', '24', '-i', str(pic),
                  '-loop', '1', '-framerate', '24', '-i', str(particles), '-i', str(scene_audio),
                  '-filter_complex', filters, '-map', '[v]', '-map', '2:a', '-t', str(d),
-                 '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
+                 *encoding, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
         else:
-            run([FFMPEG, '-loglevel', 'error', '-y', '-loop', '1', '-framerate', '24', '-i', str(pic), '-i', str(scene_audio), '-vf', camera_filter(scene.camera, width, height, d) + ',' + transition_filter(scene.transition, d), '-t', str(d), '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
+            lighting = ",eq=brightness='0.035*sin(t*0.6)':eval=frame" if 'animated_lighting' in scene.visual_effects else ''
+            run([FFMPEG, '-loglevel', 'error', '-y', '-loop', '1', '-framerate', '24', '-i', str(pic), '-i', str(scene_audio), '-vf', camera_filter(scene.camera, width, height, d) + lighting + ',' + transition_filter(scene.transition, d), '-t', str(d), *encoding, '-c:a', 'aac', '-b:a', '128k', '-shortest', str(clip)])
         # Concatenated container durations include codec/frame padding. Base the next
         # scene's subtitles on those measured durations rather than raw speech totals.
         clip_duration = duration(clip)
+        if any(end > clip_duration + 0.001 for _, end, _ in scene_subtitles):
+            raise RuntimeError(f'Scene {si+1} rendered shorter than its measured speech; retry rendering')
+        outgoing_overlap = scene.overlap_to_next
+        if incoming_overlap + outgoing_overlap >= clip_duration:
+            raise RuntimeError(f'Scene {si+1} is too short for its transitions')
+        if incoming_overlap:
+            previous_speech = timeline_scenes[-1]['speech']
+            if any(item['end'] > offset + 0.001 for item in previous_speech):
+                raise RuntimeError(f'Scene {si} speech enters the outgoing transition; add trailing silence or reduce the overlap')
+            if scene_subtitles and scene_subtitles[0][0] + 0.001 < incoming_overlap:
+                raise RuntimeError(f'Scene {si+1} speech enters the incoming transition; add leading silence or reduce the overlap')
         for start, end, spoken_text in scene_subtitles:
             end = min(end, clip_duration)
             if end <= start: continue
@@ -241,45 +658,83 @@ def produce(job_id):
             subtitles.append(f'{sub_no}\n{stamp(offset+start)} --> {stamp(offset+end)}\n{subtitle_text(spoken_text)}\n')
         timeline_scenes.append({'index':si, 'id':scene.id, 'description':scene.description,
             'start':offset, 'duration':clip_duration,
+            'image_provenance': image_provenance,
+            'parallax_mask_asset_id':scene.parallax_mask_asset_id,
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'provider':animation_status if animation_status in ('local_http','comfyui_svd') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
+                       'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
+                       'voice_id':voices.get(segment.speaker, 'en-us'),
                        'start':offset + start, 'end':offset + min(end, clip_duration)}
                       for index, (segment, (start, end, _)) in enumerate(zip(scene.segments, scene_subtitles))
                       if start < clip_duration],
-            'sound_cues':[{'id':str(cue.id), 'index':index, 'asset_id':cue.asset_id, 'start':offset + cue.offset, 'volume':cue.volume, 'fade_in':cue.fade_in, 'fade_out':cue.fade_out,
-                           'regenerated':str(cue.id) in regenerated_sounds}
+            'visual_cuts':[{'id':str(cut.id), 'asset_id':cut.image_asset_id, 'start':offset + cut.offset} for cut in scene.visual_cuts],
+            'sound_cues':[{'id':str(cue.id), 'index':index, 'asset_id':cue.asset_id, 'start':offset + cue.offset, 'volume':cue.volume, 'track_gain':scene.sound_gain, 'fade_in':cue.fade_in, 'fade_out':cue.fade_out,
+                           'regenerated':str(cue.id) in regenerated_sounds, 'generation':sound_provenance.get(str(cue.id))}
                           for index, cue in enumerate(scene.sound_cues)]})
         offset += clip_duration
         scenes.append(clip)
     checkpoint(job_id, 'Rendering episode', 85)
-    listing = folder / 'scenes.txt'
-    listing.write_text(''.join("file '" + str(p).replace("'", "'\\''") + "'\n" for p in scenes))
     merged = folder / 'assembled.mp4'
-    run([FFMPEG, '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', str(listing), '-c', 'copy', str(merged)])
-    overlaps = [scene.visual_crossfade_to_next for scene in plan.scenes[:-1]]
-    if any(overlaps):
+    real_overlaps = [scene.overlap_to_next for scene in plan.scenes[:-1]]
+    if any(real_overlaps):
         try:
-            graph = visual_crossfade_graph([item['duration'] for item in timeline_scenes], overlaps)
-        except ValueError as exc:
-            raise RuntimeError(str(exc)) from exc
-        blended = folder / 'assembled-crossfade.mp4'
-        inputs = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged)]
+            graph = overlapping_scenes_graph([item['duration'] for item in timeline_scenes], real_overlaps)
+        except ValueError as exc: raise RuntimeError(str(exc)) from exc
+        inputs = [FFMPEG, '-loglevel', 'error', '-y']
         for scene_clip in scenes: inputs += ['-i', str(scene_clip)]
-        run(inputs + ['-filter_complex', graph, '-map', '[outv]', '-map', '0:a',
-                      '-c:v', 'libx264', '-preset', preset, '-crf', crf, '-c:a', 'copy',
-                      '-t', str(offset), str(blended)])
-        merged = blended
+        run(inputs + ['-filter_complex', graph, '-map', '[outv]', '-map', '[outa]',
+                      *encoding, '-c:a', 'aac',
+                      '-t', str(offset), str(merged)])
+    else:
+        listing = folder / 'scenes.txt'
+        listing.write_text(''.join("file '" + str(p).replace("'", "'\\''") + "'\n" for p in scenes))
+        run([FFMPEG, '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', str(listing), '-c', 'copy', str(merged)])
+        overlaps = [scene.visual_crossfade_to_next for scene in plan.scenes[:-1]]
+        if any(overlaps):
+            try:
+                graph = visual_crossfade_graph([item['duration'] for item in timeline_scenes], overlaps)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            blended = folder / 'assembled-crossfade.mp4'
+            inputs = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged)]
+            for scene_clip in scenes: inputs += ['-i', str(scene_clip)]
+            run(inputs + ['-filter_complex', graph, '-map', '[outv]', '-map', '0:a',
+                          *encoding, '-c:a', 'copy',
+                          '-t', str(offset), str(blended)])
+            merged = blended
     final = folder / 'episode.mp4'
     # A single-pass loudness adjustment is optional. The final limiter remains
     # active for both modes and avoids the limiter's default makeup gain.
     final_audio_filter = ('loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100,' if normalize_audio else '') + 'alimiter=limit=0.90:level=0:latency=1'
-    if music_path:
+    if music_clips:
+        for cue in music_clips:
+            if cue['start'] + cue['duration'] > offset + 0.001:
+                raise RuntimeError('A music clip extends beyond the measured episode duration')
+        inputs = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged)]
+        has_base = music_source != 'silence'
+        base_volume = music_volume
+        if music_source == 'novel' and music_path:
+            music = (ROOT / music_path).resolve()
+            if not music.is_relative_to(ROOT) or not music.is_file(): raise RuntimeError('The selected music file is unavailable')
+            inputs += ['-protocol_whitelist', 'file,pipe', '-stream_loop', '-1', '-i', str(music)]
+        elif has_base:
+            inputs += ['-f', 'lavfi', '-i', 'sine=frequency=110:sample_rate=44100']
+            base_volume = music_volume / 6
+        for cue in music_clips:
+            inputs += ['-protocol_whitelist', 'file,pipe', '-stream_loop', '-1', '-i', cue['path']]
+        graph = multitrack_music_filter(music_clips, has_base, base_volume, ducking_ratio, final_audio_filter)
+        run(inputs + ['-filter_complex', graph, '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-shortest', str(final)])
+    elif music_source == 'novel' and music_path:
         music = (ROOT / music_path).resolve()
         if not music.is_relative_to(ROOT) or not music.is_file(): raise RuntimeError('The selected music file is unavailable')
         mix = music_mix_filter(music_volume, ducking_ratio, final_audio_filter)
         run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged), '-protocol_whitelist', 'file,pipe', '-stream_loop', '-1', '-i', str(music), '-filter_complex', mix, '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-shortest', str(final)])
-    else:
+    elif music_source != 'silence':
         # Quiet synthesized ambience is explicitly a mock soundtrack, not licensed music.
-        run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged), '-f', 'lavfi', '-i', 'sine=frequency=110:sample_rate=44100', '-filter_complex', f'[1:a]volume={music_volume/6}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0,{final_audio_filter}[a]', '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-shortest', str(final)])
+        mix = music_mix_filter(music_volume / 6, ducking_ratio, final_audio_filter)
+        run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged), '-f', 'lavfi', '-i', 'sine=frequency=110:sample_rate=44100', '-filter_complex', mix, '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-shortest', str(final)])
+    else:
+        run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(merged), '-map', '0:v', '-map', '0:a', '-c:v', 'copy', '-af', final_audio_filter, '-c:a', 'aac', str(final)])
     subtitle_file = folder / 'episode.srt'
     subtitle_file.write_text('\n'.join(subtitles), encoding='utf-8')
     if embed_subtitles and subtitles:
@@ -289,8 +744,8 @@ def produce(job_id):
              '-c:s', 'mov_text', '-disposition:s:0', '0', str(subtitled)])
         subtitled.replace(final)
     run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(final), '-vn', '-codec:a', 'libmp3lame', str(folder / 'episode.mp3')])
-    manifest = {'version':1, 'timing_basis':'measured speech and rendered scene durations',
-                'duration':offset, 'music':'uploaded' if music_path else 'synthesized placeholder', 'scenes':timeline_scenes}
+    manifest = {'version':1, 'timing_basis':'measured speech and rendered scene durations', 'video_encoder':video_encoder, 'sound_asset_metadata':sound_metadata, 'music_metadata':music_metadata,
+                'duration':offset, 'music_clips':[{key:value for key,value in cue.items() if key != 'path'} for cue in music_clips], 'music':'uploaded' if music_source == 'novel' and music_path else 'none' if music_source == 'silence' else 'synthesized placeholder', 'scenes':timeline_scenes}
     manifest_tmp = folder / 'timeline.tmp.json'
     manifest_tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
     manifest_tmp.replace(folder / 'timeline.json')
@@ -298,39 +753,193 @@ def produce(job_id):
     with Session() as db:
         # Commit completion only if cancellation has not won the race. SQLite
         # serializes the conditional update with the cancellation write.
-        result = db.execute(update(Job).where(Job.id == job_id, Job.status == 'running', Job.cancel_requested == 0)
-                            .values(status='completed', stage='Complete', progress=100, output=str(final.relative_to(ROOT))))
+        condition = [Job.id == job_id, Job.status == 'running', Job.cancel_requested == 0]
+        if _active_lease.get(): condition.append(Job.lease_owner == _active_lease.get())
+        published = episode_folder / 'episode.mp4'
+        result = db.execute(update(Job).where(*condition)
+                            .values(status='completed', stage='Complete', progress=100, output=str(published.relative_to(ROOT)), lease_owner=None, lease_expires=None))
         if result.rowcount != 1:
             db.rollback()
-            raise InterruptedError('Cancelled by user')
+            raise InterruptedError('Cancelled or worker lease lost')
+        if folder != episode_folder:
+            episode_folder.mkdir(parents=True, exist_ok=True)
+            for path in folder.iterdir():
+                if path.is_file() and (path.name in ('episode.mp4','episode.mp3','episode.srt','timeline.json') or (path.name.startswith('scene-') and path.suffix == '.mp4')):
+                    path.replace(episode_folder / path.name)
         job = db.get(Job, job_id); chapter = db.get(Chapter, job.chapter_id)
         chapter.status = 'completed' if matches_plan(job, chapter) else 'review'
         db.commit()
-def claim():
+def reference_checkpoint(job_id):
+    with Session() as db:
+        job = db.get(ReferenceGenerationJob, job_id)
+        if not job or job.cancel_requested or job.status != 'running':
+            raise InterruptedError('Cancelled by user')
+
+def claim_reference():
+    with Session() as db:
+        candidate = db.scalar(select(ReferenceGenerationJob.id).where(ReferenceGenerationJob.status == 'queued').order_by(ReferenceGenerationJob.id).limit(1))
+        if candidate is None: return None
+        result = db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id == candidate, ReferenceGenerationJob.status == 'queued').values(status='running'))
+        db.commit()
+        return candidate if result.rowcount == 1 else None
+
+def execute_reference(job_id):
+    try:
+        with Session() as db:
+            job = db.get(ReferenceGenerationJob, job_id)
+            character = db.get(Character, job.character_id)
+            if not character: raise RuntimeError('Character no longer exists')
+            novel_id, character_id, prompt = character.novel_id, character.id, job.prompt
+            settings = ImageSettings.model_validate_json(job.image_config).model_copy(update={'seed_variant':job_id})
+        if settings.provider not in ('mock', 'comfyui'):
+            raise RuntimeError('Reference generation is unavailable for this provider')
+        reference_checkpoint(job_id)
+        cache = ROOT / 'cache'; cache.mkdir(exist_ok=True)
+        key = hashlib.sha256(('reference-sheet-v1:' + settings.cache_key(prompt)).encode()).hexdigest()
+        generated = cache / (key + '.png')
+        pending = cache / (key + '.reference.pending')
+        with cache_lock(generated, lambda: reference_checkpoint(job_id)):
+            if not generated.exists() and not generated.is_symlink():
+                try: ensure_missing_cache_may_be_created(generated, 'reference')
+                except ValueError as exc: raise RuntimeError(str(exc)) from exc
+                if settings.provider == 'comfyui':
+                    if pending.exists() or pending.is_symlink():
+                        raise RuntimeError('The previous reference submission may still have run. Check ComfyUI, then create a new reference job if needed.')
+                temporary = cache / (key + '.tmp.png')
+                try:
+                    with provider_slot('comfyui' if settings.provider == 'comfyui' else 'image', lambda: reference_checkpoint(job_id)):
+                        if settings.provider == 'comfyui':
+                            reference_checkpoint(job_id)
+                            with pending.open('x',encoding='utf-8') as marker:
+                                marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
+                        with provider_failure_boundary('image'):
+                            image_provider(settings).generate(prompt, temporary, lambda: reference_checkpoint(job_id))
+                    reference_checkpoint(job_id)
+                    temporary.replace(generated)
+                finally:
+                    temporary.unlink(missing_ok=True)
+            try: ensure_cache_integrity(generated, 'reference', lambda: reference_checkpoint(job_id))
+            except ValueError as exc: raise RuntimeError(str(exc)) from exc
+            if settings.provider == 'comfyui': pending.unlink(missing_ok=True)
+            # Hold the lock while copying and confirm the copied bytes match the baseline.
+            with generated.open('rb') as source:
+                content = source.read(25 * 1024 * 1024 + 1)
+            if len(content) > 25 * 1024 * 1024:
+                raise RuntimeError('Cached reference exceeds the size limit')
+            with generated.with_name(generated.name + '.sha256').open('r', encoding='ascii') as source:
+                expected = source.read(66)
+            if expected != hashlib.sha256(content).hexdigest() + '\n':
+                raise RuntimeError('Cached reference changed; select a new character reference generation job')
+        reference_checkpoint(job_id)
+        digest = hashlib.sha256(content).hexdigest()
+        folder = ROOT / 'novels' / str(novel_id) / 'illustrations'; folder.mkdir(parents=True, exist_ok=True)
+        target = folder / (digest + '.png')
+        if target.is_symlink():
+            raise RuntimeError('Stored reference illustration is unavailable or changed; review the illustration storage')
+        if not target.exists():
+            import tempfile
+            with tempfile.NamedTemporaryFile(dir=folder, suffix='.tmp', delete=False) as tmp:
+                temp = Path(tmp.name); tmp.write(content)
+            try: temp.replace(target)
+            finally: temp.unlink(missing_ok=True)
+        if target.is_symlink():
+            raise RuntimeError('Stored reference illustration is unavailable or changed; review the illustration storage')
+        with target.open('rb') as source: existing = source.read(25 * 1024 * 1024 + 1)
+        if len(existing) > 25 * 1024 * 1024 or hashlib.sha256(existing).hexdigest() != digest:
+            raise RuntimeError('Stored reference illustration is unavailable or changed; review the illustration storage')
+        provenance = {'provider':settings.provider, 'workflow':'comfyui-text2image-v1' if settings.provider == 'comfyui' else 'mock-placeholder',
+                      'model':settings.checkpoint, 'model_revision':settings.model_revision, 'prompt':prompt,
+                      'seed':comfy_seed(prompt, settings.seed_variant) if settings.provider == 'comfyui' else None,
+                      'seed_variant':settings.seed_variant, 'width':settings.width, 'height':settings.height, 'steps':settings.steps,
+                      'sha256':digest}
+        with Session() as db:
+            result = db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id == job_id, ReferenceGenerationJob.status == 'running', ReferenceGenerationJob.cancel_requested == 0).values(status='finalizing'))
+            if not result.rowcount: db.rollback(); raise InterruptedError('Cancelled by user')
+            asset = ImageAsset(novel_id=novel_id, name='Generated reference candidate', path=str(target.relative_to(ROOT)))
+            db.add(asset); db.flush()
+            item = CharacterReferenceItem(character_id=character_id, image_asset_id=asset.id, label='Generated reference sheet candidate', approved=0, generation_json=json.dumps(provenance))
+            db.add(item); db.flush()
+            job = db.get(ReferenceGenerationJob, job_id); job.status='completed'; job.reference_id=item.id
+            db.commit()
+    except Exception as exc:
+        logging.error('reference job %s failed: %s', job_id, type(exc).__name__)
+        with Session() as db:
+            status='cancelled' if isinstance(exc, InterruptedError) else 'failed'
+            selected_status=case((ReferenceGenerationJob.cancel_requested != 0, 'cancelled'), else_=status)
+            db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id==job_id,
+                ReferenceGenerationJob.status.in_(['running','finalizing'])).values(status=selected_status,error=public_job_error(exc)))
+            db.commit()
+
+def claim(owner=None):
     with Session() as db:
         # Atomic conditional update prevents multiple workers from claiming the same job.
         candidate = db.scalar(select(Job.id).where(Job.status == 'queued').order_by(Job.id).limit(1))
         if candidate is None: return None
-        result = db.execute(update(Job).where(Job.id == candidate, Job.status == 'queued').values(status='running', stage='Starting'))
+        now=datetime.now(timezone.utc).replace(tzinfo=None)
+        expired=db.execute(update(Job).where(Job.id==candidate,Job.status=='queued',Job.approval_expires_at.is_not(None),Job.approval_expires_at<=now).values(status='failed',stage='failed',error='Production approval expired before the job started'))
+        if expired.rowcount:
+            job=db.get(Job,candidate);chapter=db.get(Chapter,job.chapter_id)
+            occurrence=db.scalar(select(RecurringOccurrence).where(RecurringOccurrence.job_id==job.id))
+            series=db.get(RecurringSeries,occurrence.series_id) if occurrence else None
+            if series and series.status in ('active','paused','exhausted'):
+                series.status='expired'
+            if chapter and matches_plan(job,chapter): chapter.status='failed'
+            db.commit();return None
+        result = db.execute(update(Job).where(Job.id == candidate, Job.status == 'queued').values(status='running', stage='Starting', lease_owner=owner, lease_heartbeat=now if owner else None, lease_expires=now+timedelta(seconds=60) if owner else None, attempt_count=Job.attempt_count+1))
         if result.rowcount == 1:
             job = db.get(Job, candidate); chapter = db.get(Chapter, job.chapter_id)
             if matches_plan(job, chapter): chapter.status = 'producing'
         db.commit(); return candidate if result.rowcount == 1 else None
-def execute(job_id):
+def heartbeat(job_id, owner, stop):
+    while not stop.wait(5):
+        try:
+            now=datetime.now(timezone.utc).replace(tzinfo=None)
+            with Session() as db:
+                result=db.execute(update(Job).where(Job.id==job_id,Job.status=='running',Job.lease_owner==owner)
+                    .values(lease_heartbeat=now,lease_expires=now+timedelta(seconds=60)))
+                db.commit()
+                if not result.rowcount: return
+        except Exception as exc:
+            logging.error('worker heartbeat failed for job %s: %s',job_id,type(exc).__name__)
+
+def execute(job_id, owner=None):
     token = _active_job.set(job_id)
-    try: produce(job_id)
+    lease_token = _active_lease.set(owner)
+    stop=threading.Event()
+    heartbeat_thread=threading.Thread(target=heartbeat,args=(job_id,owner,stop),daemon=True) if owner else None
+    if heartbeat_thread: heartbeat_thread.start()
+    logging.info(json.dumps({'event':'job_started','job_id':job_id,'lease':bool(owner)}))
+    try:
+        produce(job_id)
+        logging.info(json.dumps({'event':'job_completed','job_id':job_id}))
     except Exception as exc:
-        logging.exception('job %s failed', job_id)
+        logging.error(json.dumps({'event':'job_failed','job_id':job_id,'error_type':type(exc).__name__}))
         with Session() as db:
-            job = db.get(Job, job_id); job.status = 'cancelled' if isinstance(exc, InterruptedError) else 'failed'; job.error = str(exc); job.stage = job.status
-            chapter = db.get(Chapter, job.chapter_id)
-            chapter.status = job.status if matches_plan(job, chapter) else 'review'
-            db.commit()
+            # A late error must not overwrite a completed or externally cancelled job.
+            job = db.get(Job, job_id)
+            if job and job.status == 'running' and (not owner or job.lease_owner == owner):
+                status = 'cancelled' if isinstance(exc, InterruptedError) else 'failed'
+                selected_status = case((Job.cancel_requested != 0, 'cancelled'), else_=status)
+                condition = [Job.id == job_id, Job.status == 'running']
+                if owner: condition.append(Job.lease_owner == owner)
+                changed = db.execute(update(Job).where(*condition)
+                    .values(status=selected_status, error=public_job_error(exc), stage=selected_status, lease_owner=None, lease_expires=None))
+                if changed.rowcount:
+                    db.refresh(job)
+                    chapter = db.get(Chapter, job.chapter_id)
+                    if chapter: chapter.status = job.status if matches_plan(job, chapter) else 'review'
+                db.commit()
     finally:
+        stop.set()
+        if heartbeat_thread: heartbeat_thread.join(timeout=10)
+        if owner: cleanup_render_attempt(ROOT, job_id, owner)
+        _active_lease.reset(lease_token)
         _active_job.reset(token)
 def recover_interrupted_jobs():
     """Recover abandoned work without discarding a persisted cancellation."""
     with Session() as db:
+        # Serialize the read/transition with API cancellation requests.
+        db.execute(text('BEGIN IMMEDIATE'))
         for job in db.scalars(select(Job).where(Job.status == 'running')):
             chapter = db.get(Chapter, job.chapter_id)
             if job.cancel_requested:
@@ -338,15 +947,117 @@ def recover_interrupted_jobs():
             else:
                 job.status = 'queued'; job.stage = 'Recovered after restart'; job.error = None
             job.progress = 0
+            job.lease_owner=None;job.lease_expires=None
             if chapter:
                 chapter.status = job.status if matches_plan(job, chapter) else 'review'
+        for reference_job in db.scalars(select(ReferenceGenerationJob).where(ReferenceGenerationJob.status.in_(['running','finalizing']))):
+            reference_job.status = 'cancelled' if reference_job.cancel_requested else 'queued'
+            reference_job.error = 'Cancelled by user' if reference_job.cancel_requested else None
         db.commit()
 
+def promote_due_jobs(now=None):
+    """Atomically promote due schedules when no other job owns their chapter."""
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    if now.tzinfo is not None: now=now.astimezone(timezone.utc).replace(tzinfo=None)
+    promoted = 0
+    with Session() as db:
+        # Serialize decisions with queue creation, cancellation and other schedulers.
+        db.execute(text('BEGIN IMMEDIATE'))
+        active = aliased(Job)
+        chapter_busy = exists(select(active.id).where(active.chapter_id==Job.chapter_id,active.status.in_(['queued','running'])))
+        # Approval expiry is independent of the scheduled start and other jobs.
+        # Otherwise a busy chapter (or a paused schedule) can retain an expired
+        # authorization indefinitely and misleadingly remain scheduled.
+        expired = list(db.scalars(select(Job).where(
+            Job.status.in_(['scheduled','paused']), Job.approval_expires_at.is_not(None),
+            Job.approval_expires_at<=now).order_by(Job.approval_expires_at,Job.id).limit(100)))
+        for job in expired:
+            job.status='failed';job.stage='failed';job.error='Production approval expired before the scheduled job started'
+            occurrence = db.scalar(select(RecurringOccurrence).where(RecurringOccurrence.job_id == job.id))
+            if occurrence:
+                series = db.get(RecurringSeries, occurrence.series_id)
+                if series and series.status in ('active', 'paused'): series.status = 'expired'
+            busy=db.scalar(select(Job.id).where(Job.chapter_id==job.chapter_id,Job.status.in_(['queued','running'])).limit(1))
+            chapter=db.get(Chapter,job.chapter_id)
+            if not busy and chapter and matches_plan(job,chapter): chapter.status='failed'
+        db.flush()
+        due = list(db.scalars(select(Job).where(Job.status=='scheduled',Job.scheduled_at<=now,~chapter_busy).order_by(Job.scheduled_at,Job.id).limit(100)))
+        def fail_schedule(job, message):
+            job.status='failed';job.stage='failed';job.error=message
+            occurrence=db.scalar(select(RecurringOccurrence).where(RecurringOccurrence.job_id==job.id))
+            if occurrence:
+                series=db.get(RecurringSeries,occurrence.series_id)
+                if series and series.status in ('active','paused'): series.status='failed'
+            chapter=db.get(Chapter,job.chapter_id)
+            if chapter and matches_plan(job,chapter): chapter.status='failed'
+        for job in due:
+            if db.scalar(select(Job.id).where(Job.chapter_id==job.chapter_id,Job.status.in_(['queued','running'])).limit(1)):
+                continue
+            try: settings=ImageSettings.model_validate_json(job.image_config) if job.image_config else ImageSettings()
+            except ValueError:
+                fail_schedule(job, 'Scheduled job has invalid saved image settings')
+                continue
+            if settings.provider in ('openai','runpod') and not paid_generation_enabled():
+                fail_schedule(job, 'Paid generation is disabled; scheduled job was not started')
+                continue
+            occurrence = db.scalar(select(RecurringOccurrence).where(RecurringOccurrence.job_id == job.id))
+            if occurrence:
+                series = db.get(RecurringSeries, occurrence.series_id)
+                # A series can be cancelled or paused while an old occurrence
+                # survives due to a crash or legacy state. Never promote it.
+                if not series or series.status != 'active':
+                    if series and series.status == 'paused':
+                        job.status='paused'; job.stage='Paused'
+                    else:
+                        job.status='cancelled'; job.stage='cancelled'
+                        job.error='Recurring series is no longer active'
+                        chapter=db.get(Chapter,job.chapter_id)
+                        if chapter and matches_plan(job,chapter): chapter.status='cancelled'
+                    continue
+                template = db.get(Job, series.template_job_id) if series else None
+                try:
+                    validate_occurrence_snapshot(job, template)
+                except ValueError:
+                    fail_schedule(job, 'Recurring template snapshot is incomplete or invalid; schedule a new series')
+                    continue
+            job.status='queued';job.stage='Queued from schedule';job.error=None
+            advance_series(db, job, now)
+            chapter=db.get(Chapter,job.chapter_id)
+            if chapter and matches_plan(job,chapter): chapter.status='queued'
+            db.flush();promoted+=1
+        db.commit()
+    if promoted: logging.info(json.dumps({'event':'scheduled_jobs_promoted','count':promoted}))
+    return promoted
+
 def main():
-    logging.info('worker started; recovering interrupted jobs (single worker only)')
-    recover_interrupted_jobs()
-    while True:
-        job_id = claim()
-        if job_id: execute(job_id)
-        else: time.sleep(1)
+    # Recovery may only begin after excluding all other live workers. Claiming
+    # individual jobs atomically is not enough: startup recovery resets running jobs.
+    with exclusive_worker(ROOT):
+        try: concurrency=int(os.environ.get('NOVELSTUDIO_WORKER_CONCURRENCY','1'))
+        except ValueError as exc: raise RuntimeError('Worker concurrency must be an integer from 1 to 4') from exc
+        if not 1<=concurrency<=4: raise RuntimeError('Worker concurrency must be between 1 and 4')
+        cleanup_abandoned_input_copies(ROOT)
+        cleanup_abandoned_render_attempts(ROOT)
+        logging.info('worker started; recovering interrupted jobs (single supervisor)')
+        recover_interrupted_jobs()
+        with ThreadPoolExecutor(max_workers=concurrency,thread_name_prefix='novelstudio') as pool:
+            active=set()
+            while True:
+                done={future for future in active if future.done()}
+                for future in done:
+                    try: future.result()
+                    except Exception as exc: logging.error('worker task failed unexpectedly: %s',type(exc).__name__)
+                active-=done
+                promote_due_jobs()
+                while len(active)<concurrency:
+                    owner=uuid.uuid4().hex
+                    job_id=claim(owner)
+                    if job_id:
+                        active.add(pool.submit(execute,job_id,owner));continue
+                    reference_id=claim_reference()
+                    if reference_id:
+                        active.add(pool.submit(execute_reference,reference_id));continue
+                    break
+                if active: wait(active,timeout=1,return_when=FIRST_COMPLETED)
+                else: time.sleep(1)
 if __name__ == '__main__': main()

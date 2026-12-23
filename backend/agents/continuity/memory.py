@@ -1,53 +1,120 @@
 """Retrieve bounded, chapter-indexed user-authored continuity facts."""
 import hashlib
 import json
-from sqlalchemy import and_, case, func, or_, select
+import re
+from itertools import islice
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import aliased
-from ...models import StoryFact, OverlapDecision
+from ...models import StoryFact, OverlapDecision, StoryFactEntity, StoryEntity, CharacterAlias
+from ...text_normalization import normalize_name
 
 MAX_CONTEXT_FACTS = 12
 MAX_FACT_CHARS = 400
 
+def matching_text(value: str) -> str:
+    return normalize_name(value)
+
+def mentions_subject(text: str, subject: str) -> bool:
+    """Match a complete name or phrase without treating word fragments as names."""
+    subject = matching_text(subject)
+    if not subject: return False
+    return _mentions_folded_subject(matching_text(text), subject)
+
+
+def _mentions_folded_subject(text: str, subject: str) -> bool:
+    if subject not in text: return False
+    return re.search(r'(?<!\w)' + re.escape(subject) + r'(?!\w)', text) is not None
+
+
 def context_for_chapter(db, chapter):
-    # Subject matches outrank recency. The chapter text is used only for local
-    # ranking and is not stored in or returned with the continuity records.
-    subject_in_text = func.instr(func.lower(chapter.text), func.lower(StoryFact.subject)) > 0
+    # Process active facts in recency order. Select complete subject matches
+    # first, then fill remaining slots with recent facts. Stream rows so a
+    # large story memory does not need to be loaded into application memory.
+    text = matching_text(chapter.text)
+    # Reviewed entity links allow a fact recorded under one name to be found
+    # when the source chapter uses another. Future and undated aliases must
+    # never influence an earlier chapter's context.
+    mentioned_entities = set()
+    entities = select(StoryEntity.id, StoryEntity.name).where(
+        StoryEntity.novel_id == chapter.novel_id, StoryEntity.known_from <= chapter.number)
+    for entity_id, name in db.execute(entities).yield_per(200):
+        subject=matching_text(name)
+        if subject and _mentions_folded_subject(text,subject): mentioned_entities.add(entity_id)
+    aliases = (select(StoryEntity.id, CharacterAlias.name)
+        .join(CharacterAlias, CharacterAlias.character_id == StoryEntity.character_id)
+        .where(StoryEntity.novel_id == chapter.novel_id, StoryEntity.known_from <= chapter.number,
+               CharacterAlias.novel_id == chapter.novel_id, CharacterAlias.known_from.is_not(None),
+               CharacterAlias.known_from <= chapter.number))
+    for entity_id, name in db.execute(aliases).yield_per(200):
+        subject=matching_text(name)
+        if subject and _mentions_folded_subject(text,subject): mentioned_entities.add(entity_id)
     query = (select(StoryFact).where(StoryFact.novel_id == chapter.novel_id,
              StoryFact.start_chapter <= chapter.number,
              or_(StoryFact.end_chapter.is_(None), StoryFact.end_chapter >= chapter.number))
-             .order_by(case((subject_in_text, 1), else_=0).desc(), StoryFact.start_chapter.desc(), StoryFact.id.desc())
-             .limit(MAX_CONTEXT_FACTS))
+             .order_by(StoryFact.start_chapter.desc(), StoryFact.id.desc()))
+    mentioned, recent = [], []
+    facts = iter(db.scalars(query).yield_per(200))
+    while batch := list(islice(facts, 200)):
+        linked = set()
+        if mentioned_entities:
+            links = select(StoryFactEntity.fact_id, StoryFactEntity.entity_id).where(
+                StoryFactEntity.fact_id.in_([fact.id for fact in batch]))
+            linked = {fact_id for fact_id, entity_id in db.execute(links) if entity_id in mentioned_entities}
+        for fact in batch:
+            subject = matching_text(fact.subject)
+            if fact.id in linked or (subject and _mentions_folded_subject(text, subject)):
+                mentioned.append(fact)
+                if len(mentioned) == MAX_CONTEXT_FACTS: break
+            elif len(recent) < MAX_CONTEXT_FACTS:
+                recent.append(fact)
+        if len(mentioned) == MAX_CONTEXT_FACTS: break
+    selected = (mentioned + recent)[:MAX_CONTEXT_FACTS]
     return [{'category': fact.category, 'subject': fact.subject,
              'content': fact.content[:MAX_FACT_CHARS], 'start_chapter':fact.start_chapter,
-             'end_chapter':fact.end_chapter} for fact in db.scalars(query)]
+             'end_chapter':fact.end_chapter} for fact in selected]
 
 
-def pair_signature(first, second):
+def pair_signature(first, second, db=None):
     fields = lambda f: [f.id, f.subject, f.category, f.content, f.start_chapter, f.end_chapter]
-    return hashlib.sha256(json.dumps([fields(first), fields(second)], ensure_ascii=False).encode()).hexdigest()
+    values = [fields(first), fields(second)]
+    if db is not None:
+        links = list(db.execute(select(StoryFactEntity.fact_id, StoryFactEntity.entity_id)
+                                .where(StoryFactEntity.fact_id.in_([first.id, second.id]))
+                                .order_by(StoryFactEntity.fact_id, StoryFactEntity.entity_id)))
+        if links: values.append([list(link) for link in links])
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
 
 
 def possible_overlaps(db, novel_id, limit=100):
     """Find potentially conflicting records without claiming semantic contradiction."""
     left, right = aliased(StoryFact), aliased(StoryFact)
+    first_link, second_link = aliased(StoryFactEntity), aliased(StoryFactEntity)
+    same_entity = (select(first_link.id).join(second_link, first_link.entity_id == second_link.entity_id)
+                   .where(first_link.fact_id == left.id, second_link.fact_id == right.id).exists())
     query = (select(left, right).join(right, and_(
         left.novel_id == right.novel_id, left.id < right.id,
         left.category == right.category,
-        func.lower(func.trim(left.subject)) == func.lower(func.trim(right.subject)),
-        func.lower(func.trim(left.content)) != func.lower(func.trim(right.content)),
+        or_(left.normalized_subject == right.normalized_subject, same_entity),
+        left.normalized_content != right.normalized_content,
         or_(left.end_chapter.is_(None), left.end_chapter >= right.start_chapter),
         or_(right.end_chapter.is_(None), right.end_chapter >= left.start_chapter)))
         .where(left.novel_id == novel_id)
         .order_by(left.id.desc(), right.id.desc()))
-    decisions = {(d.first_id, d.second_id): d.signature for d in db.scalars(
+    decisions = {(d.first_id, d.second_id): d for d in db.scalars(
         select(OverlapDecision).where(OverlapDecision.novel_id == novel_id))}
     rows = []
     for first, second in db.execute(query).yield_per(200):
-        if decisions.get((first.id, second.id)) == pair_signature(first, second): continue
+        decision = decisions.get((first.id, second.id))
+        if decision and decision.decision != 'reopened' and decision.signature == pair_signature(first, second, db): continue
         rows.append((first, second))
         if len(rows) > limit: break
     def record(fact):
         return {'id': fact.id, 'subject': fact.subject, 'category': fact.category,
-                'content': fact.content, 'start_chapter': fact.start_chapter, 'end_chapter': fact.end_chapter}
-    return {'pairs': [{'first': record(first), 'second': record(second)} for first, second in rows[:limit]],
+                'content': fact.content, 'start_chapter': fact.start_chapter, 'end_chapter': fact.end_chapter,
+                'revision': fact.revision}
+    def review_version(first, second):
+        decision = decisions.get((first.id, second.id))
+        return f'{decision.id}:{decision.revision}' if decision else 'none'
+    return {'pairs': [{'first': record(first), 'second': record(second), 'signature': pair_signature(first, second, db),
+                       'review_version': review_version(first, second)} for first, second in rows[:limit]],
             'truncated': len(rows) > limit}

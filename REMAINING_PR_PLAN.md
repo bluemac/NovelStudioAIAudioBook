@@ -1,6 +1,6 @@
 # Remaining work: pull request plan
 
-This plan covers the work still outstanding as of the current local implementation. It supersedes the *remaining-work breakdown* in `PHASE_2_PR_PLAN.md` without claiming that file's earlier PRs were published. `novelstudio/` is currently untracked in the parent repository and no Git remote is configured. Establish a tracked baseline and remote before creating actual PRs; do not mix unrelated parent-repository files into the baseline.
+This plan covers the work still outstanding as of the current local implementation. It supersedes the *remaining-work breakdown* in `PHASE_2_PR_PLAN.md` without claiming that file's earlier PRs were published. The NovelStudio baseline was pushed to github.com/bluemac/NovelStudioAIAudioBook. The local project remains an untracked subdirectory of its parent repository, so use a dedicated clone for Git operations and avoid unrelated parent-repository files.
 
 Each PR must keep the application runnable, include migrations for schema changes, document configuration and limits, and add meaningful tests. Automated tests use mock providers and cannot make paid calls. Imported fiction and AI output are untrusted. Preserve existing assets, plans, job snapshots and exports. Acceptance checks that need unavailable hardware or services remain explicitly unchecked until run; simulated services do not count as live verification.
 
@@ -18,7 +18,7 @@ Each PR must keep the application runnable, include migrations for schema change
 
 **Live local result (2026-12-18):** On macOS Intel, ComfyUI v0.2.7 and the Comfy-Org Stable Diffusion 1.5 fp16 checkpoint generated one 256×256 illustration in-app (four steps, CPU); the worker reused it in a 64.8-second 640×360 H.264/AAC episode of the original sample story. FFmpeg decoded the result. The low-resolution, low-step image is visibly poor and the Director and synthesized background are placeholders. This confirms the local request-to-render path, not production visual quality, reference conditioning, licensed-music acceptance, or the paid Runpod adapter.
 
-**Runpod investigation (2026-12-18):** The locally configured key authenticated; a ComfyUI SDXL endpoint was subsequently created and paused with zero maximum workers. Three standalone hosted FLUX Schnell test requests each reported $0.003; one image was downloaded and decoded. The response used `output.result`, and a request for a 512×512 PNG yielded a 1024×1024 JPEG. This standalone check does not verify the existing local ComfyUI adapter, and Runpod generation is not integrated into episode jobs. The separate queue-based ComfyUI adapter now has simulated-provider tests and is wired to the fail-closed budget gate. It has not been tested against the endpoint; durable remote-job recovery and provider billing guarantees remain unresolved before paid generation can be enabled.
+**Runpod investigation (2026-12-18):** The locally configured key authenticated; a ComfyUI SDXL endpoint was subsequently created and paused with zero maximum workers. Three standalone hosted FLUX Schnell test requests each reported $0.003; one image was downloaded and decoded. The response used `output.result`, and a request for a 512×512 PNG yielded a 1024×1024 JPEG. This standalone check does not verify the existing local ComfyUI adapter, and Runpod generation is not integrated into episode jobs. The separate queue-based ComfyUI adapter now has simulated-provider tests and is wired to the fail-closed budget gate. It has not been tested against the endpoint; durable remote-job intent and ID recovery is now covered by simulated-provider tests; provider billing guarantees remain unresolved before paid generation can be enabled.
 
 **Scope:** Exercise the current ComfyUI adapter with a supported checkpoint and the existing isolated smoke script. Correct issues found in request, polling, cancellation, image validation, retries and output handling. Render an episode with an image generated in-app and a user-supplied or appropriately licensed score; inspect synchronization and exports.
 
@@ -28,6 +28,8 @@ Each PR must keep the application runnable, include migrations for schema change
 
 ## PR C — Character reference generation and conditioning
 
+**Development progress:** Persistent local reference-sheet jobs produce unapproved candidates with generation provenance; episode scenes can snapshot one approved reference with an explicit chapter start and use a fixed ComfyUI image-to-image graph. Automated tests simulate the provider, approval checks, immutable snapshots and retries. Per user instruction, no live provider test was run; character consistency and actual ComfyUI compatibility remain unverified.
+
 **Scope:** Extend image-provider capabilities to distinguish reference-supported and unsupported providers. Implement one supported local reference-conditioned workflow and reviewable multi-angle/expression/pose candidates, recording model, prompt, seed, workflow and source-reference provenance. Never auto-approve outputs. For each job, select only approved references with an explicit chapter-valid range, snapshot their identities and content, and include those identities in asset cache keys. Surface unsupported configurations clearly and preserve text-to-image behavior.
 
 **Acceptance:** Mock integration tests verify provider capability gating, approval, chapter boundaries, per-novel ownership, immutable job snapshots, cache invalidation and retry behavior. A compatible live workflow must generate reviewable results before conditioning is marked verified; consistency remains an observed quality result, not a guarantee.
@@ -35,6 +37,8 @@ Each PR must keep the application runnable, include migrations for schema change
 **Dependencies:** PR B's compatible local model and provider capability; current reference library. Live acceptance is deferred without that environment.
 
 ## PR D — Continuity extraction and entity resolution quality
+
+**Partial progress:** Chapter context ranking and offline visual continuity use Unicode-aware complete subject matches. Reviewers can manually create and link novel-scoped, chapter-valid entities to facts, including links to existing characters, and inspect original proposal excerpts. Conflict review includes different subjects linked to the same reviewed entity, and links that differ from the reviewed version reopen prior decisions. Accepted facts cannot be edited to start before their source chapters. Recent unmatched facts may still fill unused context slots; aliases are applied only from their explicitly recorded known-from chapter; undated aliases require review. The included two-chapter local extraction fixture timed out on chapter 1 with qwen2.5:7b after both 60 and 120 seconds on the Intel Mac on 2026-12-19. A suitable live model and semantic entity resolution remain unverified.
 
 **Scope:** Verify the existing Ollama extractor on a suitable model and improve proposal provenance, exact/alias matching and ambiguity review without automatically merging distinct entities. Add reviewable entity links for locations, objects and other story entities, and improve contradiction suggestions while retaining manual decisions. Keep chapter-ranged facts and prevent source-chapter facts from being accepted as earlier knowledge.
 
@@ -44,6 +48,8 @@ Each PR must keep the application runnable, include migrations for schema change
 
 ## PR E — Typed, versioned multitrack timeline
 
+**Development progress:** Version 3 adds ordered scene-relative cuts using novel-owned illustrations and independently timed, overlapping music clips from the novel sound library. Both are saved in revisioned plans and immutable job snapshots, validated against novel ownership, and consumed by the renderer. The existing version 2 API remains available and preserves the extra tracks. Offline tests simulate rendering and verify validation and snapshots; actual FFmpeg execution for the new paths has not been tested at the user’s request. Cuts are contiguous and do not overlap; true overlapping scene transitions remain PR H. Track controls and a keyboard-selectable graphical timeline are implemented; drag-and-drop is not provided.
+
 **Scope:** Define validated timeline revisions with stable IDs and typed visual, narration, dialogue, music and sound items. Define time units, track ordering, source-asset relationships, measured versus estimated duration, overlap rules, transitions and scene boundaries. Migrate existing plans into an equivalent timeline; preserve old plan revisions, queued job snapshots and exports. Add optimistic concurrency and versioned APIs.
 
 **Acceptance:** Existing episodes render equivalently; invalid or stale edits produce actionable errors; queued jobs remain immutable after edits; timing validation rejects truncation of measured speech. Migration, version conflict and compatibility tests pass.
@@ -51,6 +57,8 @@ Each PR must keep the application runnable, include migrations for schema change
 **Dependencies:** Existing plan revisions, measured timing manifests and snapshot system. No new provider required.
 
 ## PR F — Editable multitrack episode studio
+
+**Development progress:** The studio exposes keyboard-accessible image-cut and music-clip controls, per-item timing, gain and fades, and pre-save conflict feedback. Existing scene/speech reordering, revision-checked plan save/reload, job queueing, advanced JSON and completed-job previews remain available. Speech can be moved between scenes. Offline validation tests and the frontend build pass. A local image-only preview shows selected illustrations from current edits without rendering or provider calls; video previews remain completed-job snapshots. In-memory component-handler tests cover editing, and server-render tests cover labels and conflict feedback. Browser interaction and real render acceptance have not been performed under the instruction to skip live tests. The editor includes form controls and a keyboard-selectable graphical timeline; drag-and-drop is not provided.
 
 **Scope:** Build a keyboard-accessible editor for PR E's tracks, with scene ordering, durations, item placement and offsets, asset selection, conflict feedback, revision save/reload and an inexpensive local scene preview. Display estimates before generation and measured durations afterward; do not show invented progress or nonfunctional controls. Keep advanced JSON available while needed.
 
@@ -60,6 +68,8 @@ Each PR must keep the application runnable, include migrations for schema change
 
 ## PR G — External sound regeneration and stable assets
 
+**Development progress:** An optional localhost-only HTTP/WAV provider contract now supports creating sound-library assets and selectively regenerating individual cues. Provider recipes and revision are snapshotted; completed variations are cached for retry and their provenance recorded in the timing manifest. Offline tests simulate the service, selected sound and speech regeneration, a failed assembly and retry, and retained original output. No model or compatible server is bundled; interoperability and quality remain unverified. Paid sound services are unavailable pending enforceable billing limits (PR J), and actual media playback is not verified by simulated tests.
+
 **Scope:** Extend current individual scene-image, local speech, and procedural-sound cue regeneration to supported external sound providers. The current application can generate and vary simple local procedural sounds; these are not AI recordings. Use PR E stable item IDs, versioned cache keys and per-asset checkpoints; snapshot provider and generation inputs. Recompute dependent timing and subtitles after changes and retain old exports. If no authorized supported sound generator is available, expose the limitation rather than invent a result.
 
 **Acceptance:** Simulated-provider tests show that only a selected sound or speech item is regenerated, unaffected assets are reused, failure and retry reuse completed replacements, timing conflicts are surfaced, and older exports remain playable. Live provider checks require a configured, authorized provider and applicable hard budget controls.
@@ -68,7 +78,7 @@ Each PR must keep the application runnable, include migrations for schema change
 
 ## PR H — Track mixing and overlapping transitions
 
-**Partial progress:** Scene plans can request a visual-only blend into the next scene without changing audio or subtitle timing. Uploaded-music ducking has a per-job adjustable ratio. These do not implement overlapping audio or a shortened master timeline.
+**Development progress:** Plans can specify true audio/video scene crossfades, shifting the measured master timeline, subtitles and cue positions; the worker rejects speech in the overlap or transitions that exceed scene lengths. Scene sound-effect gain and placeholder-music ducking were added, while legacy transitions retain their prior behavior. Offline simulated tests cover timeline offsets, speech protection and FFmpeg graph construction. Actual FFmpeg rendering, decoding, loudness and player acceptance remain unverified under the instruction to skip live tests.
 
 **Scope:** Add validated per-track and per-item gain, configurable ducking, audio crossfades, and true overlapping scene transitions on the master timeline. Specify whether and when speech may overlap; reject a transition that would truncate speech. Recompute visual, audio and subtitle timestamps consistently. Retain existing cut and fade-to-black behavior for migrated plans. Preserve current optional loudness normalization, limiter, cue fades and MP4/SRT subtitles.
 

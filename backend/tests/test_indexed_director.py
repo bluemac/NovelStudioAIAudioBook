@@ -1,11 +1,84 @@
 import json
 import httpx
 import pytest
-from backend.providers.director import OllamaDirector
+from backend.providers.director import OllamaDirector, MAX_INDEXED_REQUEST_CHARS
 
 
 def fake_response(payload):
     return httpx.Response(200, json={'message':{'content':json.dumps(payload)}}, request=httpx.Request('POST', 'http://localhost/api/chat'))
+
+
+def test_ollama_response_size_is_bounded_during_stream(monkeypatch):
+    from backend.providers import director
+    original_client = httpx.Client
+    events = {'chunks': 0, 'closed': False}
+
+    class LargeBody(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(40):
+                events['chunks'] += 1
+                yield b'x' * 100_000
+        def close(self): events['closed'] = True
+
+    def client_factory(**kwargs):
+        assert kwargs['trust_env'] is False and kwargs['follow_redirects'] is False
+        return original_client(transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=LargeBody())), **kwargs)
+
+    monkeypatch.setattr(director.httpx, 'Client', client_factory)
+    with pytest.raises(RuntimeError, match='response is too large'):
+        OllamaDirector('http://localhost:11434', 'test').analyze(1, 'A star.', 'fantasy')
+    assert events['chunks'] == 21
+    assert events['closed']
+
+
+def test_bounded_response_handles_compressed_json(monkeypatch):
+    import gzip
+    from backend.providers import director
+    original_client = httpx.Client
+    compressed = gzip.compress(b'{"message":{"content":"ok"}}')
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={'content-encoding':'gzip'}, stream=httpx.ByteStream(compressed))), **kwargs)
+    monkeypatch.setattr(director.httpx, 'Client', client_factory)
+    response = director.bounded_post('http://localhost/api/chat', json={}, timeout=10, trust_env=False)
+    assert response.json()['message']['content'] == 'ok'
+
+
+def test_bounded_response_handles_zlib_deflate(monkeypatch):
+    import zlib
+    from backend.providers import director
+    original_client=httpx.Client
+    compressed=zlib.compress(b'{"value":3}')
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(lambda request:httpx.Response(
+            200,headers={'content-encoding':'deflate'},stream=httpx.ByteStream(compressed))),**kwargs)
+    monkeypatch.setattr(director.httpx,'Client',client_factory)
+    assert director.bounded_post('http://localhost/api/chat',json={},timeout=10,trust_env=False).json()=={'value':3}
+
+
+def test_bounded_response_rejects_compressed_expansion_before_accepting_body(monkeypatch):
+    import gzip
+    from backend.providers import director
+    original_client=httpx.Client
+    compressed=gzip.compress(b'x' * (director.MAX_DIRECTOR_RESPONSE_BYTES + 100_000))
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(lambda request:httpx.Response(
+            200, headers={'content-encoding':'gzip'}, stream=httpx.ByteStream(compressed))), **kwargs)
+    monkeypatch.setattr(director.httpx,'Client',client_factory)
+    with pytest.raises(RuntimeError, match='response is too large'):
+        director.bounded_post('http://localhost/api/chat',json={},timeout=10,trust_env=False)
+
+
+@pytest.mark.parametrize('encoding,body', [('gzip', b'not a gzip stream'), ('br', b'unsupported')])
+def test_bounded_response_rejects_invalid_or_unsupported_encoding(monkeypatch,encoding,body):
+    from backend.providers import director
+    original_client=httpx.Client
+    def client_factory(**kwargs):
+        return original_client(transport=httpx.MockTransport(lambda request:httpx.Response(
+            200,headers={'content-encoding':encoding},stream=httpx.ByteStream(body))),**kwargs)
+    monkeypatch.setattr(director.httpx,'Client',client_factory)
+    with pytest.raises(RuntimeError):
+        director.bounded_post('http://localhost/api/chat',json={},timeout=10,trust_env=False)
 
 
 def test_indexed_director_preserves_source_text_and_applies_annotations(monkeypatch):
@@ -14,10 +87,10 @@ def test_indexed_director_preserves_source_text_and_applies_annotations(monkeypa
         data = json.loads(kwargs['json']['messages'][1]['content'])
         assert data['scenes'][0]['segments'][0]['text'] == 'Do not alter me.'
         return fake_response({'scenes':[{'index':0,'description':'Lantern','visual_prompt':'A blue lantern','segments':[{'index':0,'speaker':'Mira','emotion':'fear'}]}]})
-    monkeypatch.setattr(httpx, 'post', post)
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
     plan = OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(7,'Do not alter me.','fantasy')
     assert plan.scenes[0].segments[0].text == 'Do not alter me.'
-    assert plan.scenes[0].segments[0].speaker == 'Mira'
+    assert plan.scenes[0].segments[0].speaker == 'Narrator'
     assert plan.scenes[0].visual_prompt == 'fantasy, A blue lantern'
     assert plan.scenes[0].chapter_id == 7
 
@@ -28,19 +101,19 @@ def test_indexed_director_preserves_source_text_and_applies_annotations(monkeypa
     {'scenes':[{'index':0,'description':'One','visual_prompt':'A'},{'index':0,'description':'Two','visual_prompt':'B'}]},
 ])
 def test_indexed_director_rejects_invalid_indices(monkeypatch, annotations):
-    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: fake_response(annotations))
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(annotations))
     with pytest.raises(ValueError):
         OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'A lantern glowed.','fantasy')
 
 
 def test_indexed_director_rejects_missing_scenes(monkeypatch):
-    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: fake_response({'scenes':[{'index':0,'description':'One','visual_prompt':'A'}]}))
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response({'scenes':[{'index':0,'description':'One','visual_prompt':'A'}]}))
     with pytest.raises(ValueError, match='omitted'):
         OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'First scene.\n\nSecond scene.','fantasy')
 
 
 def test_indexed_director_retains_active_continuity(monkeypatch):
-    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: fake_response({'scenes':[{'index':0,'description':'Mira','visual_prompt':'A hero'}]}))
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response({'scenes':[{'index':0,'description':'Mira','visual_prompt':'A hero'}]}))
     context = [{'category':'appearance','subject':'Mira','content':'silver hair'}]
     result = OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'Mira arrived.','fantasy',context)
     assert 'Mira: silver hair' in result.scenes[0].visual_prompt
@@ -48,7 +121,7 @@ def test_indexed_director_retains_active_continuity(monkeypatch):
 
 def test_uncertain_model_does_not_erase_explicit_source_attribution(monkeypatch):
     payload = {'scenes':[{'index':0,'description':'Mira','visual_prompt':'A hero','segments':[{'index':0,'speaker':'Narrator'}]}]}
-    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: fake_response(payload))
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(payload))
     result = OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'“Run!” Mira said.','fantasy')
     assert result.scenes[0].segments[0].speaker == 'Mira'
 
@@ -62,3 +135,108 @@ def test_indexed_mode_is_configurable_and_invalid_modes_fail(monkeypatch):
     monkeypatch.setenv('OLLAMA_ANALYSIS_MODE', 'unsupported')
     with pytest.raises(ValueError, match='OLLAMA_ANALYSIS_MODE'):
         configured_director()
+
+
+def test_indexed_director_does_not_override_explicit_speaker(monkeypatch):
+    payload = {'scenes':[{'index':0,'description':'Mira','visual_prompt':'A hero','segments':[{'index':0,'speaker':'Rowan'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(payload))
+    result = OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'“Run!” Mira said. Rowan watched.','fantasy')
+    assert result.scenes[0].segments[0].speaker == 'Mira'
+
+
+def test_model_cannot_override_conflicting_source_tags(monkeypatch):
+    payload = {'scenes': [{'index': 0, 'description': 'Scene', 'visual_prompt': 'Sky',
+                           'segments': [{'index': 1, 'speaker': 'Mira'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(payload))
+    result = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(
+        1, 'Mira said, “Run,” Rowan said.', 'fantasy')
+    assert result.scenes[0].segments[1].speaker == 'Narrator'
+
+
+def test_model_preserves_explicit_thought_and_cannot_override_mixed_tags(monkeypatch):
+    payload={'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky','segments':[{'index':1,'speaker':'Kora','kind':'dialogue'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:fake_response(payload))
+    director=OllamaDirector('http://localhost:11434','test',mode='indexed')
+    thought=director.analyze(1,'Mira thought, “Run.”','fantasy').scenes[0].segments[1]
+    assert thought.kind=='thought' and thought.speaker=='Mira'
+    mixed=director.analyze(1,'Mira thought, “Run,” Kora said.','fantasy').scenes[0].segments[1]
+    assert mixed.kind=='dialogue' and mixed.speaker=='Narrator'
+
+
+def test_indexed_director_rejects_invented_speaker_but_allows_grounded_one(monkeypatch):
+    payload = {'scenes':[{'index':0,'description':'A voice','visual_prompt':'A hero','segments':[{'index':1,'speaker':'Rowan'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(payload))
+    director = OllamaDirector('http://localhost:11434','test',mode='indexed')
+    assert director.analyze(1,'A voice called, “Run!”','fantasy').scenes[0].segments[1].speaker == 'Narrator'
+    assert director.analyze(1,'A voice called, “Run!”','fantasy',[{'subject':'Rowan','category':'appearance','content':'red hair'}]).scenes[0].segments[1].speaker == 'Rowan'
+
+
+def test_indexed_director_does_not_assign_pronouns_as_character_names(monkeypatch):
+    payload={'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky','segments':[{'index':0,'speaker':'She'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:fake_response(payload))
+    result=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'“Run!” She said.','fantasy')
+    assert result.scenes[0].segments[0].speaker=='Narrator'
+
+
+def test_indexed_speaker_grounding_normalizes_unicode_and_reserved_narrator(monkeypatch):
+    response={'speaker':'Élara'}
+    def fake(*args,**kwargs):
+        return fake_response({'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky','segments':[{'index':1,'speaker':response['speaker']}]}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',fake)
+    director=OllamaDirector('http://localhost:11434','test',mode='indexed')
+    result=director.analyze(1,'E\u0301lara watched. “Run!”','fantasy')
+    assert result.scenes[0].segments[1].speaker=='Élara'
+    response['speaker']='Ｎａｒｒａｔｏｒ'
+    result=director.analyze(1,'Ｎａｒｒａｔｏｒ watched. “Run!”','fantasy')
+    assert result.scenes[0].segments[1].speaker=='Narrator'
+
+
+def test_long_indexed_chapter_is_batched_and_source_is_preserved(monkeypatch):
+    sent = []
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        sent.append(scenes)
+        assert len(json.dumps(scenes, ensure_ascii=True)) <= MAX_INDEXED_REQUEST_CHARS + 2
+        return fake_response({'scenes': [{'index': s['index'], 'description': 'Scene', 'visual_prompt': 'Sky'} for s in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    # Non-ASCII and escaped control characters exercise the actual JSON size.
+    paragraphs = [('月\\' * 600) + f' end {i}.' for i in range(15)]
+    result = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, '\n\n'.join(paragraphs), 'fantasy')
+    assert len(sent) > 1
+    assert [scene.segments[0].text for scene in result.scenes] == paragraphs
+    assert [scene['index'] for batch in sent for scene in batch] == list(range(15))
+
+
+def test_model_cannot_annotate_another_batch(monkeypatch):
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes': [{'index': scenes[-1]['index'] + 1, 'description': 'Other', 'visual_prompt': 'Other'}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    with pytest.raises(ValueError, match='scene index'):
+        OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, '\n\n'.join(['x' * 5000] * 5), 'fantasy')
+
+
+def test_oversized_scene_uses_bounded_sample_without_changing_text(monkeypatch):
+    source = 'A' * 200000
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        assert len(scenes[0]['segments'][0]['text']) < len(source)
+        return fake_response({'scenes': [{'index': 0, 'description': 'Scene', 'visual_prompt': 'Sky'}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    plan = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, source, 'fantasy')
+    assert plan.scenes[0].segments[0].text == source
+def test_indexed_batches_respect_response_scene_limit():
+    from types import SimpleNamespace
+    from backend.providers.director import indexed_batches
+    plan=SimpleNamespace(scenes=[SimpleNamespace(segments=[SimpleNamespace(kind='narration',text='x')]) for _ in range(205)])
+    batches=list(indexed_batches(plan))
+    assert [len(batch) for batch in batches]==[100,100,5]
+    assert [scene['index'] for batch in batches for scene in batch]==list(range(205))
+
+def test_indexed_batch_size_is_bounded_for_astral_unicode():
+    from types import SimpleNamespace
+    from backend.providers.director import indexed_batches, MAX_INDEXED_REQUEST_CHARS, MAX_INDEXED_SCENE_CHARS
+    plan=SimpleNamespace(scenes=[SimpleNamespace(segments=[SimpleNamespace(kind='narration',text='🐉'*10000)])])
+    batch=next(indexed_batches(plan))
+    assert len(json.dumps(batch,ensure_ascii=True))<=MAX_INDEXED_REQUEST_CHARS
+    assert len(json.dumps(batch[0],ensure_ascii=True))<=MAX_INDEXED_SCENE_CHARS
