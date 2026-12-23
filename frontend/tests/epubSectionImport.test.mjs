@@ -111,6 +111,11 @@ test('EPUB preview is review-only and selected sections use durable atomic impor
   globalThis.fetch=async(url,options)=>String(url).endsWith('/epub-preview')?{ok:true,json:async()=>({sections:many})}:(payload=JSON.parse(options.body),{ok:true,json:async()=>payload.chapters.map((c,i)=>({id:i+20,novel_id:7,...c,status:'imported',plan:null,plan_revision:0}))});
   tree=walk(render(Import,props));tree.find(n=>n.props.id==='epub-preview-7').props.onChange({currentTarget:{files:[new File(['data'],'book.epub')],value:'x'}});
   await new Promise(resolve=>setImmediate(resolve));tree=walk(render(Import,props));assert.equal(tree.filter(n=>n.type==='input'&&n.props.type==='checkbox').length,20);
+  tree.find(n=>n.type==='button'&&n.props.children==='Select next sections up to 20').props.onClick();tree=walk(render(Import,props));
+  assert.equal(tree.filter(n=>n.type==='input'&&n.props.type==='checkbox'&&n.props.checked).length,20);
+  assert.equal(tree.find(n=>n.type==='button'&&n.props.children==='Select next sections up to 20').props.disabled,true);
+  tree.find(n=>n.type==='button'&&n.props.children==='Clear section selection').props.onClick();tree=walk(render(Import,props));
+  assert.equal(tree.filter(n=>n.type==='input'&&n.props.type==='checkbox'&&n.props.checked).length,0);
   tree.find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});
   tree=walk(render(Import,props));tree.find(n=>n.type==='button'&&n.props.children==='Next sections').props.onClick();
   tree=walk(render(Import,props));assert.equal(tree.filter(n=>n.type==='input'&&n.props.type==='checkbox').length,1);tree.find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});
