@@ -13,7 +13,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   carry an editable review marker through timeline saves; old plans are not
   retroactively marked. Indexed models can propose silent characters named in
   each scene; users can edit scene cast and location before saving. Suggestions
-  can still be wrong and model quality remains unverified.
+  can still be wrong and model quality remains unverified. Character profiles
+  also retain editable relationship notes; chapter-specific relationship facts
+  remain separately indexed in the Story timeline.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;

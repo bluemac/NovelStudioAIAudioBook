@@ -9,9 +9,10 @@ def test_profiles_and_aliases_are_scoped_and_do_not_leak_into_context(client):
     character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
     character_id = character['id']
     profile_url = f'/api/characters/{character_id}/profile'
-    assert client.put(profile_url,json={'appearance':'Silver scar'}).status_code == 200
+    assert client.put(profile_url,json={'appearance':'Silver scar','relationships':'Later revealed sibling'}).status_code == 200
     assert client.get(profile_url).json()['profile']['appearance'] == 'Silver scar'
     assert not any('Silver scar' in fact['content'] for fact in client.get(f"/api/chapters/{first['id']}/story-context").json())
+    assert not any('Later revealed sibling' in fact['content'] for fact in client.get(f"/api/chapters/{first['id']}/story-context").json())
     assert client.put(profile_url,json={'appearance':'x'*2001}).status_code == 422
     aliases_url = f'/api/characters/{character_id}/aliases'
     alias = client.post(aliases_url,json={'name':'The   Wanderer','known_from':1}).json()
@@ -90,3 +91,19 @@ def test_character_suggestions_are_scoped_and_do_not_merge(client):
     assert {c['name'] for c in ambiguous} == {'Mira','Mina'}
     assert len(client.get(f"/api/novels/{novel['id']}/characters").json()) == 2
     assert client.get('/api/novels/999999/character-suggestions',params={'name':'Mira'}).status_code == 404
+
+
+def test_relationship_notes_persist_and_legacy_profile_saves_do_not_erase_them(client):
+    novel = client.post('/api/novels', json={'title':'Relationship notes'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    url = f"/api/characters/{character['id']}/profile"
+    saved = client.put(url, json={'relationships':'Sister of Rowan','appearance':'Silver hair','expected_revision':0})
+    assert saved.status_code == 200 and saved.json()['relationships'] == 'Sister of Rowan'
+    legacy = client.put(url, json={'appearance':'Dark hair','expected_revision':saved.json()['revision']})
+    assert legacy.status_code == 200 and legacy.json()['relationships'] == 'Sister of Rowan'
+    reloaded = client.get(url).json()['profile']
+    assert reloaded['appearance'] == 'Dark hair' and reloaded['relationships'] == 'Sister of Rowan'
+    cleared = client.put(url, json={'relationships':'','expected_revision':legacy.json()['revision']})
+    assert cleared.status_code == 200 and cleared.json()['relationships'] == ''

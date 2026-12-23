@@ -320,6 +320,7 @@ class CharacterProfileWrite(BaseModel):
     eyes: str = Field(default='', max_length=500)
     clothing: str = Field(default='', max_length=2000)
     abilities: str = Field(default='', max_length=2000)
+    relationships: str = Field(default='', max_length=2000)
     voice_description: str = Field(default='', max_length=1000)
 
 class CharacterAliasWrite(BaseModel):

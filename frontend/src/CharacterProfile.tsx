@@ -5,10 +5,10 @@ import {LatestRequest} from './latestRequest';
 import {ActionGate,actionFailureMessage,runWorkspaceAction} from './actionResult';
 import {hasRevision} from './settingsRevision';
 
-type Profile = {appearance:string; apparent_age:string; personality:string; hair:string; eyes:string; clothing:string; abilities:string; voice_description:string};
+type Profile = {appearance:string; apparent_age:string; personality:string; hair:string; eyes:string; clothing:string; abilities:string; relationships:string; voice_description:string};
 type Alias = {id:number; name:string; known_from:number|null;revision:number};
-const empty:Profile = {appearance:'', apparent_age:'', personality:'', hair:'', eyes:'', clothing:'', abilities:'', voice_description:''};
-const fields: [keyof Profile,string][] = [['appearance','Appearance'], ['apparent_age','Apparent age'], ['personality','Personality'], ['hair','Hair'], ['eyes','Eyes'], ['clothing','Clothing'], ['abilities','Abilities'], ['voice_description','Voice description']];
+const empty:Profile = {appearance:'', apparent_age:'', personality:'', hair:'', eyes:'', clothing:'', abilities:'', relationships:'', voice_description:''};
+const fields: [keyof Profile,string][] = [['appearance','Appearance'], ['apparent_age','Apparent age'], ['personality','Personality'], ['hair','Hair'], ['eyes','Eyes'], ['clothing','Clothing'], ['abilities','Abilities'], ['relationships','Relationship notes'], ['voice_description','Voice description']];
 class ProfileRequestError extends Error { constructor(message:string,public status:number){super(message)} }
 function validAlias(value:unknown):value is Alias {
   if(!value||typeof value!=='object'||!hasRevision(value))return false;

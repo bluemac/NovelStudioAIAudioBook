@@ -16,10 +16,10 @@ test('profile loading blocks edits and alias creation preserves drafts',async()=
    build.onLoad({filter:/.*/,namespace:'fake-react'},()=>({contents:`let values=[],index=0,effects=[];export function reset(){values=[];index=0;effects=[]}export function render(component,props){index=0;return component(props)}export function runEffects(){effects.splice(0).forEach(fn=>fn())}export function useState(initial){let i=index++;if(!(i in values))values[i]=initial;return [values[i],v=>{values[i]=typeof v==='function'?v(values[i]):v}]}export function useRef(value){let i=index++;if(!(i in values))values[i]={current:value};return values[i]}export function useEffect(fn){let i=index++;if(!(i in values)){values[i]=true;effects.push(fn)}}`,loader:'js'}));
   }}]});
   const {Profile,render,reset,runEffects}=createRequire(import.meta.url)(target);
-  let resolveFirst,reads=0;
+  let resolveFirst,reads=0,submitted;
   globalThis.fetch=async (_url,options)=>{
    if(options?.method==='POST')return {ok:true,status:200,json:async()=>({id:3,name:'Alias',known_from:1,revision:0})};
-   if(options?.method==='PUT')return {ok:false,status:409,json:async()=>({detail:'Profile changed'})};
+   if(options?.method==='PUT'){submitted=JSON.parse(options.body);return {ok:false,status:409,json:async()=>({detail:'Profile changed'})};}
    if(options?.method==='PATCH')return {ok:false,status:409,json:async()=>({detail:'Alias changed'})};
    reads++;
    if(reads===1)return new Promise(resolve=>{resolveFirst=resolve});
@@ -32,6 +32,7 @@ test('profile loading blocks edits and alias creation preserves drafts',async()=
   await new Promise(resolve=>setImmediate(resolve));tree=walk(render(Profile,props));
   assert.equal(tree.find(item=>item.props.id==='appearance-7').props.disabled,false);
   tree.find(item=>item.props.id==='appearance-7').props.onChange({target:{value:'unsaved draft'}});
+  tree=walk(render(Profile,props));tree.find(item=>item.props.id==='relationships-7').props.onChange({target:{value:'Sibling of Rowan'}});
   tree=walk(render(Profile,props));tree.find(item=>item.props.id==='alias-7').props.onChange({target:{value:'Alias'}});
   tree=walk(render(Profile,props));tree.find(item=>item.props.id==='alias-chapter-7').props.onChange({target:{value:'',validity:{badInput:true}}});
   tree=walk(render(Profile,props));assert.equal(tree.find(item=>item.type==='button'&&item.props.children==='Add alias').props.disabled,true);
@@ -56,6 +57,8 @@ test('profile loading blocks edits and alias creation preserves drafts',async()=
   await tree.find(item=>item.type==='button'&&item.props.children==='Save profile').props.onClick();
   tree=walk(render(Profile,props));
   assert.equal(tree.find(item=>item.props.id==='appearance-7').props.value,'unsaved draft');
+  assert.equal(tree.find(item=>item.props.id==='relationships-7').props.value,'Sibling of Rowan');
+  assert.equal(submitted.relationships,'Sibling of Rowan');
   assert.equal(tree.find(item=>item.type==='button'&&item.props.children==='Save profile').props.disabled,true);
   assert.ok(tree.some(item=>item.type==='button'&&item.props.children==='Discard profile and alias drafts and reload'));
   globalThis.fetch=async (_url,options)=>options?.method==='PUT'

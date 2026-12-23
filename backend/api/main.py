@@ -972,11 +972,17 @@ def update_character_profile(character_id: int, data: CharacterProfileWrite):
         revision = profile.revision if profile else 0
         if data.expected_revision is not None and data.expected_revision != revision:
             raise HTTPException(409, 'Character profile changed; reload it before saving')
+        # Older clients cannot submit the newer relationship field. Preserve it
+        # rather than silently deleting the user's notes on a legacy save.
+        previous = json.loads(profile.profile_json) if profile else {}
+        values = data.model_dump(exclude={'expected_revision'})
+        if 'relationships' not in data.model_fields_set and 'relationships' in previous:
+            values['relationships'] = previous['relationships']
         if not profile: profile = CharacterProfile(character_id=character_id, revision=0); db.add(profile)
-        profile.profile_json = data.model_dump_json(exclude={'expected_revision'})
+        profile.profile_json = json.dumps(values, ensure_ascii=False)
         profile.revision = revision + 1
         db.commit()
-        return {**data.model_dump(exclude={'expected_revision'}), 'revision': profile.revision}
+        return {**values, 'revision': profile.revision}
 
 @app.post('/api/characters/{character_id}/aliases', status_code=201)
 def add_character_alias(character_id: int, data: CharacterAliasWrite):
