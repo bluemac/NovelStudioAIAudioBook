@@ -127,7 +127,7 @@ def parse_epub_preview(content: bytes) -> list[dict[str,str]]:
     return result
 
 
-def parse_pdf_preview(content: bytes) -> list[dict[str,str]]:
+def parse_pdf_preview(content: bytes) -> dict:
     response = isolated_import_request('pdf_sections', content)
     sections = response.get('sections')
     if not isinstance(sections, list) or not 1 <= len(sections) <= 500:
@@ -144,10 +144,15 @@ def parse_pdf_preview(content: bytes) -> list[dict[str,str]]:
         if total > 4_000_000:
             raise HTTPException(400, 'PDF preview exceeds the text limit')
         result.append({'title': chapter.title, 'text': chapter.text})
-    return result
+    skipped = response.get('skipped_pages')
+    if (not isinstance(skipped, list) or len(skipped) > 1000 or
+        any(type(number) is not int or number < 1 or number > 1000 for number in skipped) or
+        skipped != sorted(set(skipped))):
+        raise HTTPException(400, 'PDF preview returned invalid page information')
+    return {'sections': result, 'skipped_pages': skipped}
 
 
-async def read_pdf_preview(file: UploadFile) -> list[dict[str,str]]:
+async def read_pdf_preview(file: UploadFile) -> dict:
     if Path(file.filename or '').suffix.lower() != '.pdf':
         raise HTTPException(400, 'Choose a PDF file')
     content = await file.read(10_000_001)

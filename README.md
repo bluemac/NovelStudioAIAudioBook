@@ -14,7 +14,7 @@ Open http://localhost:5173. API documentation is at http://localhost:8000/docs. 
 
 Migration 0047 stops without deleting jobs if an older database contains multiple active reference-generation jobs for the same character, including a finalizing job. If startup reports this conflict, stop the worker and back up the database and storage before reviewing the conflicting job records and resolving the overlap. Retry the migration only after confirming which job should remain active.
 
-Create a novel, paste text or upload up to 20 authorized TXT, EPUB, or PDF files at a time, open the chapter, and select **Analyze chapter**. For an EPUB, UTF-8 TXT or PDF file, **Review EPUB, TXT or PDF sections before import** previews up to 500 candidate sections (EPUB reading order, detected English TXT headings or extracted PDF pages); review/edit them, split at the cursor, merge adjacent sections or reorder candidates, and import up to 20 selected sections at a time. You can optionally choose a starting episode number at or above the next available number. A section is only a candidate, not a guaranteed chapter boundary; preview text is kept in memory and is not saved until import. The preview path has offline tests but has not been browser-verified. Optionally attach a track you are licensed to use in the novel workspace; it is looped and ducked under the speech. Upload authorized illustrations and sound effects to the same workspace and assign them to scenes. Review and edit scenes in the timeline (or edit the advanced JSON), set the image-attempt limit, output size, render quality, aspect ratio and audio levels, then select **Generate episode**. The episode page shows actual persisted job state; on completion, preview the MP4 and download MP4, MP3, or SRT. Retry a failed job from the same screen. The episode-history selector retains access to the latest 100 jobs for the selected chapter, including older completed exports. The original story is `sample/the-lantern-at-worlds-end.txt`; `sample/sample-cinematic-art.mp4` is a 64.8-second 720p render using pre-generated AI artwork, system speech, and a synthesized score. See `sample/README.md` for provenance and reproduction.
+Create a novel, paste text or upload up to 20 authorized TXT, EPUB, or PDF files at a time, open the chapter, and select **Analyze chapter**. For an EPUB, UTF-8 TXT or PDF file, **Review EPUB, TXT or PDF sections before import** previews up to 500 candidate sections (EPUB reading order, detected English TXT headings or PDF pages grouped after detected headings); review/edit them, split at the cursor, merge adjacent sections or reorder candidates, and import up to 20 selected sections at a time. You can optionally choose a starting episode number at or above the next available number. PDF pages without extractable text are listed for review. A section is only a candidate, not a guaranteed chapter boundary; preview text is kept in memory and is not saved until import. The preview path has offline tests but has not been browser-verified. The offline Director rejects chapters requiring more than 5,000 speech and narration segments; split those chapters before analysis. Optionally attach a track you are licensed to use in the novel workspace; it is looped and ducked under the speech. Upload authorized illustrations and sound effects to the same workspace and assign them to scenes. Review and edit scenes in the timeline (or edit the advanced JSON), set the image-attempt limit, output size, render quality, aspect ratio and audio levels, then select **Generate episode**. The episode page shows actual persisted job state; on completion, preview the MP4 and download MP4, MP3, or SRT. Retry a failed job from the same screen. The episode-history selector retains access to the latest 100 jobs for the selected chapter, including older completed exports. The original story is `sample/the-lantern-at-worlds-end.txt`; `sample/sample-cinematic-art.mp4` is a 64.8-second 720p render using pre-generated AI artwork, system speech, and a synthesized score. See `sample/README.md` for provenance and reproduction.
 
 Choose the novel's visual style when creating it or change it in the novel workspace. New analyses use the current style; previously saved scene prompts and queued jobs do not change automatically. To queue several episodes, first analyze and save each chapter's plan, then select up to 20 chapters in the novel workspace and use **Queue selected**. The batch shares render options and per-episode image-attempt limits; all jobs are committed together or none are. Each job snapshots its own plan, character voices and speeds, sound cues, and music. Paid batch generation is unavailable.
 
@@ -341,6 +341,44 @@ release acceptance work. Back up the database and the entire storage directory
 together while the application is stopped, and restore both together before
 starting a new worker. SQLite data in a Docker named volume requires a volume
 backup; the project source directory alone does not contain that data.
+
+For a native installation using `storage/novelstudio.db`, an offline archive tool
+can snapshot the database and storage files into an unencrypted ZIP. Stop the API,
+worker, and any other process writing the storage directory first. The tool takes
+the worker lock, but it cannot detect an active API or external writers. From the
+project root, using the Python environment with the application dependencies:
+
+```sh
+python -m scripts.storage_archive backup storage "$HOME/novelstudio.novelstudio-backup.zip"
+python -m scripts.storage_archive restore "$HOME/novelstudio.novelstudio-backup.zip" "$HOME/novelstudio-restored-storage"
+```
+
+The backup must be outside the storage directory and must not already exist. Its
+destination filesystem must support hard links for no-overwrite publication. The
+restore destination must be a new directory; existing files are never replaced.
+The tool rejects symlinks, Windows junctions, nonportable or conflicting names,
+and invalid archive paths. Each archive is limited to 20,000 files, 4 GB per file
+and 20 GB total. It checks file hashes and core NovelStudio tables and runs SQLite's
+quick check. It does not verify the full database schema or that every database
+reference has a matching asset. File permissions, timestamps and empty directories
+are not preserved.
+
+An interrupted backup can leave a private temporary file named
+`.novelstudio-backup-*` in the destination directory and a
+`novelstudio-backup-*` temporary directory containing a database snapshot in the
+system temporary folder. An interrupted or invalid restore may leave a partial
+new destination directory. An incomplete restore is marked so the application
+refuses to use it. After confirming the tool is no longer running, inspect and
+remove those incomplete files before retrying. Review the restored data before
+configuring the application to use it. The archive is unencrypted and
+unauthenticated: file hashes detect corruption, not malicious changes to the
+archive and manifest. Store it privately and restore only
+trusted archives. It uses the version 1 uncompressed ZIP format; do not recompress
+it before using this restore tool. It does not include external databases,
+environment variables, model files outside storage, or other Docker volumes. A Docker named volume must
+first be made accessible as a stopped, local directory; this workflow has offline
+synthetic-data tests only and is not yet a verified Docker volume restore.
+
 
 Storage usage can be measured in Settings. Finished job outputs can be removed
 from Episode Studio after confirmation; this removes the episode directory while

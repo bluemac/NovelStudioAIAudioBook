@@ -5,7 +5,7 @@ import {newCreationToken,submitPersistedCreation} from './pendingCreation';
 import {numericInputAllowed} from './numericInput';
 
 type Section={sourceIndex:number;title:string;text:string;selected:boolean;joinBefore?:string;joinFrom?:number};
-type Preview={sections:{title:string;text:string}[]};
+type Preview={sections:{title:string;text:string}[];skipped_pages?:number[]};
 // Python validates Unicode code points; JavaScript's .length counts UTF-16 units.
 function characterCount(text:string):number {let count=0;for(const _character of text)count++;return count}
 function validPreview(value:unknown):value is Preview {
@@ -14,15 +14,15 @@ function validPreview(value:unknown):value is Preview {
  return Array.isArray(sections)&&sections.length>0&&sections.length<=500&&sections.every(item=>item&&typeof item==='object'&&!Array.isArray(item)&&typeof item.title==='string'&&item.title.trim().length>0&&characterCount(item.title)<=200&&typeof item.text==='string'&&item.text.trim().length>0&&characterCount(item.text)<=200000)&&sections.reduce((sum,item)=>sum+characterCount(item.text),0)<=4000000;
 }
 
-export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged,onUncertain}:{novelId:number;nextNumber:number;disabled:boolean;onChanged:()=>Promise<void>;onUncertain:()=>void}){
- const [sections,setSections]=useState<Section[]>([]),[page,setPage]=useState(0),[minimumNextNumber,setMinimumNextNumber]=useState(1),[startOverride,setStartOverride]=useState(''),[startOverrideInvalid,setStartOverrideInvalid]=useState(false),[refreshRequired,setRefreshRequired]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged,onUncertain,onPreviewActiveChange}:{novelId:number;nextNumber:number;disabled:boolean;onChanged:()=>Promise<void>;onUncertain:()=>void;onPreviewActiveChange?:(active:boolean)=>void}){
+ const [sections,setSections]=useState<Section[]>([]),[page,setPage]=useState(0),[minimumNextNumber,setMinimumNextNumber]=useState(1),[startOverride,setStartOverride]=useState(''),[startOverrideInvalid,setStartOverrideInvalid]=useState(false),[refreshRequired,setRefreshRequired]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[skippedPages,setSkippedPages]=useState<number[]>([]);
  const gate=useRef(new ActionGate()),nextSectionId=useRef(0),cursorBySection=useRef<Record<number,number>>({});
  const chosen=sections.filter(section=>section.selected);
  const automaticStart=Math.max(nextNumber,minimumNextNumber);
  const startNumber=startOverride===''?automaticStart:Number(startOverride);
  const validStart=!startOverrideInvalid&&Number.isSafeInteger(startNumber)&&startNumber>=automaticStart&&startNumber<=2147483647;
  async function preview(file:File){
-  if(!gate.current.begin())return;setBusy(true);setMessage('');setSections([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setRefreshRequired(false);
+  if(disabled||refreshRequired||sections.length>0||!gate.current.begin())return;onPreviewActiveChange?.(true);setBusy(true);setMessage('');setSections([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setRefreshRequired(false);setSkippedPages([]);
   try{
    const body=new FormData();body.append('file',file);
    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),35000);
@@ -32,10 +32,15 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
     const data:unknown=await response.json().catch(()=>null);
     if(!response.ok){const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;throw new Error(typeof detail==='string'?detail:'Could not read the file.')}
     if(!validPreview(data))throw new Error('The preview response was invalid.');
+    if(endpoint==='pdf-preview'){
+     const skipped=data.skipped_pages;
+     if(!Array.isArray(skipped)||skipped.length>1000||skipped.some((n,i)=>!Number.isSafeInteger(n)||n<1||n>1000||(i>0&&n<=skipped[i-1])))throw new Error('The PDF page information was invalid.');
+     setSkippedPages(skipped);
+    }
     nextSectionId.current=data.sections.length;cursorBySection.current={};
     setSections(data.sections.map((section,index)=>({...section,sourceIndex:index,selected:false})));
    }finally{clearTimeout(timer)}
-  }catch(error){setMessage(error instanceof Error&&error.name==='AbortError'?'The preview timed out.':actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
+  }catch(error){onPreviewActiveChange?.(false);setMessage(error instanceof Error&&error.name==='AbortError'?'The preview timed out.':actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
  }
  async function save(){
   if(!gate.current.begin())return;
@@ -50,7 +55,7 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
     if(!Array.isArray(data)||data.length!==chapters.length||!data.every(validChapter)||new Set(data.map(item=>item.id)).size!==data.length||data.some((item,index)=>(item as {novel_id?:unknown}).novel_id!==novelId||item.number!==chapters[index].number||item.title!==chapters[index].title||item.text!==chapters[index].text))throw new UncertainMutationError('The import may have completed, but its response was invalid. Refresh chapters before retrying.');
     return data;
    },()=>{setSections(current=>current.map(section=>({...section,selected:false})));onUncertain()});
-   setMinimumNextNumber(startNumber+chapters.length);setStartOverride('');setStartOverrideInvalid(false);setSections(current=>current.filter(section=>!section.selected));setPage(0);setMessage('Selected sections imported.');
+   onPreviewActiveChange?.(sections.length>chapters.length);setMinimumNextNumber(startNumber+chapters.length);setStartOverride('');setStartOverrideInvalid(false);setSections(current=>current.filter(section=>!section.selected));setPage(0);setMessage('Selected sections imported.');
    try{await onChanged();setRefreshRequired(false)}catch{setRefreshRequired(true);setMessage('Sections were imported, but the chapter list could not refresh. Refresh before importing more.')}
   }catch(error){setMessage(actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
  }
@@ -79,8 +84,10 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  }
 
  return <details><summary>Review EPUB, TXT or PDF sections before import</summary>
-  <p>EPUB reading-order sections, TXT chapter headings and extracted PDF pages may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Select up to 20 per import. Only use authorized, unencrypted text.</p>
-  <label htmlFor={`epub-preview-${novelId}`}>EPUB, UTF-8 TXT OR PDF FILE</label><input id={`epub-preview-${novelId}`} type="file" accept=".epub,.txt,.pdf" disabled={busy||disabled||refreshRequired} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void preview(file)}}/>
+  <p>EPUB reading-order sections, TXT headings and PDF pages grouped after detected headings may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Select up to 20 per import. Import or discard the preview before leaving; it is held only in memory. Only use authorized, unencrypted text.</p>
+  <label htmlFor={`epub-preview-${novelId}`}>EPUB, UTF-8 TXT OR PDF FILE</label><input id={`epub-preview-${novelId}`} type="file" accept=".epub,.txt,.pdf" disabled={busy||disabled||refreshRequired||sections.length>0} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void preview(file)}}/>
+  {sections.length>0&&<button type="button" className="secondary" disabled={busy||disabled} onClick={()=>{onPreviewActiveChange?.(false);setSections([]);setSkippedPages([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setMessage('Preview discarded. You can choose another file.')}}>Discard preview and choose another file</button>}
+  {skippedPages.length>0&&<p role="alert">No text could be extracted from PDF {skippedPages.length===1?'page':'pages'} {skippedPages.slice(0,30).join(', ')}{skippedPages.length>30?` and ${skippedPages.length-30} more`: ''}. They may be blank or scanned; check the original before importing.</p>}
   {sections.slice(page*20,page*20+20).map((section,offset)=>{const index=page*20+offset;return <details key={section.sourceIndex}><summary>Section {index+1}: {section.title}</summary>
    <label className="effect-toggle"><input type="checkbox" checked={section.selected} disabled={busy||disabled} onChange={e=>edit(section.sourceIndex,{selected:e.target.checked})}/> Select for import</label>
    <label htmlFor={`epub-title-${novelId}-${index}`}>CHAPTER TITLE</label><input id={`epub-title-${novelId}-${index}`} maxLength={200} value={section.title} disabled={busy||disabled} onChange={e=>edit(section.sourceIndex,{title:e.target.value})}/>

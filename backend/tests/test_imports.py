@@ -336,7 +336,8 @@ def test_pdf_preview_extracts_pages_without_creating_chapters(client):
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
     writer = PdfWriter()
-    for text in (b'A star fell.', b'The gate opened.'):
+    for index, text in enumerate((b'A star fell.', b'The gate opened.')):
+        if index: writer.add_blank_page(width=300, height=300)
         page = writer.add_blank_page(width=300, height=300)
         font = DictionaryObject({NameObject('/Type'): NameObject('/Font'), NameObject('/Subtype'): NameObject('/Type1'), NameObject('/BaseFont'): NameObject('/Helvetica')})
         page[NameObject('/Resources')] = DictionaryObject({NameObject('/Font'): DictionaryObject({NameObject('/F1'): writer._add_object(font)})})
@@ -348,7 +349,8 @@ def test_pdf_preview_extracts_pages_without_creating_chapters(client):
     response = client.post(base + '/pdf-preview', files={'file': ('book.pdf', data.getvalue(), 'application/pdf')})
     assert response.status_code == 200, response.text
     pages = response.json()['sections']
-    assert [page['title'] for page in pages] == ['Page 1', 'Page 2']
+    assert [page['title'] for page in pages] == ['Page 1', 'Page 3']
+    assert response.json()['skipped_pages'] == [2]
     assert 'A star fell.' in pages[0]['text'] and 'The gate opened.' in pages[1]['text']
     assert client.get(base + '/chapters').json() == []
 
@@ -380,3 +382,59 @@ def test_pdf_preview_bounds_and_encryption(monkeypatch):
     Reader.is_encrypted = True
     with pytest.raises(ValueError, match='Encrypted'):
         pdf_sections.extract_sections(b'pdf')
+
+
+def test_pdf_preview_groups_pages_after_clear_headings(monkeypatch):
+    from backend.services import pdf_sections
+    class Page:
+        def __init__(self, text): self.text = text
+        def extract_text(self): return self.text
+    class Reader:
+        is_encrypted = False
+        pages = [Page('Opening'), Page('Chapter 1\nBeginning'), Page('Continued here'), Page('Chapter 2\nNext')]
+        def __init__(self, stream): pass
+    monkeypatch.setattr(pdf_sections, 'PdfReader', Reader)
+    sections = pdf_sections.extract_sections(b'pdf')
+    assert [section['title'] for section in sections] == ['Page 1', 'Chapter 1', 'Chapter 2']
+    assert sections[1]['text'] == 'Chapter 1\nBeginning\n\nContinued here'
+
+
+def test_pdf_preview_splits_an_overlong_group_without_dropping_pages(monkeypatch):
+    from backend.services import pdf_sections
+    class Page:
+        def __init__(self, text): self.text = text
+        def extract_text(self): return self.text
+    class Reader:
+        is_encrypted = False
+        pages = [Page('Chapter 1\n' + 'x' * 120000), Page('y' * 120000)]
+        def __init__(self, stream): pass
+    monkeypatch.setattr(pdf_sections, 'PdfReader', Reader)
+    sections = pdf_sections.extract_sections(b'pdf')
+    assert len(sections) == 2 and sections[1]['title'] == 'Page 2 (continued)'
+    assert sections[0]['text'] == Reader.pages[0].text and sections[1]['text'] == Reader.pages[1].text
+
+
+def test_pdf_preview_does_not_group_across_unreadable_pages(monkeypatch):
+    from backend.services import pdf_sections
+    class Page:
+        def __init__(self, text): self.text = text
+        def extract_text(self): return self.text
+    class Reader:
+        is_encrypted = False
+        pages = [Page('Chapter 1\nBeginning'), Page(''), Page('Later page')]
+        def __init__(self, stream): pass
+    monkeypatch.setattr(pdf_sections, 'PdfReader', Reader)
+    preview = pdf_sections.extract_preview(b'pdf')
+    assert preview['skipped_pages'] == [2]
+    assert len(preview['sections']) == 2
+    assert preview['sections'][1]['title'] == 'Page 3'
+
+
+@pytest.mark.parametrize('skipped', [None, [2, 2], [True], [0], [1001], [3, 2]])
+def test_pdf_preview_rejects_invalid_skipped_page_metadata(monkeypatch, skipped):
+    from fastapi import HTTPException
+    from backend.services import imports
+    monkeypatch.setattr(imports, 'isolated_import_request', lambda *args: {
+        'sections': [{'title': 'Page 1', 'text': 'Text'}], 'skipped_pages': skipped})
+    with pytest.raises(HTTPException, match='invalid page information'):
+        imports.parse_pdf_preview(b'not used')

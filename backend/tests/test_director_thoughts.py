@@ -86,3 +86,17 @@ def test_equivalent_unicode_name_spellings_do_not_create_false_conflicts():
     thought=analyze(1,'Éowyn thought, “Run,” E\u0301owyn thought.','fantasy').scenes[0].segments[1]
     assert dialogue.speaker=='Éowyn' and dialogue.kind=='dialogue'
     assert thought.speaker=='Éowyn' and thought.kind=='thought'
+
+
+def test_explicit_modified_thought_is_classified_without_spoken_instruction():
+    plan = analyze(1, 'Mira thought quietly, “I should wait.”', 'fantasy')
+    thought = next(segment for scene in plan.scenes for segment in scene.segments if segment.kind == 'thought')
+    assert thought.speaker == 'Mira' and thought.text == 'I should wait.'
+    assert thought.emotion == 'neutral'
+
+
+def test_modified_next_thought_tag_does_not_relabel_unattributed_quote():
+    plan = analyze(1, '“Go.” Mira thought quietly, “I should wait.”', 'fantasy')
+    segments = [item for scene in plan.scenes for item in scene.segments if item.kind != 'narration']
+    assert [(item.kind, item.speaker, item.text) for item in segments] == [
+        ('dialogue', 'Narrator', 'Go.'), ('thought', 'Mira', 'I should wait.')]

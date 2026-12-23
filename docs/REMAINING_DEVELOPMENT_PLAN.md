@@ -37,3 +37,17 @@ P0 means a blocker for the intended customer outcome or safe release; P1 is need
 4. **Release:** R16–R22, including backup/restore, independent real-media and browser QA, licensing and target-platform deployment.
 
 **Critical blockers now:** no demonstrated strict paid invoice cap; no demonstrated reliable Director on representative material; no verified production-quality in-app visual/voice continuity; no current complete browser-to-playable-export acceptance; no formal local security/operations release assessment. The current audit cannot resolve the live gates under the instruction not to call providers or render media.
+
+## Development since the audit
+
+The table and effort range above are the original audit estimates, not a new
+completion measurement. Subsequent offline development has added a source-text
+comparison in Episode Studio, additional explicit offline speech and thought tags with bounded quote parsing, reviewable EPUB/TXT/PDF import candidates, PDF
+missing-text page warnings, protection for unsaved import previews, and a native
+SQLite/storage backup and restore command. PDF chapter grouping is heuristic;
+source comparison cannot verify attribution or meaning. The archive command
+requires stopped writers, is unencrypted, excludes external databases and models,
+and has only synthetic local tests. These changes advance R03, R04, R12 and R17;
+none of those packages has met all of its stated acceptance criteria. In
+particular, browser acceptance, Docker volume restore and audiovisual output
+remain unverified under the current testing restrictions.

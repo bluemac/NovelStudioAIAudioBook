@@ -24,6 +24,7 @@ from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderA
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
+from ..agents.director.director import DirectorInputLimitError
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
@@ -388,8 +389,8 @@ async def preview_epub(novel_id: int, file: UploadFile = File(...)):
 @app.post('/api/novels/{novel_id}/pdf-preview')
 async def preview_pdf(novel_id: int, file: UploadFile = File(...)):
     with Session() as db: require(db, Novel, novel_id)
-    sections = await read_pdf_preview(file)
-    return {'sections': sections, 'note': 'Pages are candidates, not guaranteed chapter boundaries. Review and merge as needed.'}
+    preview = await read_pdf_preview(file)
+    return {**preview, 'note': 'Pages may be grouped after detected headings. Candidates are not guaranteed chapter boundaries; review them before import.'}
 
 @app.post('/api/novels/{novel_id}/text-preview')
 async def preview_text(novel_id: int, file: UploadFile = File(...)):
@@ -918,6 +919,8 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
             with provider_slot('director'):
                 preferences = provider_selections(db)
                 plan = configured_director(preferences['director'], preferences['local_config']).analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
+        except DirectorInputLimitError as exc:
+            raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             logging.warning('Director failed: %s', type(exc).__name__)
             raise HTTPException(502, 'Director failed; check the provider and review the chapter.') from exc

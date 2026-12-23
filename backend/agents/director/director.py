@@ -7,12 +7,20 @@ from ...schemas import Plan, Scene, Segment
 # Attribution must be adjacent to a quotation. Searching an entire neighboring
 # narration segment can mistakenly reuse an earlier speaker for later dialogue.
 _NAME = r"([^\W\d_](?:[^\W\d_]|[\u0300-\u036f])*(?:[-'’][^\W\d_](?:[^\W\d_]|[\u0300-\u036f])*)*)"
-_VERB = r'(?:said|asked|whispered|shouted|replied|murmured)'
-_BEFORE = re.compile(rf'\b{_NAME}\s+{_VERB}\s*[,;:—-]\s*$')
+_VERB = r'(?:said|asked|whispered|shouted|replied|murmured|answered|called|cried|muttered|exclaimed|yelled)'
+# Limit optional modifiers to explicit delivery adverbs. Arbitrary words between
+# a tag and quote can describe another action and are not reliable attribution.
+_ADVERB = r'(?:softly|quietly|calmly|sharply|bitterly|firmly|weakly|nervously|urgently|angrily)'
+_BEFORE = re.compile(rf'\b{_NAME}\s+{_VERB}(?:\s+{_ADVERB})?\s*[,;:—-]\s*$')
 _AFTER = re.compile(rf'^\s*[,—-]?\s*(?:{_NAME}\s+{_VERB}\b|{_VERB}\s+{_NAME}\b)')
-_THOUGHT_BEFORE = re.compile(rf'\b{_NAME}\s+thought\s*[,;:—-]\s*$')
+_THOUGHT_BEFORE = re.compile(rf'\b{_NAME}\s+thought(?:\s+{_ADVERB})?\s*[,;:—-]\s*$')
 _THOUGHT_AFTER = re.compile(rf'^\s*[,—-]?\s*(?:{_NAME}\s+thought\b|thought\s+{_NAME}\b)')
 _PRONOUNS = frozenset({'i', 'you', 'he', 'she', 'it', 'we', 'they'})
+MAX_OFFLINE_SEGMENTS = 5000
+
+
+class DirectorInputLimitError(ValueError):
+    """A chapter needs to be split before lossless offline analysis."""
 
 
 def is_pronoun(name: str) -> bool:
@@ -35,15 +43,21 @@ def name_key(name: str) -> str:
     return unicodedata.normalize('NFKC',name).casefold()
 
 
+def trailing_tag(after: str, pattern):
+    match = pattern.match(after)
+    if not match:
+        return None
+    # A tag followed only by an introduction delimiter belongs to the next
+    # quotation, including when a recognized delivery adverb precedes it.
+    remainder = after[match.end():].strip()
+    if re.fullmatch(rf'(?:{_ADVERB}\s*)?[,;:—-]', remainder):
+        return None
+    return match
+
+
 def conflicting_speaker_tags(before: str, after: str) -> bool:
-    leading, trailing = _BEFORE.search(before), _AFTER.match(after)
-    # A tag ending in a comma immediately before the next quote is its
-    # introduction, rather than a conflicting attribution of this quote.
-    if trailing and after[trailing.end():].strip() in (',', ':', '—', '-'):
-        trailing = None
-    thought_trailing = _THOUGHT_AFTER.match(after)
-    if thought_trailing and after[thought_trailing.end():].strip() in (',', ':', '—', '-'):
-        thought_trailing = None
+    leading, trailing = _BEFORE.search(before), trailing_tag(after, _AFTER)
+    thought_trailing = trailing_tag(after, _THOUGHT_AFTER)
     if (attributed_name(_THOUGHT_BEFORE.search(before)) and attributed_name(trailing)) or (attributed_name(leading) and attributed_name(thought_trailing)):
         return True
     first,last=attributed_name(leading),attributed_name(trailing)
@@ -52,7 +66,7 @@ def conflicting_speaker_tags(before: str, after: str) -> bool:
 
 def adjacent_speaker(before: str, after: str) -> str:
     leading = _BEFORE.search(before)
-    trailing = _AFTER.match(after)
+    trailing = trailing_tag(after, _AFTER)
     # Contradictory adjacent tags are ambiguous. Do not silently pick one.
     if conflicting_speaker_tags(before, after):
         return 'Narrator'
@@ -65,11 +79,8 @@ def adjacent_speaker(before: str, after: str) -> str:
 
 def adjacent_thought(before: str, after: str) -> str | None:
     """Recognize only unambiguous, explicitly tagged quoted thoughts."""
-    leading, trailing = _THOUGHT_BEFORE.search(before), _THOUGHT_AFTER.match(after)
-    # A trailing tag ending with a comma may introduce the next quotation.
-    if trailing and after[trailing.end():].strip() in (',', ':', '—', '-'): trailing = None
-    spoken_trailing = _AFTER.match(after)
-    if spoken_trailing and after[spoken_trailing.end():].strip() in (',', ':', '—', '-'): spoken_trailing = None
+    leading, trailing = _THOUGHT_BEFORE.search(before), trailing_tag(after, _THOUGHT_AFTER)
+    spoken_trailing = trailing_tag(after, _AFTER)
     if attributed_name(_BEFORE.search(before)) or attributed_name(spoken_trailing): return None
     def thought_label(match):
         if not match: return None
@@ -88,12 +99,19 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
         group_size = math.ceil(len(paragraphs) / 100)
         paragraphs = ['\n\n'.join(paragraphs[i:i + group_size]) for i in range(0, len(paragraphs), group_size)]
     scenes = []
+    segment_count = 0
     for i, para in enumerate(paragraphs):
-        parts = re.split(r'([“"][^”"]+[”"])', para)
+        # Exclude both opening and closing delimiters inside a match. Without
+        # this, many unmatched curly opening quotes repeatedly rescan the rest
+        # of an untrusted chapter and can monopolize the API process.
+        parts = re.split(r'([“"][^“”"]+[”"])', para)
         segments = []
         for index, part in enumerate(parts):
             part = part.strip()
             if not part: continue
+            segment_count += 1
+            if segment_count > MAX_OFFLINE_SEGMENTS:
+                raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
             if part[0] in '“"' and part[-1] in '”"' and part[1:-1].strip():
                 before=parts[index - 1] if index else ''
                 after=parts[index + 1] if index + 1 < len(parts) else ''

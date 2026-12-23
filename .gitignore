@@ -12,3 +12,6 @@ storage/*
 *.tsbuildinfo
 models/piper/*
 !models/piper/.gitkeep
+
+# Offline backups contain private story text and assets.
+*.novelstudio-backup.zip

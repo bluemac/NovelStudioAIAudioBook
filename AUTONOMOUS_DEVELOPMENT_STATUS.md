@@ -1554,3 +1554,63 @@ The last full offline backend suite passed 522 with 31 skipped before the move;
 backend and frontend tests and the frontend build passed again. No paid provider,
 application browser acceptance or actual audiovisual rendering was performed.
 The original product roadmap and real acceptance work remain incomplete.
+
+Continued development in /Users/cesarBlue/NovelStudioAI: Episode Studio now
+compares preservation-mode plan text with its source, normalizing whitespace and
+removing quotation marks. It warns on differences and does not claim to validate
+speakers or meaning. PDF preview groups pages after clear headings, reports pages
+with no extractable text, and never groups across such gaps. Chapter previews now
+require import or explicit discard before leaving the workspace or replacing a
+file. A native offline backup/restore command snapshots the SQLite database and
+storage, verifies archive contents and checksums, refuses overwrite, and holds
+the worker lock. The API and other writers must still be stopped; archives are
+unencrypted, external databases/models are excluded, and Docker-volume recovery
+is not verified. The full offline backend suite passed 541 with 31 skipped;
+12 archive tests passed separately, including tests added after that suite was
+collected. All 67 frontend tests and the production build passed. The illustrated
+manual was regenerated and its 20 pages inspected. No live provider, browser
+acceptance, or actual audiovisual rendering was performed. The broader product
+roadmap and independent real-world acceptance remain incomplete.
+
+The storage archive now rejects runtime SQLite sidecars, unsupported compressed
+entries, malformed manifests, symlinked inputs, and existing output destinations;
+18 focused synthetic archive tests pass. The latest full offline backend run
+passed 547 tests with 31 skipped, and the latest frontend regression passed 69
+with the production build. Settings now validates storage measurements, keeps the
+last valid result after an invalid response, and prevents overlapping requests.
+The tool still requires all non-worker writers to be stopped and does not verify
+database-to-asset references or Docker volume restoration. No live provider,
+application browser acceptance, or audiovisual rendering was performed.
+
+The offline archive was hardened further: it verifies core SQLite tables,
+rejects portable-path collisions, device names and runtime sidecars, and marks
+an incomplete restore so the application refuses to open that storage. Marker
+creation and publication failure paths preserve existing user data. The latest
+stable full offline backend run passed 567 tests with 31 skipped; 37 focused
+archive tests passed after the final marker-creation change. The latest full
+frontend run passed 69 tests and its production build passed. These do not
+verify provider interoperability, actual media rendering, browser acceptance,
+or a Docker-volume backup/restore. Remaining work is tracked in
+`docs/REMAINING_DEVELOPMENT_PLAN.md`; the product is not complete.
+
+The offline Director now recognizes a limited set of explicit delivery adverbs
+and additional speech verbs, without adding spoken emotion instructions. A tag
+introducing the next quotation no longer assigns the preceding untagged quote;
+conflicting tags remain unassigned. Focused Director tests passed 69 cases. The
+latest full offline backend suite passed 583 tests with 31 skipped; the latest
+archive-only run passed 39 tests after one additional restore check was added.
+The latest frontend suite passed 69 tests and its production build passed. The
+manual was regenerated and visually inspected. No live provider, application
+browser acceptance, or audiovisual rendering was performed. Real-world quality,
+provider support, enforced paid budgets and remaining roadmap work are open.
+
+The offline Director now handles unmatched opening quotation marks without
+quadratic rescanning, preserves their text, and rejects chapters requiring more
+than 5,000 speech and narration segments with a clear split-chapter error and no
+partial saved plan. Explicit speech and thought tags remain conservative around
+ambiguous neighboring quotations. The full offline backend suite passed 587 tests
+with 31 skipped; the boundary and no-partial-character checks passed separately.
+The latest full frontend suite passed 69 tests and the frontend build succeeded.
+The 20-page manual was regenerated and inspected. No live provider, application
+browser acceptance, or audiovisual rendering was performed. The broader roadmap
+and real-world acceptance remain incomplete.

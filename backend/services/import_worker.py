@@ -31,8 +31,8 @@ def main():
             from .epub_sections import extract_sections
             response = {'sections': extract_sections(content)}
         elif suffix == 'pdf_sections':
-            from .pdf_sections import extract_sections
-            response = {'sections': extract_sections(content)}
+            from .pdf_sections import extract_preview
+            response = extract_preview(content)
         else:
             chapter = parse_chapter('chapter' + suffix, 1, suffix, content)
             response = {'text': chapter.text}

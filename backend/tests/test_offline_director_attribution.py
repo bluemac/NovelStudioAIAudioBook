@@ -1,3 +1,4 @@
+import pytest
 from backend.agents.director.director import analyze
 
 
@@ -29,3 +30,67 @@ def test_original_sample_leaves_unattributed_continuation_for_review():
     spoken=dialogue(sample)
     assert ('You came anyway,','Rowan') in spoken
     assert ('I thought the mountains would turn you back.','Narrator') in spoken
+
+
+def test_explicit_leading_delivery_adverb_preserves_speaker_without_guessing_emotion():
+    plan = analyze(1, 'Mira whispered softly, “Stay.”', 'fantasy')
+    segment = next(segment for scene in plan.scenes for segment in scene.segments if segment.kind == 'dialogue')
+    assert segment.speaker == 'Mira' and segment.text == 'Stay.'
+    assert segment.emotion == 'neutral'
+    assert dialogue('Mira walked slowly, “Stay.”') == [('Stay.', 'Narrator')]
+
+
+def test_conflicting_modified_attribution_remains_unassigned():
+    assert dialogue('Mira said softly, “Run,” Rowan said.') == [('Run,', 'Narrator')]
+
+
+@pytest.mark.parametrize('verb', ['answered', 'called', 'cried', 'muttered', 'exclaimed', 'yelled'])
+def test_additional_explicit_speech_tags_are_recognized(verb):
+    assert dialogue(f'Mira {verb}, “Stay.”') == [('Stay.', 'Mira')]
+    assert dialogue(f'“Stay,” Mira {verb}.') == [('Stay,', 'Mira')]
+
+
+@pytest.mark.parametrize('tag', ['said', 'said softly', 'whispered quietly'])
+def test_next_quote_introduction_does_not_attribute_previous_untagged_quote(tag):
+    assert dialogue(f'“Go.” Mira {tag}, “Stop.”') == [('Go.', 'Narrator'), ('Stop.', 'Mira')]
+
+
+def test_trailing_adverb_after_completed_tag_still_attributes_current_quote():
+    assert dialogue('“Go,” Mira said quietly. “Stop.”') == [('Go,', 'Mira'), ('Stop.', 'Narrator')]
+
+
+def test_unmatched_opening_quotes_do_not_cause_quadratic_scanning():
+    import subprocess
+    import sys
+    code = ("from backend.agents.director.director import analyze; "
+            "source='“a'*60000; plan=analyze(1,source,'fantasy'); "
+            "assert ''.join(s.text for c in plan.scenes for s in c.segments)==source")
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=8)
+    assert result.returncode == 0, result.stderr
+
+
+def test_nested_opening_quote_preserves_unmatched_source_text():
+    plan = analyze(1, 'The sign read “broken “Run” now.', 'fantasy')
+    segments = [segment for scene in plan.scenes for segment in scene.segments]
+    assert any(segment.text == 'Run' and segment.kind == 'dialogue' for segment in segments)
+    assert ''.join(segment.text for segment in segments).replace(' ', '').replace('“', '') == 'ThesignreadbrokenRunnow.'
+
+
+def test_dialogue_dense_chapter_fails_clearly_without_saving_partial_plan(client):
+    from backend.agents.director.director import MAX_OFFLINE_SEGMENTS
+    novel = client.post('/api/novels', json={'title': 'Dense dialogue'}).json()
+    source = ' '.join(['“a”'] * (MAX_OFFLINE_SEGMENTS + 1))
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={
+        'title': 'Dense', 'number': 1, 'text': source}).json()
+    response = client.post(f"/api/chapters/{chapter['id']}/analyze")
+    assert response.status_code == 422
+    assert 'split it into smaller chapters' in response.json()['detail']
+    revision = client.get(f"/api/chapters/{chapter['id']}/plan-revisions").json()
+    assert revision['current_revision'] == 0 and revision['plan'] is None
+    assert client.get(f"/api/novels/{novel['id']}/characters").json() == []
+
+
+def test_offline_segment_limit_accepts_exact_boundary():
+    from backend.agents.director.director import MAX_OFFLINE_SEGMENTS
+    plan = analyze(1, ' '.join(['“a”'] * MAX_OFFLINE_SEGMENTS), 'fantasy')
+    assert sum(len(scene.segments) for scene in plan.scenes) == MAX_OFFLINE_SEGMENTS
