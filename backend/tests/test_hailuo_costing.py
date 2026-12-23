@@ -1,0 +1,27 @@
+from backend.agents.director.director import analyze
+from backend.services.costing.video import HailuoVideoSettings, estimate_hailuo
+
+
+def test_hailuo_allocations_respect_clip_lengths_budget_and_priority(monkeypatch):
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    plan=analyze(1,'First scene.\n\nSecond scene.\n\nThird scene.','fantasy')
+    for scene in plan.scenes:
+        scene.animation_prompt='A dragon moves';scene.estimated_duration=4
+    plan.scenes[1].animation_priority=9;plan.scenes[0].animation_priority=2;plan.scenes[2].animation_priority=1
+    settings=HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000)
+    quote=estimate_hailuo(plan,1,3,'cinematic',12,200000,settings)
+    assert quote['estimated_seconds']==12 and quote['estimated_cost_micros']==200000
+    assert [item['scene_index'] for item in quote['allocations']]==[0,1]
+    assert not quote['generation_available']
+    assert str(plan.scenes[2].timeline_id) in quote['skipped_scene_ids']
+    changed=estimate_hailuo(plan,1,3,'cinematic',6,200000,settings)
+    assert changed['estimated_seconds']==6 and changed['estimate_token']!=quote['estimate_token']
+
+
+def test_hailuo_skips_incompatible_or_long_scenes(monkeypatch):
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    plan=analyze(1,'First scene.\n\nSecond scene.','fantasy')
+    plan.scenes[0].estimated_duration=11;plan.scenes[0].animation_prompt='Motion'
+    plan.scenes[1].estimated_duration=4;plan.scenes[1].animation_prompt=''
+    result=estimate_hailuo(plan,1,1,'full',100,1000000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
+    assert result['allocations']==[] and len(result['skipped_scene_ids'])==2

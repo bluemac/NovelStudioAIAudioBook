@@ -42,8 +42,10 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. Live compatibility and output quality remain
   unverified. A RunPod Hailuo image-to-video transport has offline request,
-  polling and download tests, but remains unavailable until episode budget,
-  animation allocation, asset recovery and UI are connected.
+  polling and download tests. Its fixed-duration clip allocator now enforces
+  configured estimated cost and animated-second limits in offline tests, but
+  paid video remains unavailable until episode approval, durable attempts,
+  asset recovery and UI are connected.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
