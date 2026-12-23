@@ -141,6 +141,7 @@ def update_provider_preferences(data: ProviderPreferencesWrite):
     try:
         local = data.local_config.model_dump()
         if data.director: configured_director(data.director, local)
+        if local['continuity_provider']: configured_extractor(local)
         if data.voice: configured_voice_settings(data.voice, local)
         if data.image: configured_image_settings(data.image, local)
         if data.video: configured_local_video(data.video, local)

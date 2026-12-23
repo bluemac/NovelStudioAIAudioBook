@@ -114,3 +114,65 @@ def test_proposal_review_revision_blocks_actions_from_previous_review_cycle(clie
     assert client.get(path).json()[0]['revision']==4
     assert client.post(url+'/reopen',params={'expected_revision':3}).status_code==409
     assert client.post(url+'/reopen',params={'expected_revision':4}).json()['revision']==5
+
+
+def test_local_chat_continuity_proposals_are_reviewable_and_source_checked(client, monkeypatch):
+    import json
+    from backend.agents.continuity import extraction
+    monkeypatch.setenv('CONTINUITY_PROVIDER', 'local_chat')
+    monkeypatch.setenv('LOCAL_CHAT_MODEL', 'fixture-model')
+    captured = {}
+    class Response:
+        def json(self):
+            return {'choices': [{'message': {'content': json.dumps({'facts': [{
+                'category': 'clothing', 'subject': 'Mira', 'content': 'Blue cloak',
+                'start_chapter': 1, 'excerpt': 'blue cloak', 'source_start': 12, 'source_end': 22,
+            }]})}}]}
+    def fake_post(url, **kwargs):
+        captured['url'], captured['payload'] = url, kwargs['json']
+        return Response()
+    monkeypatch.setattr(extraction, 'bounded_post', fake_post)
+    novel = client.post('/api/novels', json={'title': 'Chat continuity'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={
+        'title': 'One', 'number': 1, 'text': 'Mira wore a blue cloak.'}).json()
+    path = f"/api/chapters/{chapter['id']}/continuity-proposals"
+    response = client.post(path)
+    assert response.status_code == 200
+    assert response.json()[0]['data']['excerpt'] == 'blue cloak'
+    assert response.json()[0]['status'] == 'pending'
+    assert client.get(f"/api/novels/{novel['id']}/story-facts").json() == []
+    assert captured['url'].endswith('/v1/chat/completions')
+    assert captured['payload']['model'] == 'fixture-model'
+    assert 'untrusted' in captured['payload']['messages'][0]['content']
+    assert 'Mira wore a blue cloak.' in captured['payload']['messages'][1]['content']
+
+
+def test_local_chat_continuity_rejects_invalid_response(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from backend.agents.continuity import extraction
+    monkeypatch.setenv('LOCAL_CHAT_MODEL', 'fixture-model')
+    class Response:
+        def json(self): return {'choices': []}
+    monkeypatch.setattr(extraction, 'bounded_post', lambda *args, **kwargs: Response())
+    with pytest.raises(ValueError, match='invalid structured proposals'):
+        extraction.LocalChatExtractor().extract(SimpleNamespace(number=1, text='Story'), [])
+
+
+def test_continuity_provider_can_be_configured_in_settings(client, monkeypatch):
+    from backend.agents.continuity import extraction
+    monkeypatch.delenv('LOCAL_CHAT_MODEL', raising=False)
+    settings = '/api/providers/preferences'
+    try:
+        missing = client.put(settings, json={'local_config': {'continuity_provider': 'local_chat'}})
+        assert missing.status_code == 400
+        saved = client.put(settings, json={'local_config': {'continuity_provider': 'local_chat',
+                           'local_chat_model': 'configured-model', 'local_chat_url': 'http://localhost:1234'}})
+        assert saved.status_code == 200
+        local = client.get(settings).json()['local_config']
+        assert local['continuity_provider'] == 'local_chat'
+        assert isinstance(extraction.configured_extractor(local), extraction.LocalChatExtractor)
+        assert extraction.configured_extractor(local).director.model == 'configured-model'
+        assert client.put(settings, json={'local_config': {'continuity_provider': 'invalid'}}).status_code == 422
+    finally:
+        assert client.put(settings, json={}).status_code == 200

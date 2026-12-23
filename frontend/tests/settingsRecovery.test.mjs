@@ -72,9 +72,10 @@ test('provider settings preserve an edited draft after a conflict', async()=>{
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   reset();render(Preferences,{onSaved:()=>{}});runEffects();await new Promise(resolve=>setImmediate(resolve));
   let tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='local-ollama_model').props.onChange({target:{value:'local-draft'}});
+  tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='continuity-provider').props.onChange({target:{value:'local_chat'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));await tree.find(item=>item.type==='button'&&item.props.children==='Save provider choices').props.onClick();
   tree=walk(render(Preferences,{onSaved:()=>{}}));
-  assert.equal(submitted.expected_revision,4);assert.equal(submitted.revision,undefined);
+  assert.equal(submitted.expected_revision,4);assert.equal(submitted.revision,undefined);assert.equal(submitted.local_config.continuity_provider,'local_chat');
   assert.equal(tree.find(item=>item.props.id==='local-ollama_model').props.value,'local-draft');
   assert.equal(tree.find(item=>item.type==='button'&&item.props.children==='Save provider choices').props.disabled,true);
   assert.ok(tree.some(item=>item.type==='button'&&item.props.children==='Discard draft and reload provider choices'));

@@ -196,6 +196,7 @@ class PlanRevisionWrite(BaseModel):
 
 class LocalProviderConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    continuity_provider: Literal['mock', 'ollama', 'local_chat'] | None = None
     ollama_url: str | None = Field(default=None, max_length=300)
     ollama_model: str | None = Field(default=None, max_length=200)
     local_chat_url: str | None = Field(default=None, max_length=300)
