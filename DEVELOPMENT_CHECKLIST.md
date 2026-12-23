@@ -18,7 +18,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
   ElevenLabs voice remains unimplemented and needs paid-job accounting and
-  explicit preview approval before it can safely be connected.
+  explicit preview approval before it can safely be connected. Local voice
+  previews now allow delivery selection with separate caches; actual provider
+  delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.

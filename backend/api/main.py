@@ -1211,7 +1211,9 @@ def update_character(character_id: int, data: CharacterUpdate):
             db.rollback();raise HTTPException(409, 'Character changed elsewhere; review the current version before saving')
         db.commit()
         c=db.get(Character,character_id);db.refresh(c);return obj(c)
-def voice_preview_configuration(character_id: int):
+VoicePreviewEmotion = Literal['neutral', 'anger', 'fear', 'sadness', 'excitement', 'confidence', 'whispering', 'shouting', 'suspense', 'exhaustion']
+
+def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     with Session() as db:
         character = require(db, Character, character_id)
         name, voice, rate, provider_override = character.name, character.voice_id, character.speaking_rate, character.voice_provider
@@ -1221,11 +1223,12 @@ def voice_preview_configuration(character_id: int):
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
     if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.model_dump_json()).encode()).hexdigest()
+    if emotion != 'neutral': key = hashlib.sha256((key + ':emotion:' + emotion).encode()).hexdigest()
     return content, voice, rate, voice_settings, key
 
 @app.get('/api/characters/{character_id}/voice-preview')
-def voice_preview(character_id: int):
-    content, voice, rate, voice_settings, key = voice_preview_configuration(character_id)
+def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
+    content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
     path = folder / (key + '.wav')
     pending = folder / (key + '.preview.pending')
@@ -1244,7 +1247,7 @@ def voice_preview(character_id: int):
                     temp = Path(tmp.name)
                 try:
                     with provider_slot('voice'):
-                        if voice_settings.provider == 'system': speech(content, voice, temp, speed=rate)
+                        if voice_settings.provider == 'system': speech(content, voice, temp, emotion=emotion, speed=rate)
                         else:
                             if voice_settings.provider=='local_http':
                                 with pending.open('x',encoding='utf-8') as marker:
@@ -1253,7 +1256,7 @@ def voice_preview(character_id: int):
                                 with Session() as db:
                                     return effective_piper_revision(provider_selections(db)['local_config'])
                             provider = voice_provider(voice_settings, piper_revision) if voice_settings.provider == 'piper' else voice_provider(voice_settings)
-                            provider.synthesize(content, voice, temp, '', rate, lambda: None)
+                            provider.synthesize(content, voice, temp, emotion, rate, lambda: None)
                     temp.replace(path)
                 finally: temp.unlink(missing_ok=True)
             check_cache(lambda: ensure_cache_integrity(path, 'preview'))
@@ -1266,8 +1269,8 @@ def voice_preview(character_id: int):
     return FileResponse(path, filename='voice-preview.wav', media_type='audio/wav', content_disposition_type='inline')
 
 @app.delete('/api/characters/{character_id}/voice-preview', status_code=204)
-def clear_voice_preview(character_id: int):
-    _, _, _, _, key = voice_preview_configuration(character_id)
+def clear_voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
+    _, _, _, _, key = voice_preview_configuration(character_id, emotion)
     folder=ROOT/'cache';folder.mkdir(exist_ok=True)
     path=folder/(key+'.wav');sidecar=path.with_name(path.name+'.sha256');pending=folder/(key+'.preview.pending')
     try:

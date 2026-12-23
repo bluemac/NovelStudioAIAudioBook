@@ -98,3 +98,27 @@ def test_local_speech_failure_removes_partial_output(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError,match='failed'):
         media.speech('Text','en-us',output)
     assert not output.exists()
+
+
+def test_emotional_voice_previews_use_separate_caches_and_do_not_change_text(client, monkeypatch, tmp_path):
+    from backend.api import main
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    novel = client.post('/api/novels', json={'title':'Preview delivery'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    character = client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    calls = []
+    def synthesize(text, voice, path, **kwargs):
+        calls.append((text, kwargs.get('emotion')))
+        path.write_bytes(b'simulated audio')
+    monkeypatch.setattr(main, 'speech', synthesize)
+    url = f"/api/characters/{character['id']}/voice-preview"
+    assert client.get(url).status_code == 200
+    assert client.get(url, params={'emotion':'whispering'}).status_code == 200
+    assert client.get(url, params={'emotion':'whispering'}).status_code == 200
+    assert len(calls) == 2 and calls[0][0] == calls[1][0]
+    assert calls[0][1] == 'neutral' and calls[1][1] == 'whispering'
+    assert client.get(url, params={'emotion':'unknown'}).status_code == 422
+    assert client.delete(url, params={'emotion':'whispering'}).status_code == 204
+    assert client.get(url).status_code == 200 and len(calls) == 2
+    assert client.get(url, params={'emotion':'whispering'}).status_code == 200 and len(calls) == 3
