@@ -33,5 +33,7 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   assert.deepEqual(changed.scenes[0].characters,['Rowan','Mira']);
   nodes.find(node=>node.props.id==='scene-location-0').props.onChange({target:{value:'North gate'}});
   assert.equal(changed.scenes[0].location,'North gate');
+  nodes.find(node=>node.props.id==='scene-continuity-0').props.onChange({target:{value:'Mira carries the silver lantern'}});
+  assert.equal(changed.scenes[0].continuity,'Mira carries the silver lantern');
  } finally {rmSync(target,{force:true})}
 });

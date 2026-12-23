@@ -14,7 +14,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   retroactively marked. Full-plan source checks allow omitted speech quote
   delimiters while retaining quoted narration; the editor comparison follows
   the same rule. Indexed models can propose silent characters named in
-  each scene; users can edit scene cast and location before saving. Suggestions
+  each scene; users can edit scene cast, location and continuity notes before
+  saving. Suggestions
   can still be wrong and model quality remains unverified. Character profiles
   also retain editable relationship notes; chapter-specific relationship facts
   remain separately indexed in the Story timeline.
