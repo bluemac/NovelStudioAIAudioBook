@@ -2,7 +2,7 @@
 import os
 from sqlalchemy import select
 from ...models import Character
-from ...providers.elevenlabs_voice import ElevenLabsSettings
+from ...providers.elevenlabs_voice import ElevenLabsSettings, resolve_voice_id
 from ...providers.voice import VoiceSettings, configured_voice_settings
 
 
@@ -18,7 +18,7 @@ def paid_voice_quote(plan, voices: dict[str, str], rates: dict[str, float], defa
                 continue
             voice = voices.get(segment.speaker, 'en-us')
             speed = rates.get(segment.speaker, 1.0)
-            if voice not in settings.elevenlabs_voice_map:
+            if not resolve_voice_id(voice, settings.elevenlabs_voice_map):
                 raise ValueError('A speaker has no ElevenLabs voice mapping')
             if not 0.7 <= speed <= 1.2:
                 raise ValueError('ElevenLabs speech speed must be between 0.7 and 1.2')

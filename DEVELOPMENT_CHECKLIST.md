@@ -27,6 +27,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
   ElevenLabs episode speech now has backend configuration, UI selection,
+  persistent per-character licensed voice IDs beyond the shared slots,
   combined cost review and per-segment durable reservations. Simulated worker
   tests cover successful responses and uncertain submissions without a repeat
   request. Character Studio can find a matching previously rendered voice clip

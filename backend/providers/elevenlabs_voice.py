@@ -24,6 +24,16 @@ from ..services.costing.budget import paid_generation_enabled, dollars_to_micros
 IDENTIFIER = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 MAX_TEXT = 5000
 SAMPLE_RATE = 24000
+DIRECT_PREFIX = 'elevenlabs:'
+
+def resolve_voice_id(voice: str, voice_map: dict[str,str]) -> str | None:
+    """Resolve an existing licensed provider voice or a configured shared slot."""
+    mapped=voice_map.get(voice)
+    if mapped: return mapped
+    if isinstance(voice,str) and voice.startswith(DIRECT_PREFIX):
+        direct=voice[len(DIRECT_PREFIX):]
+        if len(direct)<=88 and IDENTIFIER.fullmatch(direct): return direct
+    return None
 
 
 class ElevenLabsSettings(BaseModel):
@@ -77,7 +87,7 @@ class ElevenLabsVoiceProvider:
             raise RuntimeError('Paid speech generation is disabled')
         if self.authorize is None:
             raise RuntimeError('Paid speech requires a reserved and approved attempt')
-        voice_id = self.voice_map.get(voice)
+        voice_id = resolve_voice_id(voice, self.voice_map)
         if not voice_id: raise ValueError('No licensed ElevenLabs voice is assigned')
         if not text.strip() or len(text) > MAX_TEXT:
             raise ValueError('ElevenLabs speech segments must contain 1 to 5000 characters')

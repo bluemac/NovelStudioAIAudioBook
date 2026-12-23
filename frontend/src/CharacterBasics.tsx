@@ -14,13 +14,15 @@ function validCharacter(value:unknown):value is CharacterBasicsData {
   &&typeof item.speaking_rate==='number'&&Number.isFinite(item.speaking_rate)&&item.speaking_rate>=.65&&item.speaking_rate<=1.5;
 }
 
-export default function CharacterBasics({character,voices,onChanged}:{character:CharacterBasicsData;voices:string[];onChanged:()=>Promise<void>}) {
+export default function CharacterBasics({character,voices,defaultProvider,onChanged}:{character:CharacterBasicsData;voices:string[];defaultProvider:string;onChanged:()=>Promise<void>}) {
  const [draft,setDraft]=useState(character),[rate,setRate]=useState(String(character.speaking_rate)),[busy,setBusy]=useState(false),[blocked,setBlocked]=useState(false),[error,setError]=useState('');
  const gate=useRef(new ActionGate());
  const rateValid=rate!==''&&Number.isFinite(Number(rate))&&Number(rate)>=.65&&Number(rate)<=1.5;
+ const direct=draft.voice_id.startsWith('elevenlabs:');
+ const voiceValid=!direct||((draft.voice_provider||defaultProvider)==='elevenlabs'&&/^elevenlabs:[A-Za-z0-9_-]{1,88}$/.test(draft.voice_id));
  const conflict=blocked||!validCharacter(character)||!Number.isSafeInteger(draft.revision)||draft.revision<0||draft.revision!==character.revision;
  async function save(){
-  if(conflict||!rateValid||!gate.current.begin())return;
+  if(conflict||!rateValid||!voiceValid||!gate.current.begin())return;
   setBusy(true);setError('');
   try {
    let response:Response;
@@ -46,12 +48,14 @@ export default function CharacterBasics({character,voices,onChanged}:{character:
  }
  return <section className="character-basics">
   <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option><option value="elevenlabs">ElevenLabs (paid)</option></select>
-  <label htmlFor={`voice-${character.id}`}>OFFLINE VOICE</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
+  <label htmlFor={`voice-${character.id}`}>VOICE SLOT</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{direct&&<option value={draft.voice_id}>Custom ElevenLabs voice</option>}{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
+  {(draft.voice_provider||defaultProvider)==='elevenlabs'&&<div><label htmlFor={`direct-voice-${character.id}`}>LICENSED ELEVENLABS VOICE ID (OPTIONAL)</label><input id={`direct-voice-${character.id}`} maxLength={88} value={direct?draft.voice_id.slice('elevenlabs:'.length):''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value?'elevenlabs:'+e.target.value:'en-us'})}/><p className="hint">Enter a licensed or original synthetic voice ID for this character, or leave it blank and select a shared slot.</p></div>}
+  {!voiceValid&&<p role="alert">Select ElevenLabs and enter a valid voice ID, or choose a shared voice slot.</p>}
   <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED (0.65–1.5×)</label><input id={`rate-${character.id}`} type="number" min="0.65" max="1.5" step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
   {draft.voice_provider==='elevenlabs'&&<p className="hint">ElevenLabs episode speech requires a speed from 0.7 to 1.2.</p>}
   {!rateValid&&<p role="alert">Choose a speaking speed between 0.65 and 1.5.</p>}
   <label htmlFor={`description-${character.id}`}>DESCRIPTION</label><textarea id={`description-${character.id}`} value={draft.description} disabled={busy} readOnly={conflict} onChange={e=>setDraft({...draft,description:e.target.value})}/>
-  <button type="button" disabled={busy||conflict||!rateValid||!validCharacter(draft)} onClick={save}>Save character</button>
+  <button type="button" disabled={busy||conflict||!rateValid||!voiceValid||!validCharacter(draft)} onClick={save}>Save character</button>
   {conflict&&<p role="alert">This character may have changed elsewhere. Your draft is retained. <button type="button" disabled={busy} onClick={reload}>Discard draft and reload character</button></p>}
   {error&&<p className="error" role="alert">{error}</p>}
  </section>;

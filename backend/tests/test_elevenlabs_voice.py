@@ -295,3 +295,46 @@ def test_character_paid_override_requires_combined_approval(client, monkeypatch)
     queued=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={**payload,'max_cost':'1'})
     assert queued.status_code==202,queued.text
     assert client.post(f"/api/jobs/{queued.json()['id']}/cancel").status_code==200
+
+
+def test_character_can_persist_a_distinct_licensed_elevenlabs_voice(client,monkeypatch):
+    import json
+    from uuid import uuid4
+    from backend.database.db import Session
+    from backend.models import Job
+    from backend.providers import media
+    for key,value in {'VOICE_PROVIDER':'elevenlabs','MONTHLY_BUDGET_USD':'5','ELEVENLABS_MODEL':'eleven_multilingual_v2',
+        'ELEVENLABS_COST_PER_1000_CHARACTERS_USD':'0.20',
+        'ELEVENLABS_VOICE_MAP':json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)})}.items():monkeypatch.setenv(key,value)
+    novel=client.post('/api/novels',json={'title':'Distinct voice'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    path=f"/api/chapters/{chapter['id']}";assert client.post(path+'/analyze').status_code==200
+    character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    update=client.put(f"/api/characters/{character['id']}",json={'voice_id':'elevenlabs:licensed_123','expected_revision':character['revision']})
+    assert update.status_code==200,update.text
+    assert client.get(path+'/estimate').json()['voice_estimated_micros']>0
+    assert client.get(f"/api/characters/{character['id']}/paid-voice-preview/estimate").status_code==200
+    monkeypatch.setenv('VOICE_PROVIDER','system')
+    invalid=client.post(path+'/jobs',json={})
+    assert invalid.status_code==400 and 'ElevenLabs voice ID' in invalid.text
+    assert client.put(f"/api/characters/{character['id']}",json={'voice_id':'elevenlabs:bad/route'}).status_code==400
+    assert client.put(f"/api/characters/{character['id']}",json={'voice_id':'elevenlabs:licensed_123','voice_provider':'system'}).status_code==400
+    monkeypatch.setenv('VOICE_PROVIDER','elevenlabs');monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
+    quote=client.get(path+'/estimate').json()
+    queued=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'paid_confirmed':True,'max_cost':'1','approved_estimate_token':quote['estimate_token']})
+    assert queued.status_code==202,queued.text
+    with Session() as db: assert json.loads(db.get(Job,queued.json()['id']).voices_snapshot)['Mira']=='elevenlabs:licensed_123'
+    assert client.post(f"/api/jobs/{queued.json()['id']}/cancel").status_code==200
+
+
+def test_elevenlabs_direct_voice_id_is_used_as_provider_voice(monkeypatch,tmp_path):
+    from backend.providers import elevenlabs_voice as module
+    original=httpx.Client;requests=[]
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True);monkeypatch.setenv('ELEVENLABS_API_KEY','fixture')
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200,headers={'content-type':'audio/pcm'},content=b'\x00\x00'*240)
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    provider=ElevenLabsVoiceProvider('eleven_multilingual_v2',{'en-us':'shared'},lambda:True)
+    provider.synthesize('Hello','elevenlabs:licensed_123',tmp_path/'voice.wav','neutral',1,lambda:None)
+    assert requests[0].url.path=='/v1/text-to-speech/licensed_123'

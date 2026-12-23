@@ -59,5 +59,13 @@ test('character editor keeps a stale draft until the user reloads',async()=>{
   assert.equal(tree.find(node=>node.props.id==='description-1').props.value,'Uncertain draft');
   assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
   assert.ok(tree.some(node=>node.props.role==='alert'&&String(node.props.children).includes('may have saved')));
+  reset();character={...character,voice_provider:'elevenlabs',revision:2};
+  const paidProps={character,voices:['en-us'],defaultProvider:'system',onChanged:async()=>{}};
+  tree=walk(render(Editor,paidProps));tree.find(node=>node.props.id==='direct-voice-1').props.onChange({target:{value:'bad/id'}});
+  tree=walk(render(Editor,paidProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  tree.find(node=>node.props.id==='direct-voice-1').props.onChange({target:{value:'licensed_123'}});
+  globalThis.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({...character,voice_id:sent.voice_id,revision:3})}};
+  tree=walk(render(Editor,paidProps));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  assert.equal(sent.voice_id,'elevenlabs:licensed_123');
  } finally {globalThis.fetch=oldFetch;rmSync(target,{force:true})}
 });

@@ -28,6 +28,7 @@ from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
+from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
 from ..jobs.state import matches_plan
@@ -1304,9 +1305,13 @@ def get_character(character_id: int):
 
 @app.put('/api/characters/{character_id}')
 def update_character(character_id: int, data: CharacterUpdate):
-    if data.voice_id not in VOICES: raise HTTPException(400, 'Unknown offline voice')
     with Session() as db:
-        require(db, Character, character_id)
+        character=require(db, Character, character_id)
+        provider=data.voice_provider if 'voice_provider' in data.model_fields_set else character.voice_provider
+        provider=(provider or provider_selections(db)['voice'] or os.environ.get('VOICE_PROVIDER','system')).lower()
+        direct=resolve_voice_id(data.voice_id,{}) if data.voice_id.startswith(DIRECT_PREFIX) else None
+        if data.voice_id not in VOICES and not (provider=='elevenlabs' and direct):
+            raise HTTPException(400, 'Choose a shared voice slot or a valid ElevenLabs voice ID for the selected provider')
         values={'description':data.description, 'voice_id':data.voice_id, 'revision':Character.revision+1}
         if data.speaking_rate is not None: values['speaking_rate']=data.speaking_rate
         if 'voice_provider' in data.model_fields_set: values['voice_provider']=data.voice_provider
@@ -1326,6 +1331,8 @@ def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion 
         preferences = provider_selections(db)
     try: voice_settings = configured_voice_settings(provider_override or preferences['voice'], preferences['local_config'])
     except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
+    if voice.startswith(DIRECT_PREFIX) and voice_settings.provider!='elevenlabs':
+        raise HTTPException(400, 'This character uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
     if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.cache_json()).encode()).hexdigest()
@@ -1349,7 +1356,7 @@ def paid_preview_quote(db, character_id):
         pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
             micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
         amount = pricing.estimate_segment_micros(content)
-        if character.voice_id not in settings.elevenlabs_voice_map: raise ValueError('Voice mapping is unavailable')
+        if not resolve_voice_id(character.voice_id, settings.elevenlabs_voice_map): raise ValueError('Voice mapping is unavailable')
         monthly_limit = configured_monthly_limit()
     except ValueError as exc:
         raise HTTPException(400, 'Check the ElevenLabs voice configuration, mapping, speed and monthly budget.') from exc
@@ -1855,6 +1862,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         overrides = {}
         provider_configs = {voice_settings.provider: voice_settings.model_dump(mode='json')}
         for c in characters:
+            if c.name in speakers and c.voice_id.startswith(DIRECT_PREFIX) and (c.voice_provider or voice_settings.provider) != 'elevenlabs':
+                raise HTTPException(400, f'{c.name} uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
             if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
             if c.voice_provider not in provider_configs:
                 provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')
