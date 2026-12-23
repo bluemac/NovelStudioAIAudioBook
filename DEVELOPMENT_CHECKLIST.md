@@ -32,7 +32,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   remain unverified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
-  the SRT pipeline in offline tests. Real rendering and playback are deferred.
+  the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
+  the interface checks whether each export exists. Real rendering and playback
+  are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
   Paid image jobs now require a default-off backend opt-in, current estimate and
   per-job confirmation. Keyed episode creation and browser recovery prevent

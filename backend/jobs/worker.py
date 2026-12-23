@@ -748,6 +748,8 @@ def produce_with_inputs(job_id, input_dir):
              '-c:s', 'mov_text', '-disposition:s:0', '0', str(subtitled)])
         subtitled.replace(final)
     run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(final), '-vn', '-codec:a', 'libmp3lame', str(folder / 'episode.mp3')])
+    # The finalized MP4 already contains AAC; copying avoids a second lossy encode.
+    run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(final), '-map', '0:a:0', '-vn', '-c:a', 'copy', str(folder / 'episode.m4a')])
     manifest = {'version':1, 'timing_basis':'measured speech and rendered scene durations', 'video_encoder':video_encoder, 'sound_asset_metadata':sound_metadata, 'music_metadata':music_metadata,
                 'duration':offset, 'music_clips':[{key:value for key,value in cue.items() if key != 'path'} for cue in music_clips], 'music':'uploaded' if music_source == 'novel' and music_path else 'none' if music_source == 'silence' else 'synthesized placeholder', 'scenes':timeline_scenes}
     manifest_tmp = folder / 'timeline.tmp.json'
@@ -768,7 +770,7 @@ def produce_with_inputs(job_id, input_dir):
         if folder != episode_folder:
             episode_folder.mkdir(parents=True, exist_ok=True)
             for path in folder.iterdir():
-                if path.is_file() and (path.name in ('episode.mp4','episode.mp3','episode.srt','timeline.json') or (path.name.startswith('scene-') and path.suffix == '.mp4')):
+                if path.is_file() and (path.name in ('episode.mp4','episode.mp3','episode.m4a','episode.srt','timeline.json') or (path.name.startswith('scene-') and path.suffix == '.mp4')):
                     path.replace(episode_folder / path.name)
         job = db.get(Job, job_id); chapter = db.get(Chapter, job.chapter_id)
         chapter.status = 'completed' if matches_plan(job, chapter) else 'review'

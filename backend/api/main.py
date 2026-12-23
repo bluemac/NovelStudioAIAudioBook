@@ -1802,15 +1802,22 @@ def episode_output_path(job_id: int, filename: str):
     except (OSError, RuntimeError):
         return None
 
+@app.get('/api/jobs/{job_id}/exports')
+def episode_exports(job_id: int):
+    with Session() as db:
+        job = require(db, Job, job_id)
+        if job.status != 'completed': raise HTTPException(409, 'Episode is not complete')
+    return {kind: episode_output_path(job_id, 'episode.' + kind) is not None for kind in ('mp4','mp3','m4a','srt')}
+
 @app.get('/api/jobs/{job_id}/files/{kind}')
 def file(job_id: int, kind: str):
-    if kind not in ('mp4','mp3','srt'): raise HTTPException(404, 'Unknown export')
+    if kind not in ('mp4','mp3','m4a','srt'): raise HTTPException(404, 'Unknown export')
     with Session() as db:
         job = require(db, Job, job_id)
         if job.status != 'completed': raise HTTPException(409, 'Episode is not complete')
     path = episode_output_path(job_id, 'episode.' + kind)
     if path is None: raise HTTPException(404, 'Export not found')
-    return FileResponse(path, filename=path.name, media_type={'mp4':'video/mp4','mp3':'audio/mpeg','srt':'application/x-subrip'}[kind], content_disposition_type='inline' if kind == 'mp4' else 'attachment')
+    return FileResponse(path, filename=path.name, media_type={'mp4':'video/mp4','mp3':'audio/mpeg','m4a':'audio/mp4','srt':'application/x-subrip'}[kind], content_disposition_type='inline' if kind == 'mp4' else 'attachment')
 
 @app.get('/api/jobs/{job_id}/reference-provenance')
 def job_reference_provenance(job_id: int):

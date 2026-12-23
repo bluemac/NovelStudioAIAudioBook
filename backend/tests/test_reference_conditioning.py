@@ -279,12 +279,24 @@ def test_runpod_worker_uses_immutable_reference_snapshot_without_network_or_rend
         destination.write_bytes(b'changed after copying');Path(path).write_bytes(b'synthetic speech')
     monkeypatch.setattr(worker.media,'speech',speech)
     monkeypatch.setattr(worker,'duration',lambda path:4.0 if Path(path).name.startswith('scene-') else 1.0)
-    monkeypatch.setattr(worker,'run',lambda args:Path(args[-1]).write_bytes(b'simulated output'))
+    commands=[]
+    def fake_run(args):
+        commands.append(args);Path(args[-1]).write_bytes(b'simulated output')
+    monkeypatch.setattr(worker,'run',fake_run)
     assert worker.claim()==job_id;worker.execute(job_id)
     result=client.get(f'/api/jobs/{job_id}').json()
     assert result['status']=='completed',result['error']
     assert calls==[original]
     assert result['reserved_micros']==50000
+    m4a=next(args for args in commands if str(args[-1]).endswith('episode.m4a'))
+    assert m4a[m4a.index('-c:a')+1]=='copy' and m4a[m4a.index('-map')+1]=='0:a:0'
+    from backend.api import main
+    monkeypatch.setattr(main,'ROOT',tmp_path)
+    assert client.get(f'/api/jobs/{job_id}/exports').json()=={'mp4':True,'mp3':True,'m4a':True,'srt':True}
+    assert client.get(f'/api/jobs/{job_id}/files/m4a').content==b'simulated output'
+    (tmp_path/'episodes'/str(job_id)/'episode.m4a').unlink()
+    assert client.get(f'/api/jobs/{job_id}/exports').json()['m4a'] is False
+    assert client.get(f'/api/jobs/{job_id}/files/m4a').status_code==404
 
 
 def test_runpod_oversized_reference_is_rejected_before_job_is_created(client, monkeypatch):
