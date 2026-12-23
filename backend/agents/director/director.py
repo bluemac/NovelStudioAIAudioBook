@@ -57,9 +57,12 @@ def trailing_tag(after: str, pattern):
 
 def conflicting_speaker_tags(before: str, after: str) -> bool:
     leading, trailing = _BEFORE.search(before), trailing_tag(after, _AFTER)
+    thought_leading = _THOUGHT_BEFORE.search(before)
     thought_trailing = trailing_tag(after, _THOUGHT_AFTER)
-    if (attributed_name(_THOUGHT_BEFORE.search(before)) and attributed_name(trailing)) or (attributed_name(leading) and attributed_name(thought_trailing)):
+    if (attributed_name(thought_leading) and attributed_name(trailing)) or (attributed_name(leading) and attributed_name(thought_trailing)):
         return True
+    first_thought,last_thought=attributed_name(thought_leading),attributed_name(thought_trailing)
+    if first_thought and last_thought and name_key(first_thought)!=name_key(last_thought): return True
     first,last=attributed_name(leading),attributed_name(trailing)
     return bool(first and last and name_key(first) != name_key(last))
 

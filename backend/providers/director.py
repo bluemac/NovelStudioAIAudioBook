@@ -225,9 +225,14 @@ class OllamaDirector:
                     seen_segments.add(segment.index)
                     target = scene.segments[segment.index]
                     proposed = segment.speaker.strip() or 'Narrator'
+                    if target.kind == 'narration' and segment.kind == 'thought':
+                        # An indexed model may identify an unquoted internal thought,
+                        # but segment boundaries and attribution still need review.
+                        target.kind = 'thought'
+                        target.speaker_needs_review = True
                     # Preserve a source-adjacent attribution and do not assign character
                     # voices to narration. An ungrounded model-invented name is not evidence.
-                    if target.kind == 'dialogue' and target.speaker == 'Narrator' and matching_text(proposed) != 'narrator' and not is_pronoun(proposed):
+                    if target.kind in ('dialogue','thought') and target.speaker == 'Narrator' and matching_text(proposed) != 'narrator' and not is_pronoun(proposed):
                         before = scene.segments[segment.index - 1].text if segment.index else ''
                         after = scene.segments[segment.index + 1].text if segment.index + 1 < len(scene.segments) else ''
                         if conflicting_speaker_tags(before, after):
@@ -239,7 +244,6 @@ class OllamaDirector:
                             target.speaker = proposed
                             target.speaker_needs_review = True
                     target.emotion = segment.emotion
-                    if target.kind == 'narration' and segment.kind == 'thought': target.kind = 'thought'
                 # A name elsewhere in the chapter or memory is not enough to
                 # establish that a character is present in this particular scene.
                 scene_text = ' '.join(segment.text for segment in scene.segments)

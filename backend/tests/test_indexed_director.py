@@ -341,3 +341,25 @@ def test_full_director_accepts_unspoken_quote_delimiters_but_rejects_changed_pun
     plan.scenes[0].segments[1].text='Run!'
     with pytest.raises(ValueError,match='changed or omitted'):
         director.analyze(7,'Mira said, “Run.”','fantasy')
+
+
+def test_indexed_model_thought_attribution_is_grounded_and_marked_for_review(monkeypatch):
+    def response(speaker):
+        return fake_response({'scenes':[{'index':0,'description':'Mira considers escape','visual_prompt':'A tower',
+            'segments':[{'index':0,'kind':'thought','speaker':speaker,'emotion':'fear'}]}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:response('Mira'))
+    source='Mira wondered whether she could escape.'
+    segment=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy').scenes[0].segments[0]
+    assert (segment.kind,segment.speaker,segment.text,segment.speaker_needs_review)==('thought','Mira',source,True)
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:response('Kora'))
+    segment=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy').scenes[0].segments[0]
+    assert segment.kind=='thought' and segment.speaker=='Narrator' and segment.speaker_needs_review
+
+
+def test_indexed_model_cannot_override_conflicting_explicit_thought_tags(monkeypatch):
+    payload={'scenes':[{'index':0,'description':'Conflicting tags','visual_prompt':'A scene',
+        'segments':[{'index':1,'kind':'thought','speaker':'Mira'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:fake_response(payload))
+    plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'Mira thought, “Run,” Kora thought.','fantasy')
+    thought=next(item for item in plan.scenes[0].segments if item.kind=='thought')
+    assert thought.speaker=='Narrator'

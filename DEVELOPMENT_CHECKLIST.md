@@ -18,7 +18,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   saving. Suggestions
   can still be wrong and model quality remains unverified. Character profiles
   also retain editable relationship notes; chapter-specific relationship facts
-  remain separately indexed in the Story timeline.
+  remain separately indexed in the Story timeline. Indexed Directors can now
+  propose an attributed internal thought when a name is grounded, flag the
+  inferred segment for review, and preserve ambiguous conflicting thought tags.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
@@ -69,9 +71,9 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: a broad backend run passed 641 tests with 31 skipped
-before the latest RunPod Director changes; subsequent focused Director, ledger,
-migration and backup checks passed. 78 frontend tests and the frontend
-production build passed. Docker Compose configuration
+Latest integration checks: a broad backend run passed 662 tests with 31 skipped
+before the latest internal-thought changes; the focused Director suite passed.
+78 frontend tests and the frontend production build passed before those changes;
+the affected frontend checks and build were rerun. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

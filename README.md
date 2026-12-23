@@ -158,9 +158,9 @@ quantities remain unknown. The displayed subtotal excludes infrastructure and
 is neither a provider invoice nor a spending cap. These planning rates do not
 alter provider reservations or authorize paid generation.
 
-The backend has a durable multi-category attempt ledger for language, voice, image, video and sound integrations. Each intent is tied to a job, a stable item key, input hash, approved estimate identity, estimated amount and reserved amount. A new billable intent must fit both the job's saved cap and the current monthly cap. Once an intent exists, it does not authorize a repeated submission: a known remote ID can be polled; an unknown outcome requires reconciliation. Existing Runpod image intents are represented without counting their legacy reservations twice. The non-resumable OpenAI image adapter also blocks automatic resubmission after an uncertain attempt. These adapters require explicit opt-in and per-job confirmation for paid generation.
+The backend has a durable multi-category attempt ledger for language, voice, image, video and sound integrations. Episode intents are tied to a job, stable item key, input hash, approved estimate identity, estimated amount and reserved amount. Standalone paid Director and voice-preview requests have separate durable records and contribute to monthly exposure. A new billable intent must fit both the job's saved cap and the current monthly cap. Once an intent exists, it does not authorize a repeated submission: a known remote ID can be polled; an unknown outcome requires reconciliation. Existing Runpod image intents are represented without counting their legacy reservations twice. The non-resumable OpenAI image adapter also blocks automatic resubmission after an uncertain attempt. These adapters require explicit opt-in and per-job confirmation for paid generation.
 
-Settings shows estimates, conservative reserved exposure, known confirmed charges, and the count of charges whose amount is unknown. The known amount is a subtotal, not a complete invoice; monthly reporting uses UTC and retains unresolved exposure from earlier months. Reservations are retained even when a provider confirms a smaller amount, and a confirmed charge above its reservation is recorded rather than hidden and increases exposure. Only trusted internal provider adapters may record a charge with provider-receipt or invoice evidence; no public API can mark an amount confirmed. Provider remote IDs, receipt identifiers and approval tokens are not exposed by the usage endpoint. Actual OpenAI and Runpod invoice reconciliation is not implemented, so their charges remain unknown. The generalized ledger is a foundation for future provider adapters and does not itself send requests or verify that provider pricing and approved inputs match an external invoice.
+Settings shows estimates, conservative reserved exposure, known confirmed charges, and the count of charges whose amount is unknown. The known amount is a subtotal, not a complete invoice; monthly reporting uses UTC and retains unresolved exposure from earlier months. Reservations are retained even when a provider confirms a smaller amount, and a confirmed charge above its reservation is recorded rather than hidden and increases exposure. Only trusted internal provider adapters may record a charge with provider-receipt or invoice evidence; no public API can mark an amount confirmed. Provider remote IDs, receipt identifiers and approval tokens are not exposed by the usage endpoint. Invoice reconciliation is not implemented. RunPod Hailuo may return an exact charge in its response; other charges remain unknown without trusted receipts. The generalized ledger is a foundation for future provider adapters and does not itself send requests or verify that provider pricing and approved inputs match an external invoice.
 
 Unresolved reservations carry into subsequent months rather than disappearing
 at a calendar boundary; older legacy reservations without confirmed receipts
@@ -176,8 +176,7 @@ lip-sync provider choices, plus local sound and other local URLs/model names,
 or defer each value to its backend environment default. Piper model files and
 all credentials remain backend-configured. Saving validates configuration without making a
 provider request. The choice is not a successful generation or connectivity
-check; existing jobs keep their saved provider snapshots. Paid provider choices
-cannot be enabled through this control.
+check; existing jobs keep their saved provider snapshots. Paid providers can be selected here, but requests remain disabled until backend opt-in and require separate cost approval.
 Ollama URL/model values also apply to the optional Ollama continuity extractor.
 Provider choices and planning rates detect conflicting edits made in another
 studio session. A conflict keeps the current draft visible until the user
@@ -201,7 +200,7 @@ not inserted into spoken text. Voice provider settings are snapshotted per job.
 Both endpoints accept only local HTTP origins. They are integration contracts,
 not bundled models, and availability or output quality has not been verified
 against any real service. Configure only services you trust not to forward
-requests to billable providers. Paid voice and sound APIs remain unavailable;
+requests to billable providers. Paid sound APIs remain unavailable;
 licensed music catalogs are not included. Authorized music uploads remain available.
 
 `VOICE_PROVIDER=elevenlabs` selects paid episode speech (or choose ElevenLabs per character in Character Studio). Configure a licensed voice ID for each of the six application voice IDs, the model, a conservative per-1,000-character rate, a monthly reservation limit and the backend-only API key as shown in `.env.example`. Restart the API and worker after editing `.env`. In Episode Studio, review the combined image and voice estimate, set an episode limit and confirm before queueing. Paid generation also requires `NOVELSTUDIO_ENABLE_PAID_GENERATION=true`. Estimates are not invoices; use provider-side spending controls. A lost response is never automatically resubmitted by the same job. In Character Studio, review the separate preview estimate and confirm before generating a paid preview. The browser keeps a recovery ID; if the result is uncertain, check request status and provider billing before dismissing it or starting another. Character Studio can also locate a matching voice in a previously completed episode without a new request; that clip may include effects and may use different model or speed settings. The adapter has simulated tests only: live compatibility, quality and supported model behavior are unverified. Emotional labels are not inserted into the spoken text, and per-emotion control is not claimed.
@@ -213,8 +212,9 @@ To opt into the provided Compose build recipe, set `NOVELSTUDIO_INSTALL_PIPER=tr
 ### Animation planning and unavailable providers
 
 The Episode Studio can estimate a priority-ordered animation allocation against a
-saved plan, using a user-entered duration limit, budget, and hypothetical price
-per second. A zero price is only a planning assumption. Scene durations are
+saved plan. Local-service planning uses a user-entered duration limit, budget, and
+hypothetical price per second; zero is only a planning assumption. RunPod uses
+backend-configured fixed clip prices and requires paid approval. Scene durations are
 estimates until speech is generated and measured; the preview does not approve
 or initiate generation and does not report confirmed costs. Animation priority
 and prompts can be edited per scene.
