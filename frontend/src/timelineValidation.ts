@@ -3,12 +3,17 @@ export type TimelineCue = {id?:string; offset:number; asset_id?:number; image_as
 export type TimelineSegment = {id?:string; start_offset?:number|null; volume?:number; pause_after?:number; text:string; speaker:string};
 export type TimelineScene = {timeline_id?:string; image_asset_id?:number|null; parallax_mask_asset_id?:number|null; target_duration?:number|null; overlap_to_next?:number; visual_crossfade_to_next?:number; sound_gain?:number; animation_priority?:number; visual_cuts?:TimelineCue[]; music_clips?:TimelineCue[]; sound_cues?:TimelineCue[]; segments:TimelineSegment[]};
 export type TimelinePlan = {scenes:TimelineScene[]};
+// Keep in sync with MAX_OFFLINE_SEGMENTS in the backend Director.
+export const MAX_PLAN_SEGMENTS = 5000;
 
 export function timelineIssues(plan:TimelinePlan):string[] {
   if (!plan || typeof plan!=='object' || !Array.isArray(plan.scenes) || plan.scenes.length<1 || plan.scenes.length>100) return ['A plan must contain between 1 and 100 scenes.'];
+  let segmentCount=0;
   for (const [index,scene] of plan.scenes.entries()) {
     const object=(value:unknown)=>!!value&&typeof value==='object'&&!Array.isArray(value);
     if (!object(scene) || !Array.isArray(scene.segments) || scene.segments.length<1 || scene.segments.some(segment=>!object(segment))) return [`Scene ${index+1}: at least one valid speech segment is required.`];
+    segmentCount+=scene.segments.length;
+    if(segmentCount>MAX_PLAN_SEGMENTS)return ['Plan has too many speech and narration segments; split the chapter before production.'];
     for (const [name,items] of [['sound cues',scene.sound_cues],['visual cuts',scene.visual_cuts],['music clips',scene.music_clips]] as const) {
       if (items!==undefined&&(!Array.isArray(items)||items.length>8||items.some(item=>!object(item)))) return [`Scene ${index+1}: ${name} must contain at most 8 valid items.`];
     }

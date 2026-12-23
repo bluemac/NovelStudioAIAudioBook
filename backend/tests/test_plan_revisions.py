@@ -117,3 +117,53 @@ def test_analysis_cannot_replace_a_plan_saved_while_director_runs(client, monkey
     result = client.get(revisions_url).json()
     assert result['current_revision'] == 2
     assert result['plan']['scenes'][0]['visual_prompt'] == 'A deliberately revised scene'
+
+
+def test_overlarge_manual_plan_is_rejected_and_legacy_plan_remains_readable(client):
+    from uuid import uuid4
+    from backend.agents.director.director import MAX_OFFLINE_SEGMENTS
+    from backend.models import Chapter
+    novel = client.post('/api/novels', json={'title': 'Plan size guard'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={
+        'title': 'One', 'number': 1, 'text': 'A lantern glowed.'}).json()
+    base = f"/api/chapters/{chapter['id']}"
+    plan = client.post(base + '/analyze').json()
+    revision_url = base + '/plan-revisions'
+    plan['scenes'][0]['segments'] = [
+        {'id': str(uuid4()), 'kind': 'narration', 'speaker': 'Narrator', 'text': 'a'}
+        for _ in range(MAX_OFFLINE_SEGMENTS + 1)
+    ]
+    response = client.put(revision_url, json={'expected_revision': 1, 'plan': plan})
+    assert response.status_code == 422
+    assert 'too many speech and narration segments' in response.json()['detail']
+    assert client.get(revision_url).json()['current_revision'] == 1
+    # Existing historical data can still be inspected, but cannot create a job.
+    with Session() as db:
+        db.get(Chapter, chapter['id']).plan = json.dumps(plan)
+        db.commit()
+    assert len(client.get(revision_url).json()['plan']['scenes'][0]['segments']) == MAX_OFFLINE_SEGMENTS + 1
+    assert client.post(base + '/jobs', json={'resolution': 'preview'}).status_code == 422
+
+
+def test_oversized_legacy_plan_does_not_partially_queue_a_batch(client):
+    from uuid import uuid4
+    from backend.agents.director.director import MAX_OFFLINE_SEGMENTS
+    from backend.models import Chapter
+    novel = client.post('/api/novels', json={'title': 'Batch plan size'}).json()
+    base = f"/api/novels/{novel['id']}"
+    chapters = [client.post(base + '/chapters', json={'title': f'Chapter {number}', 'number': number,
+                 'text': 'A lantern glowed.'}).json() for number in (1, 2)]
+    for chapter in chapters:
+        assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
+    second_plan = client.get(f"/api/chapters/{chapters[1]['id']}/plan-revisions").json()['plan']
+    second_plan['scenes'][0]['segments'] = [
+        {'id': str(uuid4()), 'kind': 'narration', 'speaker': 'Narrator', 'text': 'a'}
+        for _ in range(MAX_OFFLINE_SEGMENTS + 1)
+    ]
+    with Session() as db:
+        db.get(Chapter, chapters[1]['id']).plan = json.dumps(second_plan)
+        db.commit()
+    response = client.post(base + '/batch-jobs', json={'chapter_ids': [item['id'] for item in chapters]})
+    assert response.status_code == 422
+    assert all(client.get(f"/api/chapters/{item['id']}/jobs").json() == [] for item in chapters)
+    assert all(item['status'] == 'review' for item in client.get(base + '/chapters').json())

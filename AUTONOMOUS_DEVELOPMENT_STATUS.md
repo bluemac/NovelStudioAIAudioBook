@@ -1614,3 +1614,12 @@ The latest full frontend suite passed 69 tests and the frontend build succeeded.
 The 20-page manual was regenerated and inspected. No live provider, application
 browser acceptance, or audiovisual rendering was performed. The broader roadmap
 and real-world acceptance remain incomplete.
+
+New plan saves and new job preparation now enforce the same 5,000-segment
+limit as offline analysis, while historical plans remain readable. A batch with
+an oversized historical plan rolls back without creating partial jobs. The
+frontend checks the same limit before saving. The full offline backend suite
+passed 589 tests with 31 skipped; the additional batch rollback test passed in a
+focused run. All 70 frontend tests and the production build passed. The manual
+was updated and inspected. Existing queued jobs are unchanged. No live provider,
+application browser acceptance, or audiovisual rendering was performed.

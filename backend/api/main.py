@@ -24,7 +24,7 @@ from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderA
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
-from ..agents.director.director import DirectorInputLimitError
+from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
@@ -745,7 +745,13 @@ def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
                                               if (resolved := resolve(name)) != 'Narrator'))
         for segment in scene.segments: segment.speaker = resolve(segment.speaker)
 
+def require_manageable_plan(plan):
+    if sum(len(scene.segments) for scene in plan.scenes) > MAX_OFFLINE_SEGMENTS:
+        raise HTTPException(422, 'Plan has too many speech and narration segments; split the chapter before production.')
+
+
 def persist_plan_revision(db, chapter, plan, expected_revision):
+    require_manageable_plan(plan)
     if any(scene.chapter_id != chapter.id for scene in plan.scenes):
         raise HTTPException(400, 'Scene chapter ID mismatch')
     # Serialize identity resolution with other plan saves and alias creation.
@@ -1293,6 +1299,7 @@ def estimate_for_chapter(db, chapter, preferences=None):
         month_limit = configured_monthly_limit() if settings.provider in ('openai', 'runpod') else None
     except ValueError as exc:
         raise HTTPException(400, 'Invalid image configuration or production plan; check the provider settings and saved plan.') from exc
+    require_manageable_plan(plan)
     digest = hashlib.sha256((str(chapter.id) + ':' + plan.model_dump_json() + ':' + settings.model_dump_json() + ':' + str(month_limit)).encode()).hexdigest()
     # Prior unresolved paid exposure remains relevant even while the selected
     # image provider is local and no monthly limit is configured for this job.

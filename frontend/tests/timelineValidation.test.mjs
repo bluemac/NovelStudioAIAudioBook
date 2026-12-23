@@ -59,3 +59,13 @@ test('malformed advanced JSON returns actionable issues without throwing',()=>{
  s.segments=[{text:'x',speaker:'y'}];s.sound_cues=[null];assert.match(timelineIssues({scenes:[s]}).join(' '),/sound cues/);
  s.sound_cues=[];s.music_clips=Array.from({length:9},()=>({}));assert.match(timelineIssues({scenes:[s]}).join(' '),/music clips/);
 });
+
+
+test('plan segment limit is checked across scenes before saving',()=>{
+ const first=scene(),second=scene();
+ first.segments=Array.from({length:2500},()=>({text:'a',speaker:'Narrator'}));
+ second.segments=Array.from({length:2500},()=>({text:'b',speaker:'Narrator'}));
+ assert.deepEqual(timelineIssues({scenes:[first,second]}),[]);
+ second.segments.push({text:'c',speaker:'Narrator'});
+ assert.match(timelineIssues({scenes:[first,second]}).join(' '),/too many speech and narration segments/);
+});
