@@ -1,4 +1,4 @@
-"""ElevenLabs speech transport. Not exposed until paid-job accounting is wired.
+"""ElevenLabs speech transport for explicitly approved episode jobs.
 
 The caller must reserve a paid attempt and provide its authorization callback.
 This module does not implement voice cloning or create new voices.

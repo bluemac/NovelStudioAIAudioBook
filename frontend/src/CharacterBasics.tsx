@@ -45,7 +45,7 @@ export default function CharacterBasics({character,voices,onChanged}:{character:
   finally {gate.current.end();setBusy(false)}
  }
  return <section className="character-basics">
-  <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option></select>
+  <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option><option value="elevenlabs">ElevenLabs (paid)</option></select>
   <label htmlFor={`voice-${character.id}`}>OFFLINE VOICE</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
   <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED (0.65–1.5×)</label><input id={`rate-${character.id}`} type="number" min="0.65" max="1.5" step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
   {!rateValid&&<p role="alert">Choose a speaking speed between 0.65 and 1.5.</p>}

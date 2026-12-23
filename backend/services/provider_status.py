@@ -84,7 +84,12 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
     elif voice_settings and voice_settings.provider == 'piper':
         checks['voice'] = result('configured', 'Piper executable and voice models found; synthesis has not been checked.')
     elif voice_settings and voice_settings.provider == 'elevenlabs':
-        checks['voice'] = result('disabled', 'ElevenLabs transport is under development; paid job and preview accounting are not connected.')
+        if not paid_generation_enabled():
+            checks['voice'] = result('disabled', 'Paid speech is disabled; opt in explicitly in backend configuration.')
+        elif not os.environ.get('ELEVENLABS_API_KEY'):
+            checks['voice'] = result('invalid configuration', 'Set the ElevenLabs credential in backend configuration.')
+        else:
+            checks['voice'] = result('configured', 'Paid episode speech is configured but live compatibility is unverified. Paid previews are unavailable.')
     elif voice_settings:
         checks['voice'] = result('available' if voice else 'unavailable', f'Local speech engine: {voice}.' if voice else 'Install espeak-ng or macOS system speech.')
     render_ready = all(shutil.which(os.environ.get(name, default)) for name, default in [('FFMPEG', 'ffmpeg'), ('FFPROBE', 'ffprobe')])

@@ -7,7 +7,7 @@ type ConfigKey='continuity_provider'|'ollama_url'|'ollama_model'|'local_chat_url
 type Preferences=Record<Category,string|null>&{revision:number;local_config:Record<ConfigKey,string|null>&{piper_voice_map:Record<string,string>|null}};
 const options:Record<Category,[string,string][]>= {
  director:[['mock','Offline Director'],['ollama','Ollama'],['local_chat','Local chat service']],
- voice:[['system','System speech'],['local_http','Local voice service'],['piper','Piper']],
+ voice:[['system','System speech'],['local_http','Local voice service'],['piper','Piper'],['elevenlabs','ElevenLabs (paid; backend configuration required)']],
  image:[['mock','Offline storyboard'],['comfyui','ComfyUI'],['runpod','RunPod (paid; backend configuration required)'],['openai','OpenAI (paid; backend configuration required)']],
  video:[['none','Still images only'],['local_http','Local animation service'],['comfyui_svd','ComfyUI SVD']],
  lip_sync:[['none','Disabled'],['local_http','Local lip-sync service']]

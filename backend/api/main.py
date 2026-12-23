@@ -166,7 +166,7 @@ def image_capabilities():
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'paid_providers':'unavailable'},
-            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'unavailable'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes; live compatibility unverified; previews unavailable'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
@@ -1332,13 +1332,13 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
         'voice_segment_count':len(voice_quote['segments']), 'estimated_paid_total_micros':total + voice_quote['estimated_micros'],
         'category_estimates': {
             'language_model': {'estimated_micros': None, 'status': 'not estimated'},
-            'voice': {'estimated_micros': None, 'status': 'not estimated'},
+            'voice': {'estimated_micros': voice_quote['estimated_micros'] if voice_quote['segments'] else None, 'status': 'configured estimate' if voice_quote['segments'] else 'not estimated'},
             'image': {'estimated_micros': total, 'status': 'configured estimate' if settings.price_micros else 'local or mock; external costs not estimated'},
             'video': {'estimated_micros': None, 'status': 'not estimated'},
             'sound': {'estimated_micros': None, 'status': 'not estimated'}},
         'total_estimate_complete': False,
         'confirmed_actual_micros':None, 'estimate_token':digest,
-        'note':'The configured image estimate is not a complete episode total. Other categories and local infrastructure costs are not estimated; confirmed charges are unavailable.'}
+        'note':'Configured image and paid voice estimates do not include every category or infrastructure costs; confirmed charges are unavailable.'}
 
 @app.get('/api/video/capabilities')
 def get_video_capabilities():
@@ -1386,9 +1386,12 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
         image=planned['category_estimates']['image']
         if image['estimated_micros'] is None and settings.price_micros:
             image.update(estimated_micros=result['estimated_max_micros'],status='configured image provider estimate')
-            known=[item['estimated_micros'] for item in planned['category_estimates'].values() if item['estimated_micros'] is not None]
-            planned['partial_planning_total_micros']=sum(known)
-            planned['total_estimate_complete']=len(known)==len(planned['category_estimates'])
+        voice=planned['category_estimates']['voice']
+        if voice['estimated_micros'] is None and result['voice_segment_count']:
+            voice.update(estimated_micros=result['voice_estimated_micros'],status='configured paid voice estimate')
+        known=[item['estimated_micros'] for item in planned['category_estimates'].values() if item['estimated_micros'] is not None]
+        planned['partial_planning_total_micros']=sum(known)
+        planned['total_estimate_complete']=len(known)==len(planned['category_estimates'])
         result.update(planned)
         result['note']='This is not a complete episode total unless all rates and quantities are supplied. Planning estimates exclude infrastructure and are not confirmed charges or spending limits.'
         return result
@@ -1486,8 +1489,6 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     settings, plan, estimate = estimate_for_chapter(db, chapter, preferences)
     try: voice_settings = configured_voice_settings(preferences['voice'], preferences['local_config'])
     except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
-    if voice_settings.provider == 'elevenlabs':
-        raise HTTPException(403, 'Paid voice jobs are not available yet; no provider request was made')
     for index, scene in enumerate(plan.scenes):
         incoming = plan.scenes[index - 1].overlap_to_next if index else 0
         if incoming and (scene.segments[0].start_offset or 0) < incoming:
@@ -1511,7 +1512,7 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         raise HTTPException(400, 'An image regeneration selection is outside the saved plan')
     if any(plan.scenes[index].parallax_mask_asset_id is not None for index in regenerated):
         raise HTTPException(400, 'Remove the parallax mask before regenerating its source illustration')
-    if settings.provider in ('openai', 'runpod') and regenerated:
+    if estimate['paid_required'] and regenerated:
         settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
     # Fresh variations have job-specific seeds and cannot be cached before the job exists.
     # For ordinary images, count only cache misses; the worker reserves each actual
@@ -1525,16 +1526,16 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     if image_count > data.max_images:
         raise HTTPException(400, f'Plan requires up to {image_count} uncached image attempts; the approved limit is {data.max_images}')
     budget = dollars_to_micros(data.max_cost)
-    if settings.provider in ('openai', 'runpod'):
+    if estimate['paid_required']:
         if not paid_generation_enabled():
-            raise HTTPException(403, 'Paid image generation is disabled; enable it explicitly in backend configuration')
+            raise HTTPException(403, 'Paid generation is disabled; enable it explicitly in backend configuration')
         if not data.paid_confirmed:
             raise HTTPException(400, 'Confirm paid generation and review the estimate before starting')
         if data.approved_estimate_token != estimate['estimate_token']:
             raise HTTPException(400, 'Review and approve the current cost estimate before starting paid generation')
-        if budget < estimate['estimated_max_micros']:
+        if budget < estimate['estimated_paid_total_micros']:
             raise HTTPException(400, 'Episode limit is below the configured maximum estimate')
-        if estimate['monthly_reserved_micros'] + estimate['estimated_max_micros'] > estimate['monthly_limit_micros']:
+        if estimate['monthly_reserved_micros'] + estimate['estimated_paid_total_micros'] > estimate['monthly_limit_micros']:
             raise HTTPException(400, 'Configured monthly reservation limit is too low for this estimate')
     elif budget != 0:
         raise HTTPException(400, 'Paid budgets are only supported when a paid provider is configured')
@@ -1599,8 +1600,6 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         provider_configs = {voice_settings.provider: voice_settings.model_dump(mode='json')}
         for c in characters:
             if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
-            if c.voice_provider == 'elevenlabs':
-                raise HTTPException(403, 'Paid voice jobs are not available yet; no provider request was made')
             if c.voice_provider not in provider_configs:
                 provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')
             overrides[c.name] = provider_configs[c.voice_provider]
@@ -1618,7 +1617,7 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
               image_assets_snapshot=json.dumps(image_assets_snapshot), image_hashes_snapshot=json.dumps(image_hashes_snapshot), audio_hashes_snapshot=json.dumps(audio_hashes_snapshot),
               reference_snapshot=json.dumps(references),
               resolution=data.resolution, render_quality=data.render_quality, video_encoder=data.video_encoder, embed_subtitles=data.embed_subtitles, normalize_audio=data.normalize_audio, aspect_ratio=data.aspect_ratio, music_path=novel.music_path, music_source=plan.music_source, music_volume=data.music_volume, ducking_ratio=data.ducking_ratio, narrator_volume=data.narrator_volume,
-              max_cost_micros=budget, monthly_limit_micros=estimate['monthly_limit_micros'] or 0, estimate_micros=estimate['estimated_max_micros'])
+              max_cost_micros=budget, monthly_limit_micros=estimate['monthly_limit_micros'] or 0, estimate_micros=estimate['estimated_paid_total_micros'])
     chapter.status='scheduled' if scheduled_at else 'queued'; db.add(job)
     if references:
         db.flush()
@@ -1661,6 +1660,8 @@ def start_batch(novel_id: int, data: BatchJobCreate):
             for chapter_id in data.chapter_ids:
                 chapter = require(db, Chapter, chapter_id)
                 if chapter.novel_id != novel_id: raise HTTPException(404, 'Chapter not found in this novel')
+                if estimate_for_chapter(db, chapter, preferences)[2]['paid_required']:
+                    raise HTTPException(403, 'Batch paid generation is unavailable; approve each episode separately')
                 pending.append(prepare_job(db, chapter, data, preferences))
             db.commit()
         except IntegrityError as exc:

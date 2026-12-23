@@ -55,6 +55,9 @@ _active_lease: ContextVar[str | None] = ContextVar('active_lease', default=None)
 INPUT_COPY_MARKER = '.novelstudio-input-copy-v1'
 ATTEMPT_MARKER = '.novelstudio-render-attempt-v1'
 
+class PaidVoiceSubmissionUncertain(RuntimeError):
+    pass
+
 
 def cleanup_render_attempt(root, job_id, owner):
     """Remove only a marked directory belonging to one worker attempt."""
@@ -121,7 +124,7 @@ def provider_failure_boundary(category: str):
     """Do not persist arbitrary external service payloads in job history."""
     try:
         yield
-    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged):
+    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain):
         raise
     except Exception as exc:
         logging.warning('%s provider failed: %s', category, type(exc).__name__)
@@ -197,7 +200,7 @@ def reserve_paid_voice(job_id, item_key, request_hash, settings, text, approval,
         item_key=item_key, request_hash=request_hash, estimate_micros=amount,
         reserve_micros=amount, approved_estimate_token=approval)
     if not created:
-        raise RuntimeError('The previous paid voice submission may have been billed; automatic resubmission is disabled')
+        raise PaidVoiceSubmissionUncertain('The previous paid voice submission may have been billed; automatic resubmission is disabled')
     attempt_ids.append(attempt)
     return True
 
@@ -221,8 +224,9 @@ def produce_with_inputs(job_id, input_dir):
         voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
         voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
         approved_estimate_token = job.approved_estimate_token
-        if voice_settings.provider == 'elevenlabs' or any(item.provider == 'elevenlabs' for item in voice_overrides.values()):
-            raise RuntimeError('Paid voice jobs are not available yet; no provider request was made')
+        if any(voice_overrides.get(segment.speaker, voice_settings).provider == 'elevenlabs'
+               for scene in plan.scenes for segment in scene.segments) and not paid_generation_enabled():
+            raise RuntimeError('Paid speech generation is disabled; no provider request was made')
         # Existing jobs created before this migration remain on the original mock provider.
         settings = ImageSettings.model_validate_json(job.image_config) if job.image_config else ImageSettings()
         dimensions = {'preview': (640, 360), '720p': (1280, 720), '1080p': (1920, 1080), '4k': (3840, 2160)}
