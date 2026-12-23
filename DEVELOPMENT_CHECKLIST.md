@@ -26,7 +26,10 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   (https://developers.openai.com/api/docs/guides/text-to-speech).
   ElevenLabs now has an internal, offline-tested transport and cost quote, but
   remains unavailable until paid-job accounting and explicit preview approval
-  are connected; no real provider interoperability has been verified. Local voice
+  are connected; no real provider interoperability has been verified. The
+  estimate binds saved speaker voices and rates, and the worker has a guarded
+  per-segment reservation path. The worker and API still reject paid voice jobs;
+  wire job consent, UI and end-to-end simulated recovery before enabling them. Local voice
   previews now allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
@@ -49,10 +52,11 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
-Next: extend Phase A beyond the six-case offline attribution corpus and address
-observed Director defects; then implement remote provider and practical budget
-controls without calling live endpoints. Existing historical roadmap estimates
-and strict-cap requirements are superseded by the user's latest directive.
+Next: finish connecting paid voice job consent and configuration, test worker
+reservation and uncertain-response recovery with simulated transport, and add
+an explicit approval flow for previews. Keep paid voice unavailable until those
+paths are verified. Continue other unfinished phases without live calls or media
+rendering. Historical strict-cap requirements are superseded by the user's latest directive.
 
 Latest integration checks: 613 backend tests passed, 31 skipped; 75 frontend
 tests and the frontend production build passed. Docker Compose configuration

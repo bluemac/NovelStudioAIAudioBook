@@ -33,6 +33,8 @@ from .single_worker import exclusive_worker
 from .locks import cache_lock
 from .provider_limits import provider_slot
 from ..services.costing.budget import reserve_image_attempt, reserve_openai_image_attempt, record_provider_usage, paid_generation_enabled, reserve_or_resume_runpod, record_runpod_submission
+from ..services.costing.attempts import begin_attempt, mark_uncertain, record_response
+from ..providers.elevenlabs_voice import ElevenLabsSettings
 from ..services.animation import overlapping_scenes_graph, visual_cuts_graph, camera_filter, transition_filter, visual_crossfade_graph, masked_parallax_graph, validate_parallax_dimensions
 from ..services.sound_synthesis import synthesize_sound
 from ..services.image_integrity import verify_image_hashes
@@ -184,6 +186,21 @@ def checkpoint(job_id, stage, progress):
             job=db.get(Job,job_id)
             raise InterruptedError('Cancelled by user' if not job or job.cancel_requested else 'Worker lease lost')
         db.commit()
+
+def reserve_paid_voice(job_id, item_key, request_hash, settings, text, approval, attempt_ids):
+    """Reserve before dispatch; a previous attempt is never a retry permit."""
+    pricing = ElevenLabsSettings(model=settings.elevenlabs_model,
+        voice_map=settings.elevenlabs_voice_map,
+        micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+    amount = pricing.estimate_segment_micros(text)
+    attempt, created = begin_attempt(job_id, provider='elevenlabs', category='voice',
+        item_key=item_key, request_hash=request_hash, estimate_micros=amount,
+        reserve_micros=amount, approved_estimate_token=approval)
+    if not created:
+        raise RuntimeError('The previous paid voice submission may have been billed; automatic resubmission is disabled')
+    attempt_ids.append(attempt)
+    return True
+
 def produce(job_id):
     # Copies are scoped to this attempt and removed even if generation fails.
     # A process crash can leave a directory behind for storage cleanup.
@@ -203,6 +220,7 @@ def produce_with_inputs(job_id, input_dir):
         voice_rates = json.loads(job.voice_rates_snapshot) if job.voice_rates_snapshot else {}
         voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
         voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
+        approved_estimate_token = job.approved_estimate_token
         if voice_settings.provider == 'elevenlabs' or any(item.provider == 'elevenlabs' for item in voice_overrides.values()):
             raise RuntimeError('Paid voice jobs are not available yet; no provider request was made')
         # Existing jobs created before this migration remain on the original mock provider.
@@ -348,6 +366,10 @@ def produce_with_inputs(job_id, input_dir):
                     if segment_settings.provider=='local_http' and (pending_voice.exists() or pending_voice.is_symlink()):
                         raise RuntimeError('The previous voice submission may still have run. Check the local voice service, then select this segment for regeneration in a new episode job if needed.')
                     tmp = folder / (key + '.tmp.wav')
+                    paid_attempt = []
+                    def authorize_voice():
+                        return reserve_paid_voice(job_id, f'{si}:{segment_index}', key, segment_settings,
+                                                  segment.text, approved_estimate_token, paid_attempt)
                     try:
                         with provider_slot('voice', lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
                             if segment_settings.provider=='local_http':
@@ -355,9 +377,17 @@ def produce_with_inputs(job_id, input_dir):
                                 with pending_voice.open('x',encoding='utf-8') as marker:
                                     marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
                             with provider_failure_boundary('voice'):
-                                provider = voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper' else voice_provider(segment_settings)
+                                provider = (voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper'
+                                    else voice_provider(segment_settings, authorize_paid=authorize_voice) if segment_settings.provider == 'elevenlabs'
+                                    else voice_provider(segment_settings))
                                 provider.synthesize(segment.text, voice, tmp, segment.emotion, speed, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))))
+                        if paid_attempt: record_response(paid_attempt[0])
                         tmp.replace(wav)
+                    except Exception as exc:
+                        if paid_attempt:
+                            try: mark_uncertain(paid_attempt[0], cancelled=isinstance(exc, InterruptedError))
+                            except Exception: logging.exception('Could not mark paid voice attempt uncertain')
+                        raise
                     finally: tmp.unlink(missing_ok=True)
                 try: ensure_audio_cache_integrity(wav, check_asset_cancel)
                 except ValueError as exc: raise RuntimeError(str(exc)) from exc

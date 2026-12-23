@@ -7,6 +7,26 @@ import pytest
 from backend.providers.elevenlabs_voice import ElevenLabsVoiceProvider
 
 
+def test_worker_voice_reservation_never_reauthorizes_existing_attempt(monkeypatch):
+    from backend.jobs import worker
+    from backend.providers import media
+    from backend.providers.voice import VoiceSettings
+    settings = VoiceSettings(provider='elevenlabs', elevenlabs_model='eleven_multilingual_v2',
+        elevenlabs_voice_map={name:f'voice-{i}' for i,name in enumerate(media.VOICES)},
+        elevenlabs_micros_per_1000_characters=200000)
+    calls=[]
+    def reserve(job_id, **kwargs):
+        calls.append((job_id, kwargs))
+        return 42, len(calls)==1
+    monkeypatch.setattr(worker, 'begin_attempt', reserve)
+    attempts=[]
+    assert worker.reserve_paid_voice(1,'0:0','a'*64,settings,'Hello','b'*64,attempts)
+    assert attempts==[42] and calls[0][1]['reserve_micros']==1000
+    with pytest.raises(RuntimeError,match='automatic resubmission is disabled'):
+        worker.reserve_paid_voice(1,'0:0','a'*64,settings,'Hello','b'*64,attempts)
+    assert attempts==[42]
+
+
 def test_elevenlabs_contract_uses_authorized_voice_without_speaking_emotion(monkeypatch, tmp_path):
     from backend.providers import elevenlabs_voice as module
     original = httpx.Client; requests=[]; reservations=[]
@@ -94,6 +114,15 @@ def test_configured_paid_voice_remains_blocked_until_job_and_preview_accounting_
     chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
     assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code==200
     character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    estimate=client.get(f"/api/chapters/{chapter['id']}/estimate").json()
+    assert estimate['paid_required'] and estimate['voice_estimated_micros']>0
+    assert estimate['estimated_paid_total_micros']==estimate['voice_estimated_micros']
+    from backend.database.db import Session
+    from backend.models import Character
+    with Session() as db:
+        db.get(Character,character['id']).voice_id='en-uk-rp';db.commit()
+    changed=client.get(f"/api/chapters/{chapter['id']}/estimate").json()
+    assert changed['estimate_token']!=estimate['estimate_token']
     assert client.get(f"/api/characters/{character['id']}/voice-preview").status_code==403
     assert client.post(f"/api/chapters/{chapter['id']}/jobs",json={}).status_code==403
 
@@ -116,3 +145,29 @@ def test_voice_quote_covers_paid_segments_and_speaker_overrides(monkeypatch):
     assert paid_voice_quote(plan,{}, {},local,{}) == {'segments':[],'estimated_micros':0}
     with pytest.raises(ValueError,match='speed'):
         paid_voice_quote(plan,{'Mira':'en-sc'},{'Mira':1.5},local,{'Mira':paid})
+
+
+def test_chapter_voice_quote_binds_saved_voice_choices_and_speeds(client, monkeypatch):
+    import json
+    from backend.database.db import Session
+    from backend.models import Chapter, Character
+    from backend.providers import media
+    from backend.schemas import Plan
+    from backend.services.costing.voice import paid_voice_quote_for_chapter
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    monkeypatch.setenv('ELEVENLABS_MODEL','eleven_multilingual_v2')
+    monkeypatch.setenv('ELEVENLABS_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('ELEVENLABS_VOICE_MAP',json.dumps({name:f'fixture-{index}' for index,name in enumerate(media.VOICES)}))
+    novel=client.post('/api/novels',json={'title':'Paid voice quote'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
+    plan=Plan.model_validate(client.post(f"/api/chapters/{chapter['id']}/analyze").json())
+    with Session() as db:
+        record=db.get(Chapter,chapter['id']); character=db.query(Character).filter_by(novel_id=novel['id']).one()
+        character.voice_provider='elevenlabs';character.speaking_rate=1.0;db.commit()
+        quote,binding=paid_voice_quote_for_chapter(db,record,plan,{'voice':'system','local_config':{}})
+        assert len(quote['segments'])==1 and quote['estimated_micros']>0
+        assert binding['voices']['Mira']==character.voice_id and binding['rates']['Mira']==1.0
+        assert 'ELEVENLABS_API_KEY' not in json.dumps(binding)
+        character.speaking_rate=1.3;db.commit()
+        with pytest.raises(ValueError,match='speed'):
+            paid_voice_quote_for_chapter(db,record,plan,{'voice':'system','local_config':{}})

@@ -58,6 +58,7 @@ from ..providers.video.local_http import configured_local_video
 from ..providers.video.lip_sync import configured_lip_sync
 from ..services.imports import read_chapter, read_epub_preview, read_text_preview, read_pdf_preview
 from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
+from ..services.costing.voice import paid_voice_quote_for_chapter
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
@@ -1311,11 +1312,15 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
             raise ValueError('A regenerated scene is not in the saved plan')
         count = generation_image_count(plan, regenerated)
         total = count * settings.price_micros
-        month_limit = configured_monthly_limit() if settings.provider in ('openai', 'runpod') else None
+        voice_quote, voice_binding = paid_voice_quote_for_chapter(db, chapter, plan, preferences)
+        paid_required = settings.provider in ('openai', 'runpod') or bool(voice_quote['segments'])
+        month_limit = configured_monthly_limit() if paid_required else None
     except ValueError as exc:
-        raise HTTPException(400, 'Invalid image configuration or production plan; check the provider settings and saved plan.') from exc
+        raise HTTPException(400, 'Invalid image or voice configuration or production plan; check provider settings and saved voice speeds.') from exc
     require_manageable_plan(plan)
     digest = hashlib.sha256((str(chapter.id) + ':' + plan.model_dump_json() + ':' + settings.model_dump_json() + ':' + str(month_limit)).encode()).hexdigest()
+    if voice_binding is not None:
+        digest = hashlib.sha256((digest + ':voice:' + json.dumps(voice_binding, sort_keys=True, ensure_ascii=True, separators=(',', ':'))).encode()).hexdigest()
     if regenerated:
         digest = hashlib.sha256((digest + ':regenerate:' + ','.join(map(str, sorted(regenerated)))).encode()).hexdigest()
     # Prior unresolved paid exposure remains relevant even while the selected
@@ -1323,6 +1328,8 @@ def estimate_for_chapter(db, chapter, preferences=None, regenerated=None):
     current = monthly_reserved(db)
     return settings, plan, {'provider':settings.provider, 'plan_revision':chapter.plan_revision, 'image_count':count, 'image_unit_micros':settings.price_micros,
         'estimated_max_micros':total, 'monthly_limit_micros':month_limit, 'monthly_reserved_micros':current,
+        'paid_required':paid_required, 'voice_estimated_micros':voice_quote['estimated_micros'],
+        'voice_segment_count':len(voice_quote['segments']), 'estimated_paid_total_micros':total + voice_quote['estimated_micros'],
         'category_estimates': {
             'language_model': {'estimated_micros': None, 'status': 'not estimated'},
             'voice': {'estimated_micros': None, 'status': 'not estimated'},
