@@ -342,6 +342,12 @@ together while the application is stopped, and restore both together before
 starting a new worker. SQLite data in a Docker named volume requires a volume
 backup; the project source directory alone does not contain that data.
 
+In Settings, **Check referenced files** checks up to 5,000 database references to
+image assets, sound assets, novel music, and completed jobs’ primary output files.
+It reports up to 100 missing or unsafe paths without opening media. This is a
+presence check, not an integrity, completeness, or playback test; other job
+artifacts and references beyond the limit are not checked.
+
 For a native installation using `storage/novelstudio.db`, an offline archive tool
 can snapshot the database and storage files into an unencrypted ZIP. Stop the API,
 worker, and any other process writing the storage directory first. The tool takes

@@ -1722,6 +1722,12 @@ def retry(job_id: int, data: RetryRequest | None = None, idempotency_key: UUID |
 @app.get('/api/storage')
 def storage_usage(): return measure_storage(ROOT)
 
+@app.get('/api/storage/presence')
+def storage_presence():
+    from ..services.storage_presence import inspect_references
+    with Session() as db:
+        return inspect_references(db, ROOT)
+
 @app.delete('/api/jobs/{job_id}/output')
 def archive_job_output(job_id: int):
     with Session() as db:

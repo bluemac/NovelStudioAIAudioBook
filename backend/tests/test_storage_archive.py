@@ -323,3 +323,69 @@ def test_restore_marks_an_unrelated_sqlite_database_incomplete(tmp_path):
     with pytest.raises(ValueError, match='expected NovelStudio tables'):
         restore_backup(archive, destination)
     assert (destination / '.novelstudio-restore-incomplete').is_file()
+
+
+def test_restored_synthetic_project_remains_readable_through_application_models(tmp_path):
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session as OrmSession
+    from backend.database.db import Base
+    from backend.models import Novel, Chapter, StoryFact, ImageAsset
+    from backend.agents.director.director import analyze
+    from backend.schemas import Plan
+
+    source = tmp_path / 'source'; source.mkdir()
+    engine = create_engine(f'sqlite:///{source / "novelstudio.db"}')
+    Base.metadata.create_all(engine)
+    with OrmSession(engine) as db:
+        novel = Novel(title='Synthetic Lantern'); db.add(novel); db.flush()
+        plan = analyze(1, 'Mira found a lantern.', 'fantasy')
+        chapter = Chapter(novel_id=novel.id, number=1, title='Opening', text='Mira found a lantern.',
+                          plan=plan.model_dump_json(), plan_revision=1, status='review')
+        fact = StoryFact(novel_id=novel.id, category='object', subject='Lantern',
+                         content='A silver lantern', start_chapter=1)
+        asset = ImageAsset(novel_id=novel.id, name='Synthetic asset', path='novels/1/images/asset.bin')
+        db.add_all([chapter, fact, asset]); db.commit()
+    engine.dispose()
+    asset_path = source / 'novels' / '1' / 'images' / 'asset.bin'
+    asset_path.parent.mkdir(parents=True); asset_path.write_bytes(b'synthetic fixture, not an image')
+    archive = tmp_path / 'backup.zip'; destination = tmp_path / 'restored'
+    create_backup(source, archive); restore_backup(archive, destination)
+    restored_engine = create_engine(f'sqlite:///{destination / "novelstudio.db"}')
+    try:
+        with OrmSession(restored_engine) as db:
+            assert db.scalar(select(Novel)).title == 'Synthetic Lantern'
+            chapter = db.scalar(select(Chapter)); assert chapter.text == 'Mira found a lantern.'
+            assert Plan.model_validate_json(chapter.plan).scenes[0].chapter_id == chapter.id
+            assert db.scalar(select(StoryFact)).content == 'A silver lantern'
+            restored_asset = db.scalar(select(ImageAsset))
+            assert (destination / restored_asset.path).read_bytes() == b'synthetic fixture, not an image'
+    finally:
+        restored_engine.dispose()
+
+
+def test_restored_legacy_database_upgrades_without_changing_source(tmp_path):
+    import os
+    import subprocess
+    import sys
+    root = __import__('pathlib').Path(__file__).resolve().parents[2]
+    source = tmp_path / 'source'; source.mkdir()
+    source_db = source / 'novelstudio.db'
+    env = {**os.environ, 'NOVELSTUDIO_STORAGE': str(source), 'DATABASE_URL': f'sqlite:///{source_db}'}
+    command = [sys.executable, '-m', 'alembic', '-c', 'backend/alembic.ini']
+    subprocess.run(command + ['upgrade', '0001'], cwd=root, env=env, check=True, capture_output=True, text=True)
+    with sqlite3.connect(source_db) as db:
+        db.execute("INSERT INTO novels VALUES (1, 'Synthetic legacy', 'fantasy', '2024-01-01')")
+        db.execute("INSERT INTO chapters VALUES (1, 1, 1, 'First', 'Preserved text', NULL, 'imported')")
+    db.close()
+    (source / 'asset.txt').write_text('synthetic asset')
+    archive = tmp_path / 'backup.zip'; restored = tmp_path / 'restored'
+    create_backup(source, archive); restore_backup(archive, restored)
+    restored_db = restored / 'novelstudio.db'
+    restored_env = {**env, 'NOVELSTUDIO_STORAGE': str(restored), 'DATABASE_URL': f'sqlite:///{restored_db}'}
+    subprocess.run(command + ['upgrade', 'head'], cwd=root, env=restored_env, check=True, capture_output=True, text=True)
+    with sqlite3.connect(restored_db) as db:
+        assert db.execute('SELECT text FROM chapters WHERE id=1').fetchone() == ('Preserved text',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0069',)
+    with sqlite3.connect(source_db) as db:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0001',)
+    assert (restored / 'asset.txt').read_text() == 'synthetic asset'

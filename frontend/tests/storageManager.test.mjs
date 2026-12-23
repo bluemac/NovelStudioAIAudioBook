@@ -23,6 +23,12 @@ test('a malformed measurement preserves the last valid storage summary',async()=
   await tree.find(n=>n.type==='button').props.onClick();tree=walk(render(Storage,{}));
   assert.ok(tree.some(n=>n.type==='span'&&n.props.children==='episodes'));
   assert.ok(tree.some(n=>n.props.role==='alert'&&String(n.props.children).includes('out of date')));
+  let presenceResponse={checked:2,unavailable:1,issues:[{kind:'image',id:1,label:'Missing artwork'}],truncated:false,issues_truncated:false,note:'Presence only'};
+  globalThis.fetch=async url=>({ok:true,status:200,json:async()=>url.endsWith('/presence')?presenceResponse:response});
+  tree=walk(render(Storage,{}));await tree.find(n=>n.type==='button'&&n.props.children==='Check referenced files').props.onClick();
+  tree=walk(render(Storage,{}));assert.ok(tree.some(n=>n.type==='li'&&n.props.children.includes('Missing artwork')));
+  presenceResponse={checked:'broken'};await tree.find(n=>n.type==='button'&&n.props.children==='Check referenced files').props.onClick();
+  tree=walk(render(Storage,{}));assert.ok(tree.some(n=>n.type==='li'&&n.props.children.includes('Missing artwork')));assert.ok(tree.some(n=>n.props.role==='alert'&&String(n.props.children).includes('referenced files')));
   reset();let resolveRead,calls=0;globalThis.fetch=()=>{calls++;return new Promise(resolve=>{resolveRead=resolve})};
   tree=walk(render(Storage,{}));const button=tree.find(n=>n.type==='button');const first=button.props.onClick();await button.props.onClick();
   assert.equal(calls,1);resolveRead({ok:true,status:200,json:async()=>({categories:{cache:{bytes:0,files:0,unreadable:0}},total_bytes:0,note:'Test'})});await first;

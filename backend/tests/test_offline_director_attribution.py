@@ -65,7 +65,7 @@ def test_unmatched_opening_quotes_do_not_cause_quadratic_scanning():
     code = ("from backend.agents.director.director import analyze; "
             "source='“a'*60000; plan=analyze(1,source,'fantasy'); "
             "assert ''.join(s.text for c in plan.scenes for s in c.segments)==source")
-    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=8)
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 

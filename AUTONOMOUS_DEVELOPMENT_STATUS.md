@@ -1623,3 +1623,18 @@ passed 589 tests with 31 skipped; the additional batch rollback test passed in a
 focused run. All 70 frontend tests and the production build passed. The manual
 was updated and inspected. Existing queued jobs are unchanged. No live provider,
 application browser acceptance, or audiovisual rendering was performed.
+
+Offline backup verification now includes a populated synthetic project read back
+through the application models and a restored 0001 database upgraded to the
+current migration without changing its source. All 41 archive tests pass. This
+is not a real-library, clean-host, or Docker-volume restore verification.
+
+Settings now offers a bounded, read-only check of database references to image,
+sound, novel music and completed-job primary output files. Missing, unsafe and
+inaccessible paths are reported; media content and other job artifacts are not
+verified. The full offline backend suite passed 595 tests with 31 skipped, all
+72 frontend tests passed, and the production frontend build succeeded. The
+manual was regenerated and its 20 pages visually inspected. No live provider,
+application browser acceptance, or audiovisual rendering was performed. Real
+media, provider interoperability, paid-budget guarantees, clean-host recovery
+and the other roadmap acceptance criteria remain open.

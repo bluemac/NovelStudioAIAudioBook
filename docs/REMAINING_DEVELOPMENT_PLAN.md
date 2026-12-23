@@ -51,3 +51,8 @@ and has only synthetic local tests. These changes advance R03, R04, R12 and R17;
 none of those packages has met all of its stated acceptance criteria. In
 particular, browser acceptance, Docker volume restore and audiovisual output
 remain unverified under the current testing restrictions.
+
+A bounded Settings check now reports unavailable references to primary image,
+sound, music and completed-episode files without opening them. It does not
+validate contents, check every artifact or replace the required clean-host
+restore and real-media verification.
