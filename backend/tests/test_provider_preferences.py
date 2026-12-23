@@ -27,7 +27,7 @@ def test_preferences_apply_to_future_jobs_without_exposing_credentials(client,mo
             assert ImageSettings.model_validate_json(db.get(Job,first.json()['id']).image_config).provider=='mock'
             assert ImageSettings.model_validate_json(db.get(Job,second.json()['id']).image_config).provider=='comfyui'
         assert 'private-test-key' not in change.text+client.get(endpoint).text+client.get('/api/health').text
-        assert client.put(endpoint,json={'image':'openai'}).status_code==422
+        assert client.put(endpoint,json={'image':'openai'}).status_code==400
         assert client.post(f"/api/jobs/{second.json()['id']}/cancel").status_code==200
     finally:
         assert client.put(endpoint,json={'director':None,'voice':None,'image':None}).status_code==200

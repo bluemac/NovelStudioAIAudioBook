@@ -51,7 +51,7 @@ def test_runpod_contract_and_valid_image(monkeypatch, tmp_path):
 
 def test_runpod_fail_closed_without_budget_guarantee(monkeypatch, tmp_path):
     monkeypatch.setenv('RUNPOD_API_KEY', 'test-key-never-real')
-    with pytest.raises(RuntimeError, match='strict provider invoice cap'):
+    with pytest.raises(RuntimeError, match='disabled'):
         RunpodImageProvider(config()).generate('A lantern', tmp_path/'image.png', lambda: None, on_submitted=lambda _: None)
 
 
@@ -99,7 +99,7 @@ def test_runpod_paid_jobs_rejected_before_enqueue(client, monkeypatch):
     assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code == 200
     response = client.post(f"/api/chapters/{chapter['id']}/jobs", json={'resolution':'preview', 'max_cost':'1'})
     assert response.status_code == 403
-    assert 'strict provider invoice cap' in response.text
+    assert 'disabled' in response.text
     assert client.get('/api/providers/status').json()['image']['status'] == 'disabled'
 
 

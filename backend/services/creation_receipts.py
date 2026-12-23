@@ -42,6 +42,12 @@ def receipt_resources(db, receipt):
         records=[db.get(RecurringSeries,item) for item in ids]
         if len(ids)!=1 or any(record is not None and record.template_job_id!=template_id for record in records):
             raise HTTPException(410,'Creation receipt is unavailable',headers={'Cache-Control':'no-store'})
+    elif receipt.scope.startswith('episode-job:'):
+        try: chapter_id=int(receipt.scope.rsplit(':',1)[1])
+        except (IndexError,ValueError): raise HTTPException(410,'Creation receipt is unavailable',headers={'Cache-Control':'no-store'})
+        records=[db.get(Job,item) for item in ids]
+        if len(ids)!=1 or any(record is not None and record.chapter_id!=chapter_id for record in records):
+            raise HTTPException(410,'Creation receipt is unavailable',headers={'Cache-Control':'no-store'})
     elif receipt.scope.startswith('episode-retry:'):
         try: job_id=int(receipt.scope.rsplit(':',1)[1])
         except (IndexError,ValueError): raise HTTPException(410,'Retry receipt is unavailable',headers={'Cache-Control':'no-store'})

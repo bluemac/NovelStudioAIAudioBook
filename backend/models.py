@@ -65,6 +65,7 @@ class Job(Base):
     __tablename__ = 'jobs'
     __table_args__ = (Index('uq_active_job_chapter', 'chapter_id', unique=True, sqlite_where=text("status IN ('queued', 'running')")), Index('ix_jobs_status_scheduled_at', 'status', 'scheduled_at'))
     id: Mapped[int] = mapped_column(primary_key=True)
+    creation_marker: Mapped[str | None] = mapped_column(String(36), nullable=True)
     retry_marker: Mapped[str | None] = mapped_column(String(36), nullable=True)
     chapter_id: Mapped[int] = mapped_column(ForeignKey('chapters.id'))
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

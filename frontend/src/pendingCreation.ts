@@ -21,7 +21,7 @@ export function readPendingCreations(storage:StorageLike):Record<string,PendingC
  const result:Record<string,PendingCreation>={};
  for(const [label,entry] of entries){
   const retry=/^reference-retry:([1-9][0-9]*):([1-9][0-9]*)$/.exec(label);
-  if(label.length>64||(!/^(novel|chapter:[1-9][0-9]*|reference:[1-9][0-9]*|recurring:[1-9][0-9]*|episode-retry:[1-9][0-9]*)$/.test(label)&&!retry)||!entry||typeof entry!=='object'||Array.isArray(entry))throw new Error('Saved creation recovery data is invalid');
+  if(label.length>64||(!/^(novel|chapter:[1-9][0-9]*|reference:[1-9][0-9]*|recurring:[1-9][0-9]*|episode-retry:[1-9][0-9]*|episode-job:[1-9][0-9]*)$/.test(label)&&!retry)||!entry||typeof entry!=='object'||Array.isArray(entry))throw new Error('Saved creation recovery data is invalid');
   if(label!=='novel'&&!retry&&!Number.isSafeInteger(Number(label.split(':')[1])))throw new Error('Saved creation recovery data is invalid');
   const item=entry as Record<string,unknown>;
   if(typeof item.token!=='string'||!UUID.test(item.token)||typeof item.scope!=='string'||
@@ -74,7 +74,7 @@ export async function inspectPendingCreation(
     receipt.resource_ids.length<1||receipt.resource_ids.length>20||
     !receipt.resource_ids.every(id=>Number.isSafeInteger(id)&&id>0)||
     new Set(receipt.resource_ids).size!==receipt.resource_ids.length||
-    ((pending.scope==='novel'||pending.scope.startsWith('reference-job:')||pending.scope.startsWith('reference-retry:')||pending.scope.startsWith('recurring:')||pending.scope.startsWith('episode-retry:'))&&receipt.resource_ids.length!==1))
+    ((pending.scope==='novel'||pending.scope.startsWith('reference-job:')||pending.scope.startsWith('reference-retry:')||pending.scope.startsWith('recurring:')||pending.scope.startsWith('episode-retry:')||pending.scope.startsWith('episode-job:'))&&receipt.resource_ids.length!==1))
   throw new Error('The creation receipt was invalid; keep the operation pending');
  return {pending,resourceIds:receipt.resource_ids as number[]};
 }

@@ -10,6 +10,7 @@ os.environ['IMAGE_PROVIDER'] = 'mock'
 os.environ['VOICE_PROVIDER'] = 'system'
 os.environ['VIDEO_PROVIDER'] = 'none'
 os.environ['LIP_SYNC_PROVIDER'] = 'none'
+os.environ.pop('NOVELSTUDIO_ENABLE_PAID_GENERATION', None)
 os.environ.pop('VOICE_LOCAL_URL', None)
 os.environ.pop('VOICE_LOCAL_MODEL_REVISION', None)
 os.environ.pop('VOICE_LOCAL_EMOTIONS', None)

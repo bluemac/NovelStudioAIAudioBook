@@ -204,7 +204,7 @@ class OpenAIImageProvider:
         # Enforce the safety gate at the adapter boundary as well as in the
         # worker, so another caller cannot accidentally bypass the budget policy.
         if not paid_generation_enabled():
-            raise RuntimeError('Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
+            raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
         if len(prompt) > 8000: raise ValueError('Image prompts are limited to 8000 characters for paid generation')
         check_cancel()
         # POST requests are not retried: an interrupted response can still be billed.

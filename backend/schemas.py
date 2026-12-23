@@ -25,7 +25,7 @@ class NovelCreate(BaseModel):
         return value
 
 class CreationAbandon(BaseModel):
-    scope: str = Field(max_length=64, pattern=r'^(novel|chapter:[1-9][0-9]*|chapter-batch:[1-9][0-9]*|reference-job:[1-9][0-9]*|reference-retry:[1-9][0-9]*|recurring:[1-9][0-9]*|episode-retry:[1-9][0-9]*)$')
+    scope: str = Field(max_length=64, pattern=r'^(novel|chapter:[1-9][0-9]*|chapter-batch:[1-9][0-9]*|reference-job:[1-9][0-9]*|reference-retry:[1-9][0-9]*|recurring:[1-9][0-9]*|episode-retry:[1-9][0-9]*|episode-job:[1-9][0-9]*)$')
 
 class CreationResolve(CreationAbandon):
     acknowledge_manual_review: Literal[True]
@@ -251,7 +251,7 @@ class ProviderPreferencesWrite(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
     director: Literal['mock', 'ollama', 'local_chat'] | None = None
     voice: Literal['system', 'local_http', 'piper'] | None = None
-    image: Literal['mock', 'comfyui'] | None = None
+    image: Literal['mock', 'comfyui', 'openai', 'runpod'] | None = None
     video: Literal['none', 'local_http', 'comfyui_svd'] | None = None
     lip_sync: Literal['none', 'local_http'] | None = None
     local_config: LocalProviderConfig = Field(default_factory=LocalProviderConfig)
@@ -358,6 +358,7 @@ class SpeechSelection(BaseModel):
     segment: int = Field(ge=0)
 
 class JobCreate(BaseModel):
+    paid_confirmed: bool = False
     scheduled_at: AwareDatetime | None = None
     approval_expires_at: AwareDatetime | None = None
     animation_mode: Literal['economy', 'cinematic', 'full'] = 'economy'

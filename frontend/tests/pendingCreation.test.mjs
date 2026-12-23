@@ -12,6 +12,9 @@ test('pending operation identities survive reload and reject conflicting replace
   const {readPendingCreations,beginPendingCreation,clearPendingCreation,inspectPendingCreation,cancelPendingCreation,resolveUnverifiedCreation,submitPersistedCreation}=createRequire(import.meta.url)(target);
   const map=new Map(),storage={getItem:key=>map.get(key)??null,setItem:(key,value)=>map.set(key,value)};
   const key='00000000-0000-4000-8000-000000000001',other='00000000-0000-4000-8000-000000000002';
+  beginPendingCreation(storage,'episode-job:12','episode-job:12','00000000-0000-4000-8000-000000000007');
+  assert.equal(readPendingCreations(storage)['episode-job:12'].scope,'episode-job:12');
+  clearPendingCreation(storage,'episode-job:12','00000000-0000-4000-8000-000000000007');
   beginPendingCreation(storage,'novel','novel',key);
   beginPendingCreation(storage,'chapter:7','chapter-batch:7',other);
   beginPendingCreation(storage,'reference:8','reference-job:8','00000000-0000-4000-8000-000000000005');

@@ -122,7 +122,7 @@ def require(db, cls, id):
 @app.get('/api/health')
 def health():
     with Session() as db: preferences = provider_selections(db)
-    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'video':'local FFmpeg', 'sound':'local procedural and uploaded audio'}}
+    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled', 'video':'local FFmpeg', 'sound':'local procedural and uploaded audio'}}
 @app.get('/api/providers/status')
 def check_provider_status():
     with Session() as db: preferences = provider_selections(db)
@@ -169,7 +169,7 @@ def image_capabilities():
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
-            'image_details':{'seed_supported':provider in ('comfyui', 'runpod'), 'paid_generation':'disabled'},
+            'image_details':{'seed_supported':provider in ('comfyui', 'runpod'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled'},
             'reference_conditioning':{'supported':provider == 'comfyui',
                 'workflow':'comfyui-img2img-v1' if provider == 'comfyui' else None,
                 'verification':'simulated-only' if provider == 'comfyui' else 'unavailable'},
@@ -1386,10 +1386,11 @@ def usage():
 
 @app.get('/api/cost-capabilities')
 def cost_capabilities():
-    """Static capability statement; never treats credentials as cap evidence."""
-    return {'paid_enabled':False, 'providers':[
-        {'id':'openai','status':'blocked','reason':'Published spend-limit enforcement can lag; a strict invoice ceiling is not demonstrated.', 'source':'https://developers.openai.com/api/docs/guides/spend-limits'},
-        {'id':'runpod','status':'blocked','reason':'Hourly account controls and worker/storage billing do not demonstrate a strict per-episode invoice ceiling.', 'source':'https://docs.runpod.io/serverless/pricing'}],
+    """Report opt-in without representing estimates as invoice guarantees."""
+    enabled = paid_generation_enabled()
+    return {'paid_enabled':enabled, 'providers':[
+        {'id':'openai','status':'opted in' if enabled else 'disabled','reason':'Provider spend-limit enforcement can lag; invoices may exceed estimates.', 'source':'https://developers.openai.com/api/docs/guides/spend-limits'},
+        {'id':'runpod','status':'opted in' if enabled else 'disabled','reason':'Startup, idle time and storage may be billed outside episode estimates.', 'source':'https://docs.runpod.io/serverless/pricing'}],
         'confirmed_costs':'Only trusted provider receipts or invoices can confirm a charge; estimates and reservations are not confirmed costs.'}
 
 @app.get('/api/pricing/planning-rates')
@@ -1491,7 +1492,9 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     budget = dollars_to_micros(data.max_cost)
     if settings.provider in ('openai', 'runpod'):
         if not paid_generation_enabled():
-            raise HTTPException(403, 'Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
+            raise HTTPException(403, 'Paid image generation is disabled; enable it explicitly in backend configuration')
+        if not data.paid_confirmed:
+            raise HTTPException(400, 'Confirm paid generation and review the estimate before starting')
         if data.approved_estimate_token != estimate['estimate_token']:
             raise HTTPException(400, 'Review and approve the current cost estimate before starting paid generation')
         if budget < estimate['estimated_max_micros']:
@@ -1591,10 +1594,18 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     return job
 
 @app.post('/api/chapters/{chapter_id}/jobs', status_code=202)
-def start_job(chapter_id: int, data: JobCreate):
+def start_job(chapter_id: int, data: JobCreate, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
     with Session() as db:
+        scope = f'episode-job:{chapter_id}'
+        payload = data.model_dump(mode='json')
+        receipt = begin_creation(db, idempotency_key, scope, payload)
+        if receipt: return obj(receipt_resources(db, receipt)[0])
         job = prepare_job(db, require(db, Chapter, chapter_id), data)
-        try: db.commit()
+        if data.paid_confirmed and idempotency_key is None:
+            raise HTTPException(400, 'Paid jobs require a recovery key; reload the studio and try again')
+        job.creation_marker = str(idempotency_key) if idempotency_key else None
+        try:
+            db.flush(); save_receipt(db, idempotency_key, scope, payload, [job.id]); db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'A job is already active for this chapter') from exc
         return obj(job)

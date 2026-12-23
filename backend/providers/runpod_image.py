@@ -1,4 +1,4 @@
-"""Runpod queue-based ComfyUI adapter; paid requests remain fail-closed."""
+"""Runpod queue-based ComfyUI adapter with explicit paid-generation opt-in."""
 from __future__ import annotations
 
 import base64
@@ -26,7 +26,7 @@ JOB_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 class RunpodImageProvider:
     """Submit a fixed ComfyUI workflow without retrying billable submissions.
 
-    This adapter is deliberately disabled until strict invoice caps are verified.
+    This adapter is disabled by default. Provider invoices may exceed estimates.
     It never includes the credential in persisted image settings or job snapshots.
     """
     def __init__(self, settings: ImageSettings, timeout: float = 300):
@@ -60,7 +60,7 @@ class RunpodImageProvider:
 
     def generate(self, prompt: str, output: Path, check_cancel: Callable[[], None], *, remote_id: str | None = None, on_submitted: Callable[[str], None] | None = None) -> None:
         if not paid_generation_enabled():
-            raise RuntimeError('Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
+            raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
         if not 0 < len(prompt.strip()) <= 8000: raise ValueError('Image prompts must contain 1 to 8000 characters')
         key = os.environ.get('RUNPOD_API_KEY', '')
         if not key: raise RuntimeError('RUNPOD_API_KEY is not configured on the worker')

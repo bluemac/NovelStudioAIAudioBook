@@ -233,7 +233,7 @@ def produce_with_inputs(job_id, input_dir):
         if any(index < 0 or index >= len(plan.scenes) for index in regenerated):
             raise RuntimeError('An image regeneration selection is outside the saved plan')
     if settings.provider in ('openai', 'runpod') and not paid_generation_enabled():
-        raise RuntimeError('Paid image generation is disabled because a strict provider invoice cap cannot be guaranteed')
+        raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
     last_asset_check = 0.0
     def check_asset_cancel():
         nonlocal last_asset_check

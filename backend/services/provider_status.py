@@ -9,6 +9,7 @@ from ..providers.director import configured_director, OllamaDirector, LocalChatD
 from ..providers.image import configured_image_settings
 from ..providers.voice import configured_voice_settings
 from ..providers.http_safety import bounded_json_request
+from .costing.budget import paid_generation_enabled
 
 
 def result(status: str, detail: str) -> dict[str, str]:
@@ -43,7 +44,16 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
         checks['director'] = result('invalid configuration', 'Check the Director provider, local URL, model, and timeout in backend settings.')
 
     if (preferences.get('image') or os.environ.get('IMAGE_PROVIDER', 'mock')).lower() in ('openai', 'runpod'):
-        checks['image'] = result('disabled', 'Paid image generation is disabled; strict provider billing limits cannot be guaranteed.')
+        if not paid_generation_enabled():
+            checks['image'] = result('disabled', 'Paid image generation is disabled; opt in explicitly in backend configuration.')
+        else:
+            try:
+                settings = configured_image_settings(preferences.get('image'), preferences.get('local_config'))
+                key = 'RUNPOD_API_KEY' if settings.provider == 'runpod' else 'OPENAI_API_KEY'
+                checks['image'] = result('configured' if os.environ.get(key) else 'invalid configuration',
+                    'Paid provider configured; connectivity and actual charges are unverified.' if os.environ.get(key) else 'Set the provider credential in backend configuration.')
+            except (ValueError, TypeError):
+                checks['image'] = result('invalid configuration', 'Check the paid image model, endpoint, pricing, and monthly budget in backend configuration.')
     else:
         try:
             settings = configured_image_settings(preferences.get('image'), preferences.get('local_config'))

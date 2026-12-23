@@ -186,7 +186,7 @@ def test_usage_api_distinguishes_unknown_and_confirmed_without_exposing_receipts
     assert after['confirmed_actual_micros'] is None
     assert 'remote-private' not in response.text and 'receipt-private' not in response.text and TOKEN not in response.text
     capability=client.get('/api/cost-capabilities').json()
-    assert capability['paid_enabled'] is False and all(p['status']=='blocked' for p in capability['providers'])
+    assert capability['paid_enabled'] is False and all(p['status']=='disabled' for p in capability['providers'])
     with Session() as db:
         record=db.get(Job,job['id']);record.status='cancelled';db.commit()
 

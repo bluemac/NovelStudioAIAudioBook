@@ -13,9 +13,9 @@ MICROS = Decimal('1000000')
 MAX_MICROS = 1_000_000_000_000
 
 def paid_generation_enabled() -> bool:
-    # Provider spending-limit enforcement is delayed and dollar charges cannot
-    # be guaranteed from token estimates. Fail closed under the strict budget requirement.
-    return False
+    # Explicit backend-only opt-in; estimates cannot guarantee provider invoices.
+    import os
+    return os.environ.get('NOVELSTUDIO_ENABLE_PAID_GENERATION', '').strip().lower() == 'true'
 
 def dollars_to_micros(value) -> int:
     try:

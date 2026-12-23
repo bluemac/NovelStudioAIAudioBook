@@ -19,8 +19,11 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] D: Complete media pipeline and usable scene/timeline, subtitle and export
   controls. Real rendering and playback acceptance are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
-  Existing strict invoice-cap policy in the code predates the user's revised
-  requirement; replace only with explicit opt-in and safe request accounting.
+  Paid image jobs now require a default-off backend opt-in, current estimate and
+  per-job confirmation. Keyed episode creation and browser recovery prevent
+  resubmission of an uncertain paid request in the same browser. Reservation
+  limits do not guarantee invoices; paid image adapters remain live-unverified.
+  Other paid categories, cross-tab recovery, and broader recovery remain incomplete.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
@@ -28,3 +31,9 @@ Next: extend Phase A beyond the six-case offline attribution corpus and address
 observed Director defects; then implement remote provider and practical budget
 controls without calling live endpoints. Existing historical roadmap estimates
 and strict-cap requirements are superseded by the user's latest directive.
+
+Latest integration checks: 56 focused backend tests passed with 3 skipped;
+60 additional recovery, recurring, planning and corpus tests passed; two legacy
+upgrade/restore tests passed; six focused frontend tests and the frontend build
+passed. Docker Compose configuration could not be checked because the `docker`
+command is not installed in this shell. No live provider or media render was run.

@@ -8,7 +8,7 @@ type Preferences=Record<Category,string|null>&{revision:number;local_config:Reco
 const options:Record<Category,[string,string][]>= {
  director:[['mock','Offline Director'],['ollama','Ollama'],['local_chat','Local chat service']],
  voice:[['system','System speech'],['local_http','Local voice service'],['piper','Piper']],
- image:[['mock','Offline storyboard'],['comfyui','ComfyUI']],
+ image:[['mock','Offline storyboard'],['comfyui','ComfyUI'],['runpod','RunPod (paid; backend configuration required)'],['openai','OpenAI (paid; backend configuration required)']],
  video:[['none','Still images only'],['local_http','Local animation service'],['comfyui_svd','ComfyUI SVD']],
  lip_sync:[['none','Disabled'],['local_http','Local lip-sync service']]
 };

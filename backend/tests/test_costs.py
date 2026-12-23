@@ -1,3 +1,4 @@
+from uuid import uuid4
 import base64
 import io
 from concurrent.futures import ThreadPoolExecutor
@@ -99,16 +100,17 @@ def test_paid_estimate_requires_fresh_explicit_approval(client, monkeypatch):
     url = f"/api/chapters/{chapter['id']}"
     estimate = client.get(url+'/estimate').json()
     assert estimate['estimated_max_micros'] == 50000 and estimate['confirmed_actual_micros'] is None
-    assert client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}).status_code == 403
+    assert client.post(url+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']}).status_code == 403
     monkeypatch.setattr('backend.api.main.paid_generation_enabled', lambda: True)
+    assert client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}).status_code == 400
     assert client.post(f"/api/novels/{novel['id']}/batch-jobs",json={'chapter_ids':[chapter['id']]}).status_code == 403
     assert client.post(url+'/jobs',json={'max_cost':'0.05'}).status_code == 400
-    assert client.post(url+'/jobs',json={'max_cost':'0.01','approved_estimate_token':estimate['estimate_token']}).status_code == 400
+    assert client.post(url+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.01','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']}).status_code == 400
     plan['scenes'][0]['visual_prompt'] = 'a changed prompt'
     client.put(url+'/plan',json=plan)
-    assert client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}).status_code == 400
+    assert client.post(url+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']}).status_code == 400
     estimate = client.get(url+'/estimate').json()
-    result = client.post(url+'/jobs',json={'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']})
+    result = client.post(url+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']})
     assert result.status_code == 202 and 'fake-test-key' not in result.text
     client.post(f"/api/jobs/{result.json()['id']}/cancel")
 
@@ -137,7 +139,7 @@ def test_paid_worker_reserves_and_records_usage_without_paid_calls(client, monke
     chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The golden gate opened.'}).json()
     client.post(f"/api/chapters/{chapter['id']}/analyze")
     estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
-    job = client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':'0.05','resolution':'preview','approved_estimate_token':estimate['estimate_token']}).json()
+    job = client.post(f"/api/chapters/{chapter['id']}/jobs",headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','resolution':'preview','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']}).json()
     assert worker.claim() == job['id']
     worker.execute(job['id'])
     result = client.get(f"/api/jobs/{job['id']}").json()
@@ -169,7 +171,7 @@ def test_paid_timeout_remains_reserved_and_retry_cannot_exceed_limit(client, mon
     chapter = client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The unknown lantern flickered.'}).json()
     client.post(f"/api/chapters/{chapter['id']}/analyze")
     estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
-    job = client.post(f"/api/chapters/{chapter['id']}/jobs",json={'max_cost':'0.05','max_images':2,'resolution':'preview','approved_estimate_token':estimate['estimate_token']}).json()
+    job = client.post(f"/api/chapters/{chapter['id']}/jobs",headers={'Idempotency-Key':str(uuid4())},json={'max_cost':'0.05','max_images':2,'resolution':'preview','paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']}).json()
     assert worker.claim() == job['id']; worker.execute(job['id'])
     state = client.get(f"/api/jobs/{job['id']}").json()
     assert state['status'] == 'failed' and state['reserved_micros'] == 50000 and len(requests) == 1
@@ -249,7 +251,7 @@ def test_runpod_worker_does_not_repeat_uncertain_submission(client, monkeypatch)
     chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One', 'number':1, 'text':'A unique silver portal appeared.'}).json()
     client.post(f"/api/chapters/{chapter['id']}/analyze")
     estimate = client.get(f"/api/chapters/{chapter['id']}/estimate").json()
-    response = client.post(f"/api/chapters/{chapter['id']}/jobs", json={'max_cost':'0.10', 'max_images':2, 'resolution':'preview', 'approved_estimate_token':estimate['estimate_token']})
+    response = client.post(f"/api/chapters/{chapter['id']}/jobs", headers={'Idempotency-Key':str(uuid4())}, json={'max_cost':'0.10', 'max_images':2, 'resolution':'preview', 'paid_confirmed':True,'approved_estimate_token':estimate['estimate_token']})
     assert response.status_code == 202, response.text
     job_id = response.json()['id']
     assert worker.claim() == job_id; worker.execute(job_id)
@@ -274,3 +276,43 @@ def test_cost_breakdown_does_not_present_unknown_categories_as_free(client):
     assert set(estimate['category_estimates'])=={'language_model','voice','image','video','sound'}
     assert all(estimate['category_estimates'][name]['estimated_micros'] is None for name in ('language_model','voice','video','sound'))
     assert 'not a complete episode total' in estimate['note']
+
+
+def test_paid_generation_requires_explicit_backend_opt_in(monkeypatch):
+    monkeypatch.delenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', raising=False)
+    assert not budget.paid_generation_enabled()
+    for value in ('1', 'yes', 'false', ''):
+        monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', value)
+        assert not budget.paid_generation_enabled()
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    assert budget.paid_generation_enabled()
+
+
+def test_paid_runpod_job_requires_opt_in_confirmation_and_fresh_estimate(client, monkeypatch):
+    monkeypatch.setenv('IMAGE_PROVIDER', 'runpod')
+    monkeypatch.setenv('RUNPOD_API_KEY', 'fixture-key')
+    monkeypatch.setenv('RUNPOD_ENDPOINT_ID', 'fixture-endpoint')
+    monkeypatch.setenv('RUNPOD_CHECKPOINT', 'fixture.safetensors')
+    monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD', '0.05')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '5')
+    novel = client.post('/api/novels', json={'title':'Paid opt-in fixture'}).json()
+    chapter = client.post(f"/api/novels/{novel['id']}/chapters", json={'title':'One','number':1,'text':'A lantern glowed.'}).json()
+    path = f"/api/chapters/{chapter['id']}"
+    assert client.post(path+'/analyze').status_code == 200
+    estimate = client.get(path+'/estimate').json()
+    request = {'max_cost':'0.05','approved_estimate_token':estimate['estimate_token']}
+    assert client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={**request,'paid_confirmed':True}).status_code == 403
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    assert client.get('/api/health').json()['providers']['paid_generation'] == 'enabled'
+    assert client.post(path+'/jobs',json=request).status_code == 400
+    assert client.post(path+'/jobs',json={**request,'paid_confirmed':True}).status_code == 400
+    key = str(uuid4()); headers = {'Idempotency-Key':key}; body = {**request,'paid_confirmed':True}
+    queued = client.post(path+'/jobs',headers=headers,json=body)
+    assert queued.status_code == 202, queued.text
+    assert 'fixture-key' not in queued.text
+    assert client.post(path+'/jobs',headers=headers,json=body).json()['id'] == queued.json()['id']
+    assert client.post(path+'/jobs',headers=headers,json={**body,'max_cost':'0.06'}).status_code == 409
+    receipt=client.get(f'/api/creation-receipts/{key}')
+    assert receipt.status_code == 200 and receipt.json()['resource_ids'] == [queued.json()['id']]
+    assert client.post(f"/api/jobs/{queued.json()['id']}/cancel").status_code == 200
+    assert client.post(path+'/jobs',headers=headers,json=body).json()['id'] == queued.json()['id']
