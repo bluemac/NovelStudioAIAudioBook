@@ -83,6 +83,8 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
         checks['voice'] = result('configured', 'Local voice service configured; connectivity has not been checked.')
     elif voice_settings and voice_settings.provider == 'piper':
         checks['voice'] = result('configured', 'Piper executable and voice models found; synthesis has not been checked.')
+    elif voice_settings and voice_settings.provider == 'elevenlabs':
+        checks['voice'] = result('disabled', 'ElevenLabs transport is under development; paid job and preview accounting are not connected.')
     elif voice_settings:
         checks['voice'] = result('available' if voice else 'unavailable', f'Local speech engine: {voice}.' if voice else 'Install espeak-ng or macOS system speech.')
     render_ready = all(shutil.which(os.environ.get(name, default)) for name, default in [('FFMPEG', 'ffmpeg'), ('FFPROBE', 'ffprobe')])

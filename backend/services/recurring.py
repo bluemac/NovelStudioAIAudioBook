@@ -43,7 +43,11 @@ def validate_template_snapshot(job: Job) -> None:
         plan = Plan.model_validate_json(job.plan_snapshot)
         if job.music_source != plan.music_source:
             raise ValueError('music source differs from the saved plan')
-        VoiceSettings.model_validate_json(job.voice_config)
+        voice = VoiceSettings.model_validate_json(job.voice_config)
+        overrides = json.loads(job.voice_overrides_snapshot or '{}')
+        if not isinstance(overrides, dict) or voice.provider == 'elevenlabs' or any(
+                VoiceSettings.model_validate(config).provider == 'elevenlabs' for config in overrides.values()):
+            raise ValueError('recurring production requires local voice providers')
         image = ImageSettings.model_validate_json(job.image_config)
         if image.provider not in ('mock', 'comfyui') or job.max_cost_micros != 0:
             raise ValueError('recurring production requires a local zero-budget provider')

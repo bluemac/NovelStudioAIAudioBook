@@ -24,8 +24,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
-  ElevenLabs voice remains unimplemented and needs paid-job accounting and
-  explicit preview approval before it can safely be connected. Local voice
+  ElevenLabs now has an internal, offline-tested transport and cost quote, but
+  remains unavailable until paid-job accounting and explicit preview approval
+  are connected; no real provider interoperability has been verified. Local voice
   previews now allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows

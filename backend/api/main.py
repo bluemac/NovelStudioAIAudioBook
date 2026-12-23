@@ -1228,13 +1228,15 @@ def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion 
     except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
-    if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.model_dump_json()).encode()).hexdigest()
+    if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.cache_json()).encode()).hexdigest()
     if emotion != 'neutral': key = hashlib.sha256((key + ':emotion:' + emotion).encode()).hexdigest()
     return content, voice, rate, voice_settings, key
 
 @app.get('/api/characters/{character_id}/voice-preview')
 def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
+    if voice_settings.provider == 'elevenlabs':
+        raise HTTPException(403, 'Paid voice previews are not available yet; no provider request was made')
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
     path = folder / (key + '.wav')
     pending = folder / (key + '.preview.pending')
@@ -1477,6 +1479,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
     settings, plan, estimate = estimate_for_chapter(db, chapter, preferences)
     try: voice_settings = configured_voice_settings(preferences['voice'], preferences['local_config'])
     except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
+    if voice_settings.provider == 'elevenlabs':
+        raise HTTPException(403, 'Paid voice jobs are not available yet; no provider request was made')
     for index, scene in enumerate(plan.scenes):
         incoming = plan.scenes[index - 1].overlap_to_next if index else 0
         if incoming and (scene.segments[0].start_offset or 0) < incoming:
@@ -1588,6 +1592,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         provider_configs = {voice_settings.provider: voice_settings.model_dump(mode='json')}
         for c in characters:
             if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
+            if c.voice_provider == 'elevenlabs':
+                raise HTTPException(403, 'Paid voice jobs are not available yet; no provider request was made')
             if c.voice_provider not in provider_configs:
                 provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')
             overrides[c.name] = provider_configs[c.voice_provider]

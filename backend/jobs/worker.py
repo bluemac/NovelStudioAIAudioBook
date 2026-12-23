@@ -203,6 +203,8 @@ def produce_with_inputs(job_id, input_dir):
         voice_rates = json.loads(job.voice_rates_snapshot) if job.voice_rates_snapshot else {}
         voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
         voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
+        if voice_settings.provider == 'elevenlabs' or any(item.provider == 'elevenlabs' for item in voice_overrides.values()):
+            raise RuntimeError('Paid voice jobs are not available yet; no provider request was made')
         # Existing jobs created before this migration remain on the original mock provider.
         settings = ImageSettings.model_validate_json(job.image_config) if job.image_config else ImageSettings()
         dimensions = {'preview': (640, 360), '720p': (1280, 720), '1080p': (1920, 1080), '4k': (3840, 2160)}
@@ -333,7 +335,7 @@ def produce_with_inputs(job_id, input_dir):
             segment_settings = voice_overrides.get(segment.speaker, voice_settings)
             speech_key = ['speech-v2', voice, segment.emotion, segment.text]
             if speed != 1.0: speech_key.extend(['speed', speed])
-            if segment_settings.provider != 'system': speech_key.extend(['provider', segment_settings.model_dump(mode='json')])
+            if segment_settings.provider != 'system': speech_key.extend(['provider', segment_settings.cache_dump()])
             if (si, segment_index) in regenerated_speech:
                 speech_key.extend(['regenerate', job_id, si, segment_index])
             key = hashlib.sha256(json.dumps(speech_key, ensure_ascii=False).encode()).hexdigest()
