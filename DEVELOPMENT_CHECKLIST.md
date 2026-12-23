@@ -11,7 +11,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   covers every segment in dialogue-dense scenes; long individual segments remain
   sampled and real model quality is unverified. Model-inferred speakers now
   carry an editable review marker through timeline saves; old plans are not
-  retroactively marked. Indexed models can propose silent characters named in
+  retroactively marked. Full-plan source checks allow omitted speech quote
+  delimiters while retaining quoted narration. Indexed models can propose silent characters named in
   each scene; users can edit scene cast and location before saving. Suggestions
   can still be wrong and model quality remains unverified. Character profiles
   also retain editable relationship notes; chapter-specific relationship facts

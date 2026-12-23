@@ -326,3 +326,18 @@ def test_indexed_silent_character_reaches_persisted_novel_library(client, monkey
     assert response.status_code == 200, response.text
     assert response.json()['scenes'][0]['characters'] == ['Mira']
     assert [item['name'] for item in client.get(f"/api/novels/{novel['id']}/characters").json()] == ['Mira']
+
+
+def test_full_director_accepts_unspoken_quote_delimiters_but_rejects_changed_punctuation(monkeypatch):
+    from backend.schemas import Plan, Scene, Segment
+    plan=Plan(scenes=[Scene(id='scene-1',chapter_id=7,description='Gate',visual_prompt='Gate',segments=[
+        Segment(kind='narration',speaker='Narrator',text='Mira said,'),
+        Segment(kind='dialogue',speaker='Mira',text='Run.')])])
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:fake_response(plan.model_dump(mode='json')))
+    director=OllamaDirector('http://localhost:11434','fixture',mode='full')
+    result=director.analyze(7,'Mira said, “Run.”','fantasy')
+    assert result.scenes[0].segments[1].text=='Run.'
+    assert result.scenes[0].segments[1].speaker_needs_review is True
+    plan.scenes[0].segments[1].text='Run!'
+    with pytest.raises(ValueError,match='changed or omitted'):
+        director.analyze(7,'Mira said, “Run.”','fantasy')

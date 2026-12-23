@@ -133,6 +133,29 @@ def indexed_batches(plan):
     if batch:
         yield batch
 
+
+def preserves_full_source(text: str, plan: Plan) -> bool:
+    """Compare source in order, allowing only spoken quote delimiters to be omitted."""
+    normalized = lambda value: ' '.join(value.split())
+    source = normalized(text)
+    cursor = 0
+    segments = [segment for scene in plan.scenes for segment in scene.segments]
+    for index, segment in enumerate(segments):
+        if index:
+            if not source.startswith(' ', cursor): return False
+            cursor += 1
+        part = normalized(segment.text)
+        opening = source[cursor:cursor + 1]
+        closing = {'“':'”', '"':'"'}.get(opening)
+        omit_delimiters = segment.kind in ('dialogue', 'thought') and closing and not part.startswith(opening)
+        if omit_delimiters: cursor += 1
+        if not source.startswith(part, cursor): return False
+        cursor += len(part)
+        if omit_delimiters:
+            if not source.startswith(closing, cursor): return False
+            cursor += len(closing)
+    return cursor == len(source)
+
 class OllamaDirector:
     def __init__(self, url: str, model: str, timeout: float = 600, mode: str = 'full'):
         parsed = urlsplit(url)
@@ -164,11 +187,7 @@ class OllamaDirector:
         plan = Plan.model_validate_json(response.json()['message']['content'])
         if any(scene.chapter_id != chapter_id for scene in plan.scenes):
             raise ValueError('Director returned a scene for the wrong chapter')
-        def normalized(value: str) -> str:
-            # Normalize whitespace runs, not word boundaries or punctuation.
-            return ' '.join(value.split())
-        output_text = ' '.join(segment.text.strip() for scene in plan.scenes for segment in scene.segments)
-        if normalized(output_text) != normalized(text):
+        if not preserves_full_source(text, plan):
             raise ValueError('Director changed or omitted source text; retry analysis or use the offline director')
         # Full-plan model output provides no source-level attribution evidence.
         for scene in plan.scenes:
