@@ -7,7 +7,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 
 - [ ] A: Improve Director attribution and preservation; novel import and reviewed,
   chapter-indexed continuity. Local chat continuity extraction and its Settings
-  selection are implemented with synthetic tests; real model quality is unverified.
+  selection are implemented with synthetic tests. Indexed Director batching now
+  covers every segment in dialogue-dense scenes; long individual segments remain
+  sampled and real model quality is unverified.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows

@@ -240,3 +240,37 @@ def test_indexed_batch_size_is_bounded_for_astral_unicode():
     batch=next(indexed_batches(plan))
     assert len(json.dumps(batch,ensure_ascii=True))<=MAX_INDEXED_REQUEST_CHARS
     assert len(json.dumps(batch[0],ensure_ascii=True))<=MAX_INDEXED_SCENE_CHARS
+
+
+def test_dialogue_dense_scene_sends_all_segments_across_bounded_batches(monkeypatch):
+    sent = []
+    def post(url, **kwargs):
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        assert len(json.dumps(scenes, ensure_ascii=True)) <= MAX_INDEXED_REQUEST_CHARS
+        sent.extend(scenes[0]['segments'])
+        return fake_response({'scenes': [{'index': scene['index'], 'description': 'Scene',
+            'visual_prompt': 'Sky', 'segments': [{'index': segment['index'], 'emotion': 'fear'}
+                                                  for segment in scene['segments']]} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    source = ' '.join(f'“Line {i}.”' for i in range(300))
+    result = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, source, 'fantasy')
+    segments = result.scenes[0].segments
+    assert len(sent) == len(segments) == 300
+    assert [item['index'] for item in sent] == list(range(300))
+    assert all(segment.emotion == 'fear' for segment in segments)
+    assert [segment.text for segment in segments] == [f'Line {i}.' for i in range(300)]
+
+
+def test_missing_later_chunk_is_rejected(monkeypatch):
+    calls = 0
+    def post(url, **kwargs):
+        nonlocal calls
+        calls += 1
+        scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        if calls > 1:
+            return fake_response({'scenes': []})
+        return fake_response({'scenes': [{'index': scene['index'], 'description': 'Scene', 'visual_prompt': 'Sky'} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post', post)
+    with pytest.raises(ValueError):
+        OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, ' '.join('“Line.”' for _ in range(300)), 'fantasy')
+    assert calls > 1

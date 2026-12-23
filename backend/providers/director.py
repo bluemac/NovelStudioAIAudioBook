@@ -104,36 +104,33 @@ def bounded_post(url, *, json, timeout, trust_env):
 
 
 def indexed_batches(plan):
-    """Yield bounded scene annotations, retaining original scene/segment indices.
-
-    Very long scenes are sampled for annotation; their full text stays in the
-    deterministic plan. This avoids silently relying on a model context window.
-    """
+    """Yield bounded batches covering every segment; sample only long segment text."""
     batch, size = [], 0
     for i, scene in enumerate(plan.scenes):
-        segments, remaining = [], MAX_INDEXED_SCENE_CHARS
+        chunks, segments, segment_size = [], [], 0
         for j, segment in enumerate(scene.segments):
-            if remaining <= 0: break
-            # Reserve room for JSON keys, escaping, and the segment index.
-            if remaining < 100: break
-            # JSON encodes a non-BMP character as a 12-byte surrogate pair
-            # when ensure_ascii=True, so six bytes per codepoint is not enough.
-            limit = min(MAX_INDEXED_SEGMENT_CHARS, (remaining - 100) // 12)
-            sample = segment.text[:limit]
-            item = {'index': j, 'kind': segment.kind, 'text': sample}
-            item_size = len(json.dumps(item, ensure_ascii=True))
+            # Account for worst-case JSON escaping of non-BMP text.
+            limit = min(MAX_INDEXED_SEGMENT_CHARS, (MAX_INDEXED_SCENE_CHARS - 200) // 12)
+            item = {'index': j, 'kind': segment.kind, 'text': segment.text[:limit]}
+            item_size = len(json.dumps(item, ensure_ascii=True)) + 2
+            if segments and segment_size + item_size > MAX_INDEXED_SCENE_CHARS - 100:
+                chunks.append(segments)
+                segments, segment_size = [], 0
             segments.append(item)
-            remaining -= item_size + 2
-        scene_input = {'index': i, 'segments': segments}
-        scene_size = len(json.dumps(scene_input, ensure_ascii=True)) + 2
-        # The response schema allows at most 100 scenes per request, even when
-        # the input text is small enough to fit many more than that by size.
-        if batch and (size + scene_size > MAX_INDEXED_REQUEST_CHARS or len(batch) >= 100):
-            yield batch
-            batch, size = [], 0
-        batch.append(scene_input)
-        size += scene_size
-    if batch: yield batch
+            segment_size += item_size
+        chunks.append(segments)
+        for chunk in chunks:
+            scene_input = {'index': i, 'segments': chunk}
+            scene_size = len(json.dumps(scene_input, ensure_ascii=True)) + 2
+            # A scene may span requests, but must not appear twice in one request.
+            if batch and (size + scene_size > MAX_INDEXED_REQUEST_CHARS or len(batch) >= 100
+                          or any(item['index'] == i for item in batch)):
+                yield batch
+                batch, size = [], 0
+            batch.append(scene_input)
+            size += scene_size
+    if batch:
+        yield batch
 
 class OllamaDirector:
     def __init__(self, url: str, model: str, timeout: float = 600, mode: str = 'full'):
@@ -183,16 +180,19 @@ class OllamaDirector:
         for inputs in indexed_batches(plan):
             allowed = {scene['index']: {segment['index'] for segment in scene['segments']} for scene in inputs}
             annotations = self.annotate(inputs, style, context or [])
+            seen_in_batch = set()
             for item in annotations.scenes:
-                if item.index not in allowed or item.index in seen_scenes:
+                if item.index not in allowed or item.index in seen_in_batch:
                     raise ValueError('Director returned an invalid or duplicate scene index')
-                seen_scenes.add(item.index)
+                seen_in_batch.add(item.index)
                 scene = plan.scenes[item.index]
-                scene.description, scene.location = item.description, item.location
-                scene.visual_prompt, scene.music_mood = f'{style}, {item.visual_prompt}', item.music_mood
-                scene.animation_prompt, scene.camera = item.animation_prompt, item.camera
-                scene.sound_effects, scene.animation_priority = item.sound_effects, item.animation_priority
-                if scene.continuity: scene.visual_prompt += '; continuity: ' + scene.continuity
+                if item.index not in seen_scenes:
+                    scene.description, scene.location = item.description, item.location
+                    scene.visual_prompt, scene.music_mood = f'{style}, {item.visual_prompt}', item.music_mood
+                    scene.animation_prompt, scene.camera = item.animation_prompt, item.camera
+                    scene.sound_effects, scene.animation_priority = item.sound_effects, item.animation_priority
+                    if scene.continuity: scene.visual_prompt += '; continuity: ' + scene.continuity
+                    seen_scenes.add(item.index)
                 seen_segments = set()
                 for segment in item.segments:
                     if segment.index not in allowed[item.index] or segment.index in seen_segments:
@@ -215,7 +215,7 @@ class OllamaDirector:
                     target.emotion = segment.emotion
                     if target.kind == 'narration' and segment.kind == 'thought': target.kind = 'thought'
                 scene.characters = list(dict.fromkeys(s.speaker for s in scene.segments if s.speaker != 'Narrator'))
-            if not set(allowed).issubset(seen_scenes):
+            if not set(allowed).issubset(seen_in_batch):
                 raise ValueError('Director omitted one or more scenes')
         return Plan.model_validate(plan.model_dump())
 
