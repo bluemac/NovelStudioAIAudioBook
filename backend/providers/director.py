@@ -169,6 +169,11 @@ class OllamaDirector:
         output_text = ' '.join(segment.text.strip() for scene in plan.scenes for segment in scene.segments)
         if normalized(output_text) != normalized(text):
             raise ValueError('Director changed or omitted source text; retry analysis or use the offline director')
+        # Full-plan model output provides no source-level attribution evidence.
+        for scene in plan.scenes:
+            for segment in scene.segments:
+                if segment.kind in ('dialogue', 'thought'):
+                    segment.speaker_needs_review = True
         return plan
 
 
@@ -212,6 +217,7 @@ class OllamaDirector:
                         in_context = any(matching_text(str(fact.get('subject', ''))) == matching_text(proposed) for fact in (context or []))
                         if in_source or in_context:
                             target.speaker = proposed
+                            target.speaker_needs_review = True
                     target.emotion = segment.emotion
                     if target.kind == 'narration' and segment.kind == 'thought': target.kind = 'thought'
                 scene.characters = list(dict.fromkeys(s.speaker for s in scene.segments if s.speaker != 'Narrator'))

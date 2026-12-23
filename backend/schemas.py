@@ -62,6 +62,7 @@ class Segment(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     kind: Literal['narration', 'dialogue', 'thought']
     speaker: str = Field(min_length=1, max_length=200)
+    speaker_needs_review: bool = False
     text: str = Field(min_length=1, max_length=200000)
     emotion: str = Field(default='neutral', max_length=100)
     volume: float = Field(default=1.0, ge=0, le=2, allow_inf_nan=False)

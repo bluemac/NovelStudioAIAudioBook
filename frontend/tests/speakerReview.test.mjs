@@ -1,0 +1,28 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {build} from 'esbuild';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {rmSync} from 'node:fs';
+
+test('AI speaker review is visible and confirmation edits the plan', async()=>{
+ const target=fileURLToPath(new URL('./.speaker-review.cjs',import.meta.url));
+ try {
+  await build({entryPoints:[fileURLToPath(new URL('../src/SceneEditor.tsx',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(build){
+   build.onResolve({filter:/^react$/},()=>({path:'react',namespace:'fake'}));
+   build.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'fake'}));
+   build.onLoad({filter:/^react$/,namespace:'fake'},()=>({contents:'export default {}; export const useState=()=>{}; export const useEffect=()=>{}; export const useRef=()=>{};',loader:'js'}));
+   build.onLoad({filter:/^jsx$/,namespace:'fake'},()=>({contents:'export const jsx=(type,props)=>({type,props});export const jsxs=jsx;export const Fragment="fragment";',loader:'js'}));
+  }}]});
+  const Editor=createRequire(import.meta.url)(target).default;
+  const plan={scenes:[{id:'one',description:'Scene',visual_prompt:'Sky',camera:'pan',segments:[{kind:'dialogue',speaker:'Rowan',speaker_needs_review:true,text:'Run.',emotion:'neutral'}]}]};
+  let changed;
+  const tree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock'});
+  const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
+  const nodes=walk(tree);
+  assert.ok(nodes.some(node=>node.props.role==='status'&&JSON.stringify(node.props.children).includes('AI-assigned')));
+  nodes.find(node=>node.type==='button'&&node.props.children==='Confirm speaker reviewed').props.onClick();
+  assert.equal(changed.scenes[0].segments[0].speaker,'Rowan');
+  assert.equal(changed.scenes[0].segments[0].speaker_needs_review,false);
+ } finally {rmSync(target,{force:true})}
+});

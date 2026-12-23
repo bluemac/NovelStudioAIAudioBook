@@ -162,3 +162,17 @@ def test_reorder_speech_across_scenes_and_reject_sound_outside_target(client):
     current['sound'].append({'id':str(uuid4()),'scene_id':current['scenes'][0]['id'],'order':0,'asset_id':asset_id,'offset':2,'volume':0.4,'fade_in':0,'fade_out':0})
     invalid=client.put(url,json=current)
     assert invalid.status_code==422 and 'Sound cue' in invalid.text
+
+
+def test_speaker_review_marker_survives_timeline_save_and_reload(client):
+    _, chapter, _ = setup_chapter(client)
+    url = f"/api/chapters/{chapter['id']}/timeline-v2"
+    timeline = client.get(url).json()
+    timeline['speech'][0]['speaker_needs_review'] = True
+    saved = client.put(url, json=timeline)
+    assert saved.status_code == 200
+    assert client.get(url).json()['speech'][0]['speaker_needs_review'] is True
+    reviewed = client.get(url).json()
+    reviewed['speech'][0]['speaker_needs_review'] = False
+    assert client.put(url, json=reviewed).status_code == 200
+    assert client.get(url).json()['speech'][0]['speaker_needs_review'] is False

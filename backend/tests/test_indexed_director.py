@@ -274,3 +274,17 @@ def test_missing_later_chunk_is_rejected(monkeypatch):
     with pytest.raises(ValueError):
         OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, ' '.join('“Line.”' for _ in range(300)), 'fantasy')
     assert calls > 1
+
+
+def test_model_inferred_speaker_is_marked_for_review(monkeypatch):
+    payload = {'scenes': [{'index': 0, 'description': 'Scene', 'visual_prompt': 'Sky',
+                           'segments': [{'index': 1, 'speaker': 'Rowan'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post', lambda *args, **kwargs: fake_response(payload))
+    director = OllamaDirector('http://localhost:11434', 'test', mode='indexed')
+    plan = director.analyze(1, 'Rowan watched. “Run!”', 'fantasy')
+    assert plan.scenes[0].segments[1].speaker == 'Rowan'
+    assert plan.scenes[0].segments[1].speaker_needs_review is True
+    round_trip = type(plan).model_validate_json(plan.model_dump_json())
+    assert round_trip.scenes[0].segments[1].speaker_needs_review is True
+    explicit = director.analyze(1, 'Rowan said, “Run!”', 'fantasy')
+    assert explicit.scenes[0].segments[1].speaker_needs_review is False

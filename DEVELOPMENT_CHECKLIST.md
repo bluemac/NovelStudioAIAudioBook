@@ -9,7 +9,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   chapter-indexed continuity. Local chat continuity extraction and its Settings
   selection are implemented with synthetic tests. Indexed Director batching now
   covers every segment in dialogue-dense scenes; long individual segments remain
-  sampled and real model quality is unverified.
+  sampled and real model quality is unverified. Model-inferred speakers now
+  carry an editable review marker through timeline saves; old plans are not
+  retroactively marked.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
