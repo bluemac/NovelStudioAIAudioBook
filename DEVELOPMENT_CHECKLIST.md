@@ -47,7 +47,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   paid video remains unavailable until episode approval and UI are connected.
   A separate ledger adapter now reserves before submission, resumes known
   remote IDs without a second POST, and records exact provider costs where
-  returned; it is not yet connected to the worker.
+  returned. The worker now routes saved RunPod allocations through that adapter;
+  a paid request failure fails the job so it can recover the original request
+  rather than silently completing with a still image. Worker tests are synthetic.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;

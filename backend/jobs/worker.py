@@ -46,6 +46,8 @@ from ..services.audio_mixing import music_mix_filter, multitrack_music_filter
 from ..services.provider_preferences import selections as provider_selections
 from ..services.encoding import video_encoder_args
 from ..services.recurring import advance_series, validate_occurrence_snapshot
+from ..services.costing.video import HailuoVideoSettings
+from ..services.paid_video import generate_paid_video
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
@@ -251,7 +253,9 @@ def produce_with_inputs(job_id, input_dir):
         animation_snapshot = json.loads(job.animation_snapshot) if job.animation_snapshot else None
         animation_allocations = {item['scene_id']: item for item in animation_snapshot['allocations']} if animation_snapshot else {}
         video_data = animation_snapshot['settings'] if animation_snapshot else None
-        video_settings = (ComfySVDSettings.model_validate(video_data) if video_data and video_data.get('provider') == 'comfyui_svd' else LocalVideoSettings.model_validate(video_data)) if video_data else None
+        video_settings = (ComfySVDSettings.model_validate(video_data) if video_data.get('provider') == 'comfyui_svd'
+            else HailuoVideoSettings.model_validate(video_data) if video_data.get('provider') == 'runpod_hailuo'
+            else LocalVideoSettings.model_validate(video_data)) if video_data else None
         lip_config = animation_snapshot.get('lip_sync') if animation_snapshot else None
         lip_settings = LocalLipSyncSettings.model_validate(lip_config['settings']) if lip_config else None
         video_encoder = job.video_encoder
@@ -262,6 +266,8 @@ def produce_with_inputs(job_id, input_dir):
             raise RuntimeError('An image regeneration selection is outside the saved plan')
     if settings.provider in ('openai', 'runpod') and not paid_generation_enabled():
         raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
+    if video_settings and video_settings.provider == 'runpod_hailuo' and not paid_generation_enabled():
+        raise RuntimeError('Paid video generation is disabled; no provider request was made')
     last_asset_check = 0.0
     def check_asset_cancel():
         nonlocal last_asset_check
@@ -548,34 +554,47 @@ def produce_with_inputs(job_id, input_dir):
         animation_status = 'economy'
         if animation and not scene.visual_cuts and not scene.visual_effects and d <= animation['allocated_seconds']:
             # Actual measured scene duration must fit the immutable approved allocation.
-            digest = hashlib.sha256(json.dumps({'job':job_id, 'scene':str(scene.timeline_id),
+            paid_video = video_settings.provider == 'runpod_hailuo'
+            clip_duration = int(animation['allocated_seconds']) if paid_video else d
+            if paid_video and (clip_duration not in (6,10) or animation['allocated_seconds'] != clip_duration):
+                raise RuntimeError('The saved RunPod animation allocation is invalid')
+            video_identity={'job':job_id, 'scene':str(scene.timeline_id),
                 'image_sha256':hashlib.sha256(pic.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
-                'duration':d, 'settings':video_settings.model_dump()},sort_keys=True).encode()).hexdigest()
+                'duration':d, 'settings':video_settings.model_dump()}
+            if paid_video: video_identity['clip_duration']=clip_duration
+            digest = hashlib.sha256(json.dumps(video_identity,sort_keys=True).encode()).hexdigest()
             animation_path = cache / ('video-' + digest + '.mp4')
             marker = cache / ('video-' + digest + '.pending')
             temp_video = cache / ('video-' + digest + '.tmp.mp4')
             try:
                 if animation_path.exists() or animation_path.is_symlink():
                     ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
-                    probe_video(animation_path, d)
+                    probe_video(animation_path, clip_duration)
                     marker.unlink(missing_ok=True)
                 else:
                     ensure_missing_cache_may_be_created(animation_path, 'animation')
-                    if marker.exists() or marker.is_symlink():
+                    if not paid_video and (marker.exists() or marker.is_symlink()):
                         raise RuntimeError('A previous local animation submission has an unknown outcome; review it before retrying')
-                    provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
                     with provider_slot('comfyui' if video_settings.provider == 'comfyui_svd' else 'video', lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
                         checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
-                        with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
+                        if not paid_video:
+                            with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
                         with provider_failure_boundary('animation'):
-                            provider.generate(pic,scene.animation_prompt,d,temp_video,
-                                lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))),digest)
+                            check=lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                            if paid_video:
+                                price=video_settings.price_6s_micros if clip_duration==6 else video_settings.price_10s_micros
+                                generate_paid_video(job_id,'scene:'+str(scene.timeline_id),digest,price,approved_estimate_token,
+                                    pic,scene.animation_prompt,clip_duration,temp_video,check)
+                            else:
+                                provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
+                                provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)
                     temp_video.replace(animation_path)
                     ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
                     marker.unlink(missing_ok=True)
                 animation_status = video_settings.provider
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
+                if paid_video: raise
                 # Preserve uncertain-submission markers so a later retry never
                 # resubmits automatically. Render the approved still instead.
                 logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
@@ -700,7 +719,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'provider':animation_status if animation_status in ('local_http','comfyui_svd') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

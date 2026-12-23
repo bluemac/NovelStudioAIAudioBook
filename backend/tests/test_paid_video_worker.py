@@ -1,0 +1,49 @@
+"""Exercise paid animation worker routing using synthetic assets and commands only."""
+import io
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from backend.database.db import Session
+from backend.jobs import worker
+from backend.models import Job
+
+
+@pytest.mark.parametrize('failed',[False,True])
+def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client,monkeypatch,tmp_path,failed):
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
+    novel=client.post('/api/novels',json={'title':'Synthetic animation'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The gate opens.'}).json()
+    path=f"/api/chapters/{chapter['id']}";plan=client.post(path+'/analyze').json()
+    plan['scenes'][0]['animation_prompt']='The gate moves.'
+    assert client.put(path+'/plan',json=plan).status_code==200
+    queued=client.post(path+'/jobs',json={'resolution':'preview'})
+    assert queued.status_code==202,queued.text
+    job_id=queued.json()['id']
+    with Session() as db:
+        job=db.get(Job,job_id);job.approved_estimate_token='a'*64
+        job.animation_snapshot=json.dumps({'settings':{'provider':'runpod_hailuo','price_6s_micros':200000,'price_10s_micros':400000},
+            'mode':'cinematic','allocations':[{'scene_id':plan['scenes'][0]['timeline_id'],'allocated_seconds':6}]})
+        db.commit()
+    monkeypatch.setattr(worker,'ROOT',tmp_path)
+    monkeypatch.setattr(worker.media,'speech',lambda text,voice,path,*args:Path(path).write_bytes(b'synthetic speech'))
+    monkeypatch.setattr(worker,'ensure_audio_cache_integrity',lambda *args:None)
+    monkeypatch.setattr(worker,'duration',lambda path:1.0)
+    monkeypatch.setattr(worker,'run',lambda args:Path(args[-1]).write_bytes(b'synthetic output'))
+    image=io.BytesIO();Image.new('RGB',(64,64),'blue').save(image,format='PNG')
+    class ImageProvider:
+        def generate(self,prompt,output,check_cancel):output.write_bytes(image.getvalue())
+    monkeypatch.setattr(worker,'image_provider',lambda settings:ImageProvider())
+    calls=[]
+    def paid(*args):
+        calls.append(args)
+        assert args[3]==200000 and args[4]=='a'*64 and args[7]==6
+        if failed:raise RuntimeError('synthetic timeout')
+        Path(args[8]).write_bytes(b'synthetic video')
+    monkeypatch.setattr(worker,'generate_paid_video',paid)
+    assert worker.claim()==job_id;worker.execute(job_id)
+    result=client.get(f'/api/jobs/{job_id}').json()
+    assert result['status']==('failed' if failed else 'completed'),result['error']
+    assert len(calls)==1
