@@ -14,6 +14,11 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   retroactively marked.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
+  OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
+  new OpenAI speech work needs the supported Realtime API or another provider
+  (https://developers.openai.com/api/docs/guides/text-to-speech).
+  ElevenLabs voice remains unimplemented and needs paid-job accounting and
+  explicit preview approval before it can safely be connected.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
