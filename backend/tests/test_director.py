@@ -36,3 +36,28 @@ def test_oversized_scene_character_rejects_plan_without_partial_changes(client):
     assert 'cannot exceed 200' in response.text
     assert client.get(url).json()['current_revision'] == original['current_revision']
     assert client.get(f"/api/novels/{novel['id']}/characters").json() == []
+
+
+def test_long_narration_is_split_without_losing_source_text():
+    from backend.agents.director.director import MAX_AUTOMATIC_SEGMENT_CHARS, analyze
+    from backend.providers.director import preserves_full_source
+
+    source = ('Ancient stone guarded the lantern. ' * 500).strip()
+    plan = analyze(1, source, 'fantasy')
+    segments = plan.scenes[0].segments
+    assert len(segments) > 1
+    assert ''.join(segment.text for segment in segments) == source
+    assert all(len(segment.text) <= MAX_AUTOMATIC_SEGMENT_CHARS + 1 for segment in segments)
+    assert preserves_full_source(source, plan)
+
+
+def test_long_unbroken_word_and_quoted_dialogue_are_not_altered():
+    from backend.agents.director.director import analyze
+    from backend.providers.director import preserves_full_source
+
+    word = 'x' * 5000
+    assert analyze(1, word, 'fantasy').scenes[0].segments[0].text == word
+    source = 'Mira said, “' + ('run ' * 1500).strip() + '.”'
+    plan = analyze(1, source, 'fantasy')
+    assert len([s for s in plan.scenes[0].segments if s.kind == 'dialogue']) == 1
+    assert preserves_full_source(source, plan)

@@ -17,6 +17,7 @@ _THOUGHT_BEFORE = re.compile(rf'\b{_NAME}\s+thought(?:\s+{_ADVERB})?\s*[,;:—-]
 _THOUGHT_AFTER = re.compile(rf'^\s*[,—-]?\s*(?:{_NAME}\s+thought\b|thought\s+{_NAME}\b)')
 _PRONOUNS = frozenset({'i', 'you', 'he', 'she', 'it', 'we', 'they'})
 MAX_OFFLINE_SEGMENTS = 5000
+MAX_AUTOMATIC_SEGMENT_CHARS = 4000
 
 
 class DirectorInputLimitError(ValueError):
@@ -93,6 +94,23 @@ def adjacent_thought(before: str, after: str) -> str | None:
     if not names: return None
     return names[0] if len({name_key(name) for name in names})==1 else 'Narrator'
 
+def split_long_segment(text: str) -> list[str]:
+    """Split at whitespace while retaining the original text exactly."""
+    remaining=text; result=[]
+    while len(remaining)>MAX_AUTOMATIC_SEGMENT_CHARS:
+        matches=[match for match in re.finditer(r'\s+',remaining[:MAX_AUTOMATIC_SEGMENT_CHARS+1]) if match.start()]
+        if matches:
+            end=matches[-1].end()
+        else:
+            # An unusually long unbroken word remains intact. A paid provider
+            # can reject it and ask the user to edit rather than changing text.
+            cut=re.search(r'\s+',remaining[MAX_AUTOMATIC_SEGMENT_CHARS+1:])
+            if not cut:break
+            end=cut.end()+MAX_AUTOMATIC_SEGMENT_CHARS+1
+        result.append(remaining[:end]);remaining=remaining[end:]
+    if remaining:result.append(remaining)
+    return result
+
 
 def analyze(chapter_id: int, text: str, style: str) -> Plan:
     paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
@@ -112,17 +130,22 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
         for index, part in enumerate(parts):
             part = part.strip()
             if not part: continue
-            segment_count += 1
-            if segment_count > MAX_OFFLINE_SEGMENTS:
-                raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
             if part[0] in '“"' and part[-1] in '”"' and part[1:-1].strip():
                 before=parts[index - 1] if index else ''
                 after=parts[index + 1] if index + 1 < len(parts) else ''
                 thought=adjacent_thought(before,after)
                 speaker=thought or adjacent_speaker(before,after)
-                segments.append(Segment(kind='thought' if thought else 'dialogue', speaker=speaker, text=part[1:-1]))
+                kind,content=('thought' if thought else 'dialogue'),part[1:-1]
             else:
-                segments.append(Segment(kind='narration', speaker='Narrator', text=part))
+                kind,speaker,content='narration','Narrator',part
+            # Quoted speech remains one segment so omitted quote delimiters
+            # continue to pass the source-fidelity check. Long dialogue needs
+            # manual splitting until speech-level chunking is supported.
+            chunks=split_long_segment(content) if kind == 'narration' else [content]
+            segment_count += len(chunks)
+            if segment_count > MAX_OFFLINE_SEGMENTS:
+                raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
+            segments.extend(Segment(kind=kind,speaker=speaker,text=chunk) for chunk in chunks)
         names = list(dict.fromkeys(s.speaker for s in segments if s.speaker != 'Narrator'))
         scenes.append(Scene(id=f'scene-{i+1}', chapter_id=chapter_id, description=para[:240], characters=names, segments=segments, visual_prompt=f'{style}, {para[:500]}', estimated_duration=len(para.split()) / 2.4))
     return Plan(scenes=scenes)
