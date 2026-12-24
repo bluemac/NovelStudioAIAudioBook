@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {ReadTimeoutError,timedRead} from './timedRead';
 import {validScenes,validTiming} from './scenePreviewData';
 
-type TimingScene={index:number;start:number;duration:number;animation?:{status:string;partial?:boolean;allocated_seconds?:number}|null;speech:{index:number;kind:string;speaker:string;start:number;end:number;voice_provider?:string;voice_id?:string}[];sound_cues:{index:number;asset_id:number;start:number;volume:number;regenerated?:boolean}[]};
+type TimingScene={index:number;start:number;duration:number;animation?:{status?:string;partial?:boolean;allocated_seconds?:number}|null;speech:{index:number;kind:string;speaker:string;start:number;end:number;voice_provider?:string;voice_id?:string}[];sound_cues:{index:number;asset_id:number;start:number;volume:number;regenerated?:boolean}[]};
 type Timing={duration:number;music:string;scenes:TimingScene[]};
 type RenderedScene = {index: number; id: string; description: string; available: boolean};
 

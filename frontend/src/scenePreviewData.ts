@@ -9,7 +9,7 @@ export function validScenes(value:unknown):boolean {
 export function validTiming(value:unknown):boolean {
   return object(value) && number(value.duration) && typeof value.music === 'string' && Array.isArray(value.scenes) && value.scenes.every(scene =>
     object(scene) && index(scene.index) && number(scene.start) && number(scene.duration) &&
-    (scene.animation == null || (object(scene.animation) && typeof scene.animation.status === 'string' &&
+    (scene.animation == null || (object(scene.animation) && optionalString(scene.animation.status) &&
       (scene.animation.partial === undefined || typeof scene.animation.partial === 'boolean') &&
       (scene.animation.allocated_seconds === undefined || number(scene.animation.allocated_seconds)))) &&
     Array.isArray(scene.speech) && scene.speech.every((track:unknown) =>
