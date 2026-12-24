@@ -86,6 +86,11 @@ def test_preview_rejects_stale_quote_and_disabled_paid_generation(client,monkeyp
     with Session() as db: assert db.get(PaidVoicePreviewAttempt,key) is None
 
 
+def test_elevenlabs_preview_does_not_claim_unsupported_emotional_control(client,configured):
+    path=f"/api/characters/{configured['id']}/paid-voice-preview"
+    assert client.get(path+'/estimate?emotion=anger').status_code == 400
+
+
 def test_runpod_preview_reserves_and_records_remote_id_without_resubmitting(client, monkeypatch, configured):
     from backend.providers import runpod_voice
     character=configured

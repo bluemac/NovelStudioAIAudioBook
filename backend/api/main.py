@@ -1479,9 +1479,9 @@ def paid_voice_preview_audio(token: UUID):
 @app.get('/api/characters/{character_id}/voice-preview')
 def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
-    if voice_settings.provider == 'runpod_voice': raise HTTPException(403, 'RunPod voice previews are not available yet; no provider request was made')
+    if voice_settings.provider == 'runpod_voice': raise HTTPException(403, 'Use the separately quoted and approved paid voice preview; no provider request was made')
     if voice_settings.provider == 'elevenlabs':
-        raise HTTPException(403, 'Paid voice previews are not available yet; no provider request was made')
+        raise HTTPException(403, 'Use the separately quoted and approved paid voice preview; no provider request was made')
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
     path = folder / (key + '.wav')
     pending = folder / (key + '.preview.pending')
