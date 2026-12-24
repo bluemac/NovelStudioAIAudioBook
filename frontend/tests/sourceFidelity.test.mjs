@@ -29,3 +29,8 @@ test('source comparison accepts a quotation split into consecutive speech segmen
  assert.equal(compareSourceText(source,plan([segments[0],segments[1],{text:'is open.',kind:'narration'},segments[3]])),'different');
  assert.equal(compareSourceText('Mira said, “The gate is open.',plan(segments.slice(0,3))),'different');
 });
+test('quotation boundaries may touch adjacent text without a space',()=>{
+ assert.equal(compareSourceText('Mira said,“Go!”',plan(['Mira said,',{text:'Go!',kind:'dialogue'}])),'matching');
+ assert.equal(compareSourceText('“Go!”Mira said.',plan([{text:'Go!',kind:'dialogue'},'Mira said.'])),'matching');
+ assert.equal(compareSourceText('helloworld',plan(['hello','world'])),'different');
+});

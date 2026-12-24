@@ -142,11 +142,13 @@ def preserves_full_source(text: str, plan: Plan) -> bool:
     cursor = 0
     open_quote = None
     quoted_kind = None
+    previous_quote_closed = False
     segments = [segment for scene in plan.scenes for segment in scene.segments]
     for index, segment in enumerate(segments):
         if index:
-            if not source.startswith(' ', cursor): return False
-            cursor += 1
+            if source.startswith(' ', cursor): cursor += 1
+            elif not previous_quote_closed and source[cursor:cursor+1] not in ('“','"'): return False
+        previous_quote_closed = False
         part = normalized(segment.text)
         if open_quote and segment.kind != quoted_kind: return False
         opening = source[cursor:cursor + 1]
@@ -160,6 +162,7 @@ def preserves_full_source(text: str, plan: Plan) -> bool:
         if open_quote and source.startswith(open_quote, cursor):
             cursor += len(open_quote)
             open_quote = quoted_kind = None
+            previous_quote_closed = True
     return cursor == len(source) and open_quote is None
 
 

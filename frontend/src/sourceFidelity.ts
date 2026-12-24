@@ -20,9 +20,10 @@ export function compareSourceText(source: string, serializedPlan: string): Sourc
   }
   if(!segments.length)return 'unavailable';
   const normalize=(value:string)=>value.replace(/\s+/gu,' ').trim();
-  const original=normalize(source);let cursor=0;let openQuote:string|null=null;let quotedKind:string|null=null;
+  const original=normalize(source);let cursor=0;let openQuote:string|null=null;let quotedKind:string|null=null;let previousQuoteClosed=false;
   for(let index=0;index<segments.length;index++){
-   if(index){if(original[cursor]!==' ')return 'different';cursor++}
+   if(index){if(original[cursor]===' ')cursor++;else if(!previousQuoteClosed&&original[cursor]!=='“'&&original[cursor]!=='"')return 'different'}
+   previousQuoteClosed=false;
    const segment=segments[index],part=normalize(segment.text),opening=original[cursor];
    if(openQuote&&segment.kind!==quotedKind)return 'different';
    const closing=opening==='“'?'”':opening==='"'?'"':null;
@@ -30,7 +31,7 @@ export function compareSourceText(source: string, serializedPlan: string): Sourc
    if(omit){cursor++;openQuote=closing;quotedKind=segment.kind}
    if(!original.startsWith(part,cursor))return 'different';
    cursor+=part.length;
-   if(openQuote&&original[cursor]===openQuote){cursor++;openQuote=null;quotedKind=null}
+   if(openQuote&&original[cursor]===openQuote){cursor++;openQuote=null;quotedKind=null;previousQuoteClosed=true}
   }
   return cursor===original.length&&!openQuote?'matching':'different';
  }catch{return 'unavailable'}

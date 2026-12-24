@@ -94,3 +94,10 @@ def test_full_plan_splitting_does_not_invent_subtitle_alignment():
     segment=Segment(kind='narration',speaker='Narrator',text='word '*1200,subtitle_text='A custom caption')
     plan=Plan(scenes=[Scene(id='1',chapter_id=1,description='A scene',visual_prompt='fantasy',segments=[segment])])
     assert len(split_model_speech(plan).scenes[0].segments)==1
+
+
+def test_source_fidelity_accepts_quotation_without_adjacent_spaces():
+    from backend.agents.director.director import analyze
+    from backend.providers.director import preserves_full_source
+    for source in ('Mira said,“Go!”', '“Go!”Mira said.'):
+        assert preserves_full_source(source, analyze(1,source,'fantasy'))
