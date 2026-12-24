@@ -41,7 +41,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   never automatically resubmitted. No real provider
   interoperability has been verified. RunPod MiniMax episode speech now has
   configurable voices and prices, supported emotion mapping, durable request
-  recovery and synthetic worker tests. Fresh RunPod previews use a separate quote, confirmation, and durable remote ID; an uncertain preview still requires provider-side review.
+  recovery and synthetic worker tests. Fresh RunPod previews support provider delivery controls and use a separate quote, confirmation, and durable remote ID; an uncertain preview still requires provider-side review.
   Local voice previews allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows

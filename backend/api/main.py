@@ -1347,8 +1347,9 @@ class PaidPreviewCreate(BaseModel):
     estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
     max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
     paid_confirmed: bool = False
+    emotion: Literal['neutral', 'anger', 'fear', 'sadness', 'excitement', 'surprise'] = 'neutral'
 
-def paid_preview_quote(db, character_id):
+def paid_preview_quote(db, character_id, emotion='neutral'):
     from ..providers.elevenlabs_voice import ElevenLabsSettings
     from ..providers.runpod_voice import RunpodVoiceSettings
     character = require(db, Character, character_id)
@@ -1357,6 +1358,7 @@ def paid_preview_quote(db, character_id):
         settings = configured_voice_settings(character.voice_provider or preferences['voice'], preferences['local_config'])
         content = f'I am {character.name}. This is a preview of my voice.'
         if settings.provider == 'elevenlabs':
+            if emotion != 'neutral': raise ValueError('ElevenLabs preview supports neutral delivery only')
             if not 0.7 <= character.speaking_rate <= 1.2: raise ValueError('Invalid ElevenLabs speed')
             pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
                 micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
@@ -1374,14 +1376,15 @@ def paid_preview_quote(db, character_id):
     binding = {'character_id':character.id, 'revision':character.revision, 'content':content,
         'voice':character.voice_id, 'speed':character.speaking_rate, 'settings':settings.cache_dump(),
         'monthly_limit':monthly_limit, 'estimate_micros':amount}
+    if emotion != 'neutral': binding['emotion'] = emotion
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
     return {'estimate_token':token, 'estimate_micros':amount, 'monthly_limit_micros':monthly_limit,
             'monthly_reserved_micros':monthly_reserved(db)}, (content, character.voice_id, character.speaking_rate, settings)
 
 @app.get('/api/characters/{character_id}/paid-voice-preview/estimate')
-def paid_voice_preview_estimate(character_id: int):
+def paid_voice_preview_estimate(character_id: int, emotion: Literal['neutral', 'anger', 'fear', 'sadness', 'excitement', 'surprise'] = 'neutral'):
     with Session() as db:
-        return paid_preview_quote(db, character_id)[0]
+        return paid_preview_quote(db, character_id, emotion)[0]
 
 def paid_preview_result(attempt):
     return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
@@ -1415,7 +1418,7 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
             return paid_preview_result(existing)
         if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
-        quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id)
+        quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id, data.emotion)
         credential = 'RUNPOD_API_KEY' if settings.provider == 'runpod_voice' else 'ELEVENLABS_API_KEY'
         if not os.environ.get(credential): raise HTTPException(400, 'Configure the selected voice provider credential on the backend')
         if data.estimate_token != quote['estimate_token']: raise HTTPException(409, 'Voice settings changed; review a new estimate')
@@ -1444,7 +1447,7 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
                         if not attempt: raise RuntimeError('Preview reservation is unavailable')
                         attempt.remote_id = remote_id; db.commit()
                 RunpodVoiceProvider(settings.runpod_voice_map).synthesize(
-                    content, voice, temporary, 'neutral', speed, lambda:None,
+                    content, voice, temporary, data.emotion, speed, lambda:None,
                     authorize=lambda:True, on_submitted=submitted, on_response=lambda metadata:None)
             else:
                 ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(

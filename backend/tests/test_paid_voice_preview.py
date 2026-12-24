@@ -95,21 +95,22 @@ def test_runpod_preview_reserves_and_records_remote_id_without_resubmitting(clie
     monkeypatch.setenv('RUNPOD_VOICE_MAP', json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
     calls=[]
     def synthesize(self, text, voice, output, emotion, speed, check, *, authorize, on_submitted, on_response):
-        calls.append(voice)
+        calls.append((voice,emotion))
         assert authorize()
         on_submitted('synthetic-job')
         on_response({'cost':None})
         output.write_bytes(b'RIFF-test-preview')
     monkeypatch.setattr(runpod_voice.RunpodVoiceProvider, 'synthesize', synthesize)
     path=f"/api/characters/{character['id']}/paid-voice-preview"
-    response=client.get(path+'/estimate'); assert response.status_code==200, response.text
-    key=str(uuid4());body={'estimate_token':response.json()['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    response=client.get(path+'/estimate?emotion=fear'); assert response.status_code==200, response.text
+    key=str(uuid4());body={'estimate_token':response.json()['estimate_token'],'max_cost':'1','paid_confirmed':True,'emotion':'fear'}
+    assert client.post(path,headers={'Idempotency-Key':key},json={**body,'emotion':'anger'}).status_code==409
     created=client.post(path,headers={'Idempotency-Key':key},json=body)
     assert created.status_code==200,created.text
     assert created.json()['remote_id']=='synthetic-job'
     assert created.json()['status']=='completed'
     assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='completed'
-    assert len(calls)==1
+    assert len(calls)==1 and calls[0][1]=='fear'
     assert client.get(f'/api/paid-voice-previews/{key}/audio').content==b'RIFF-test-preview'
 
 
