@@ -29,6 +29,7 @@ from ..providers.director import configured_director, abridge_plan
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
+from ..providers.runpod_voice import DIRECT_PREFIX as RUNPOD_VOICE_PREFIX, resolve_voice_id as resolve_runpod_voice_id
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
 from ..jobs.state import matches_plan
@@ -171,7 +172,7 @@ def image_capabilities():
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
-            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes; live compatibility unverified; fresh previews unavailable'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
@@ -1309,9 +1310,10 @@ def update_character(character_id: int, data: CharacterUpdate):
         character=require(db, Character, character_id)
         provider=data.voice_provider if 'voice_provider' in data.model_fields_set else character.voice_provider
         provider=(provider or provider_selections(db)['voice'] or os.environ.get('VOICE_PROVIDER','system')).lower()
-        direct=resolve_voice_id(data.voice_id,{}) if data.voice_id.startswith(DIRECT_PREFIX) else None
-        if data.voice_id not in VOICES and not (provider=='elevenlabs' and direct):
-            raise HTTPException(400, 'Choose a shared voice slot or a valid ElevenLabs voice ID for the selected provider')
+        direct_eleven=resolve_voice_id(data.voice_id,{}) if data.voice_id.startswith(DIRECT_PREFIX) else None
+        direct_runpod=resolve_runpod_voice_id(data.voice_id,{}) if data.voice_id.startswith(RUNPOD_VOICE_PREFIX) else None
+        if data.voice_id not in VOICES and not ((provider=='elevenlabs' and direct_eleven) or (provider=='runpod_voice' and direct_runpod)):
+            raise HTTPException(400, 'Choose a shared voice slot or a valid voice ID for the selected provider')
         values={'description':data.description, 'voice_id':data.voice_id, 'revision':Character.revision+1}
         if data.speaking_rate is not None: values['speaking_rate']=data.speaking_rate
         if 'voice_provider' in data.model_fields_set: values['voice_provider']=data.voice_provider
@@ -1333,6 +1335,8 @@ def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion 
     except ValueError as exc: raise HTTPException(400, 'Invalid voice configuration; check the selected provider and local voice settings.') from exc
     if voice.startswith(DIRECT_PREFIX) and voice_settings.provider!='elevenlabs':
         raise HTTPException(400, 'This character uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
+    if voice.startswith(RUNPOD_VOICE_PREFIX) and voice_settings.provider!='runpod_voice':
+        raise HTTPException(400, 'This character uses a RunPod voice ID; select RunPod or choose a shared voice slot')
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
     if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.cache_json()).encode()).hexdigest()
@@ -1452,6 +1456,7 @@ def paid_voice_preview_audio(token: UUID):
 @app.get('/api/characters/{character_id}/voice-preview')
 def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
+    if voice_settings.provider == 'runpod_voice': raise HTTPException(403, 'RunPod voice previews are not available yet; no provider request was made')
     if voice_settings.provider == 'elevenlabs':
         raise HTTPException(403, 'Paid voice previews are not available yet; no provider request was made')
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
@@ -1904,6 +1909,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         for c in characters:
             if c.name in speakers and c.voice_id.startswith(DIRECT_PREFIX) and (c.voice_provider or voice_settings.provider) != 'elevenlabs':
                 raise HTTPException(400, f'{c.name} uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
+            if c.name in speakers and c.voice_id.startswith(RUNPOD_VOICE_PREFIX) and (c.voice_provider or voice_settings.provider) != 'runpod_voice':
+                raise HTTPException(400, f'{c.name} uses a RunPod voice ID; select RunPod or choose a shared voice slot')
             if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
             if c.voice_provider not in provider_configs:
                 provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')

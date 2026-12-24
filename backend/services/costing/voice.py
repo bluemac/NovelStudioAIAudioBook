@@ -2,7 +2,8 @@
 import os
 from sqlalchemy import select
 from ...models import Character
-from ...providers.elevenlabs_voice import ElevenLabsSettings, resolve_voice_id
+from ...providers.elevenlabs_voice import ElevenLabsSettings, resolve_voice_id as resolve_elevenlabs
+from ...providers.runpod_voice import RunpodVoiceSettings, resolve_voice_id as resolve_runpod
 from ...providers.voice import VoiceSettings, configured_voice_settings
 
 
@@ -14,16 +15,20 @@ def paid_voice_quote(plan, voices: dict[str, str], rates: dict[str, float], defa
     for scene in plan.scenes:
         for segment in scene.segments:
             settings = overrides.get(segment.speaker, default)
-            if settings.provider != 'elevenlabs':
+            if settings.provider not in ('elevenlabs','runpod_voice'):
                 continue
             voice = voices.get(segment.speaker, 'en-us')
             speed = rates.get(segment.speaker, 1.0)
-            if not resolve_voice_id(voice, settings.elevenlabs_voice_map):
-                raise ValueError('A speaker has no ElevenLabs voice mapping')
-            if not 0.7 <= speed <= 1.2:
-                raise ValueError('ElevenLabs speech speed must be between 0.7 and 1.2')
-            pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
-                micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+            if settings.provider == 'elevenlabs':
+                if not resolve_elevenlabs(voice, settings.elevenlabs_voice_map): raise ValueError('A speaker has no ElevenLabs voice mapping')
+                if not 0.7 <= speed <= 1.2: raise ValueError('ElevenLabs speech speed must be between 0.7 and 1.2')
+                pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
+                    micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+            else:
+                if not resolve_runpod(voice, settings.runpod_voice_map): raise ValueError('A speaker has no RunPod voice mapping')
+                if not 0.65 <= speed <= 1.5: raise ValueError('RunPod speech speed must be between 0.65 and 1.5')
+                pricing = RunpodVoiceSettings(voice_map=settings.runpod_voice_map,
+                    micros_per_1000_characters=settings.runpod_micros_per_1000_characters)
             amount = pricing.estimate_segment_micros(segment.text)
             total += amount
             if total > 1_000_000_000_000: raise ValueError('Voice estimate is too large')
@@ -37,20 +42,24 @@ def paid_voice_quote_for_chapter(db, chapter, plan, preferences) -> tuple[dict, 
     characters = list(db.scalars(select(Character).where(Character.novel_id == chapter.novel_id)))
     selected = [character for character in characters if character.name in speakers and character.name != 'Narrator']
     default_name = (preferences.get('voice') or os.environ.get('VOICE_PROVIDER', 'system')).lower()
-    if default_name != 'elevenlabs' and not any(character.voice_provider == 'elevenlabs' for character in selected):
+    paid_names={'elevenlabs','runpod_voice'}
+    used={name for name in [default_name,*(character.voice_provider for character in selected)] if name in paid_names}
+    if not used:
         return {'segments':[], 'estimated_micros':0}, None
-    paid = configured_voice_settings('elevenlabs', preferences.get('local_config'))
+    paid = {name:configured_voice_settings(name, preferences.get('local_config')) for name in used}
     local = VoiceSettings(provider='system')
-    default = paid if default_name == 'elevenlabs' else local
-    overrides = {character.name: paid if character.voice_provider == 'elevenlabs' else local
+    default = paid.get(default_name,local)
+    overrides = {character.name: paid.get(character.voice_provider,local)
                  for character in selected if character.voice_provider}
     voices = {character.name: character.voice_id for character in selected}
     rates = {character.name: character.speaking_rate for character in selected}
     quote = paid_voice_quote(plan, voices, rates, default, overrides)
     if not quote['segments']:
         return quote, None
-    binding = {'default_paid':default_name == 'elevenlabs',
+    binding = {'default_paid':default_name in paid_names,
                'overrides':{name: settings.provider for name, settings in sorted(overrides.items())},
                'voices':dict(sorted(voices.items())), 'rates':dict(sorted(rates.items())),
-               'settings':paid.cache_dump(), 'quote':quote}
+               'quote':quote}
+    if used == {'elevenlabs'}: binding['settings']=paid['elevenlabs'].cache_dump()
+    else: binding['settings_by_provider']={name:settings.cache_dump() for name,settings in sorted(paid.items())}
     return quote, binding

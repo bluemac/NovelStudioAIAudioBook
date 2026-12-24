@@ -34,8 +34,10 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   without a new provider call. Fresh paid previews require a separate quote,
   confirmation and durable reservation; uncertain requests are recoverable and
   never automatically resubmitted. No real provider
-  interoperability has been verified. Local voice
-  previews now allow delivery selection with separate caches; actual provider
+  interoperability has been verified. RunPod MiniMax episode speech now has
+  configurable voices and prices, supported emotion mapping, durable request
+  recovery and synthetic worker tests; fresh RunPod previews remain unavailable.
+  Local voice previews allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.

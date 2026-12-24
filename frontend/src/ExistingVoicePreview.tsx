@@ -5,7 +5,7 @@ import {existingVoiceClip} from './findSavedVoiceClip';
 type Job={id:number;chapter_id:number;status:string};
 type Chapter={id:number;title:string};
 type Clip={jobId:number;chapter:string;index:number;start:number;end:number};
-export default function ExistingVoicePreview({speaker,voice,jobs,chapters}:{speaker:string;voice:string;jobs:Job[];chapters:Chapter[]}) {
+export default function ExistingVoicePreview({speaker,voice,provider,jobs,chapters}:{speaker:string;voice:string;provider:string;jobs:Job[];chapters:Chapter[]}) {
  const [clip,setClip]=useState<Clip|null>(null),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
  const video=useRef<HTMLVideoElement>(null);
  async function find(){
@@ -16,7 +16,7 @@ export default function ExistingVoicePreview({speaker,voice,jobs,chapters}:{spea
     try {
      const [timeline,scenes]=await Promise.all([timedRead(`/api/jobs/${job.id}/timeline`),timedRead(`/api/jobs/${job.id}/scenes`)]);
      if(!timeline.response.ok||!scenes.response.ok){failed=true;continue}
-     const match=existingVoiceClip(timeline.data,scenes.data,speaker,voice);
+     const match=existingVoiceClip(timeline.data,scenes.data,speaker,voice,provider);
      if(match){setClip({...match,jobId:job.id,chapter:chapters.find(chapter=>chapter.id===job.chapter_id)?.title||'Episode'});return}
     }catch{failed=true}
    }

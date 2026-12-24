@@ -48,6 +48,8 @@ from ..services.encoding import video_encoder_args
 from ..services.recurring import advance_series, validate_occurrence_snapshot
 from ..services.costing.video import HailuoVideoSettings
 from ..services.paid_video import generate_paid_video
+from ..services.paid_runpod_voice import generate_paid_runpod_voice, RunpodVoiceSubmissionUncertain
+from ..providers.runpod_voice import RunpodVoiceSettings
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
@@ -126,7 +128,7 @@ def provider_failure_boundary(category: str):
     """Do not persist arbitrary external service payloads in job history."""
     try:
         yield
-    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain):
+    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain):
         raise
     except Exception as exc:
         logging.warning('%s provider failed: %s', category, type(exc).__name__)
@@ -226,7 +228,7 @@ def produce_with_inputs(job_id, input_dir):
         voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
         voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
         approved_estimate_token = job.approved_estimate_token
-        if any(voice_overrides.get(segment.speaker, voice_settings).provider == 'elevenlabs'
+        if any(voice_overrides.get(segment.speaker, voice_settings).provider in ('elevenlabs','runpod_voice')
                for scene in plan.scenes for segment in scene.segments) and not paid_generation_enabled():
             raise RuntimeError('Paid speech generation is disabled; no provider request was made')
         # Existing jobs created before this migration remain on the original mock provider.
@@ -376,6 +378,8 @@ def produce_with_inputs(job_id, input_dir):
                     if segment_settings.provider=='local_http' and (pending_voice.exists() or pending_voice.is_symlink()):
                         raise RuntimeError('The previous voice submission may still have run. Check the local voice service, then select this segment for regeneration in a new episode job if needed.')
                     tmp = folder / (key + '.tmp.wav')
+                    if segment_settings.provider == 'runpod_voice' and (tmp.exists() or tmp.is_symlink()):
+                        raise RuntimeError('A previous temporary voice file needs review before retrying')
                     paid_attempt = []
                     def authorize_voice():
                         return reserve_paid_voice(job_id, f'{si}:{segment_index}', key, segment_settings,
@@ -387,10 +391,17 @@ def produce_with_inputs(job_id, input_dir):
                                 with pending_voice.open('x',encoding='utf-8') as marker:
                                     marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
                             with provider_failure_boundary('voice'):
-                                provider = (voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper'
-                                    else voice_provider(segment_settings, authorize_paid=authorize_voice) if segment_settings.provider == 'elevenlabs'
-                                    else voice_provider(segment_settings))
-                                provider.synthesize(segment.text, voice, tmp, segment.emotion, speed, lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes))))
+                                check=lambda: checkpoint(job_id, f'Generating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
+                                if segment_settings.provider == 'runpod_voice':
+                                    pricing=RunpodVoiceSettings(voice_map=segment_settings.runpod_voice_map,
+                                        micros_per_1000_characters=segment_settings.runpod_micros_per_1000_characters)
+                                    generate_paid_runpod_voice(job_id,f'{si}:{segment_index}',key,pricing.estimate_segment_micros(segment.text),
+                                        approved_estimate_token,segment.text,voice,tmp,segment.emotion,speed,segment_settings,check)
+                                else:
+                                    provider = (voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper'
+                                        else voice_provider(segment_settings, authorize_paid=authorize_voice) if segment_settings.provider == 'elevenlabs'
+                                        else voice_provider(segment_settings))
+                                    provider.synthesize(segment.text, voice, tmp, segment.emotion, speed, check)
                         if paid_attempt: record_response(paid_attempt[0])
                         tmp.replace(wav)
                     except Exception as exc:

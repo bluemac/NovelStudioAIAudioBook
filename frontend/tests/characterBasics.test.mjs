@@ -67,5 +67,11 @@ test('character editor keeps a stale draft until the user reloads',async()=>{
   globalThis.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({...character,voice_id:sent.voice_id,revision:3})}};
   tree=walk(render(Editor,paidProps));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
   assert.equal(sent.voice_id,'elevenlabs:licensed_123');
+  reset();character={...character,voice_provider:'runpod_voice',revision:2};
+  const runpodProps={character,voices:['en-us'],defaultProvider:'system',onChanged:async()=>{}};
+  tree=walk(render(Editor,runpodProps));tree.find(node=>node.props.id==='direct-voice-1').props.onChange({target:{value:'Wise_Woman'}});
+  globalThis.fetch=async(_url,options)=>{sent=JSON.parse(options.body);return {ok:true,status:200,json:async()=>({...character,voice_id:sent.voice_id,revision:3})}};
+  tree=walk(render(Editor,runpodProps));await tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.onClick();
+  assert.equal(sent.voice_id,'runpod:Wise_Woman');
  } finally {globalThis.fetch=oldFetch;rmSync(target,{force:true})}
 });
