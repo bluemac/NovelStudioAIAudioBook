@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from contextlib import suppress
 import hashlib
 import tempfile
@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import select, update, delete, or_, func, text
+from sqlalchemy import select, update, delete, or_, and_, case, func, text
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from ..database.db import ROOT, Session
@@ -1008,13 +1008,13 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         with Session() as db:
             chapter=require(db,Chapter,chapter_id)
             persist_plan_revision(db,chapter,plan,data.expected_revision)
-            attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';db.commit()
+            attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';attempt.reviewed_at=None;db.commit()
             return paid_director_result(attempt)
     except Exception as exc:
         logging.warning('Paid Director analysis failed: %s',type(exc).__name__)
         with Session() as db:
             attempt=db.get(PaidDirectorAttempt,token)
-            if attempt: attempt.status='uncertain';db.commit()
+            if attempt: attempt.status='uncertain';attempt.reviewed_at=None;db.commit()
         raise HTTPException(502,'Analysis may be billable; check its recovery status and the saved plan before retrying.') from exc
 
 @app.post('/api/chapters/{chapter_id}/analyze')
@@ -1429,13 +1429,13 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
         os.link(temporary, target)
         temporary.unlink(); temporary = None
         with Session() as db:
-            attempt=db.get(PaidVoicePreviewAttempt,token); attempt.status='completed'; db.commit()
+            attempt=db.get(PaidVoicePreviewAttempt,token); attempt.status='completed'; attempt.reviewed_at=None; db.commit()
             return paid_preview_result(attempt)
     except Exception as exc:
         logging.warning('Paid voice preview failed: %s',type(exc).__name__)
         with Session() as db:
             attempt=db.get(PaidVoicePreviewAttempt,token)
-            if attempt: attempt.status='uncertain'; db.commit()
+            if attempt: attempt.status='uncertain'; attempt.reviewed_at=None; db.commit()
         raise HTTPException(502, 'Preview outcome may be billable; check its recovery status before retrying.') from exc
     finally:
         if temporary: temporary.unlink(missing_ok=True)
@@ -1646,8 +1646,18 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
 @app.get('/api/usage')
 def usage():
     with Session() as db:
-        rows = list(db.scalars(select(UsageReservation).order_by(UsageReservation.id.desc()).limit(100)))
-        attempts = list(db.scalars(select(ProviderAttempt).order_by(ProviderAttempt.id.desc()).limit(100)))
+        linked_reviewed=select(ProviderAttempt.id).where(ProviderAttempt.legacy_reservation_id==UsageReservation.id,
+            or_(ProviderAttempt.reviewed_at.is_not(None),ProviderAttempt.confirmed_micros.is_not(None))).exists()
+        reservation_order=case((and_(UsageReservation.reviewed_at.is_(None),~linked_reviewed),0),else_=1)
+        attempt_order=case((and_(ProviderAttempt.reviewed_at.is_(None),ProviderAttempt.confirmed_micros.is_(None)),0),else_=1)
+        # Show oldest unresolved items first, so large libraries can review
+        # successive batches instead of permanently hiding older exposure.
+        rows = list(db.scalars(select(UsageReservation).order_by(reservation_order,UsageReservation.id.asc()).limit(100)))
+        attempts = list(db.scalars(select(ProviderAttempt).order_by(attempt_order,ProviderAttempt.id.asc()).limit(100)))
+        previews = list(db.scalars(select(PaidVoicePreviewAttempt).order_by(PaidVoicePreviewAttempt.reviewed_at.is_not(None),PaidVoicePreviewAttempt.created_at.asc()).limit(100)))
+        directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
+        linked_rows = dict(db.execute(select(ProviderAttempt.legacy_reservation_id,ProviderAttempt.id).where(
+            ProviderAttempt.legacy_reservation_id.in_([row.id for row in rows]))).all()) if rows else {}
         start=month_start()
         known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.created_at>=start,ProviderAttempt.confirmed_micros.is_not(None))) or 0)
         lifetime_known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.confirmed_micros.is_not(None))) or 0)
@@ -1665,11 +1675,41 @@ def usage():
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
-                'confirmed_actual_micros': None, 'reservations': [obj(row) for row in rows],
-                'attempts': [{'id':a.id,'job_id':a.job_id,'provider':a.provider,'category':a.category,'status':a.status,
+                'confirmed_actual_micros': None, 'reservations': [{**obj(row),'linked_attempt_id':linked_rows.get(row.id)} for row in rows],
+                'attempts': [{'id':a.id,'job_id':a.job_id,'provider':a.provider,'category':a.category,'status':a.status,'reviewed_at':a.reviewed_at,
                               'estimate_micros':a.estimate_micros,'reserved_micros':a.reserved_micros,
                               'confirmed_micros':a.confirmed_micros,'evidence_kind':a.evidence_kind,'created_at':a.created_at}
-                             for a in attempts]}
+                             for a in attempts],
+                'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in previews),
+                                        *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors)]}
+
+class ExposureReview(BaseModel):
+    checked_provider: Literal[True]
+
+@app.post('/api/usage/exposure/{kind}/{identifier}/review')
+def review_exposure(kind: Literal['attempt','reservation','voice_preview','director'], identifier: str, data: ExposureReview):
+    """Acknowledge a checked estimate without claiming a provider-confirmed charge."""
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        if kind in ('attempt','reservation'):
+            if not identifier.isascii() or not identifier.isdigit() or len(identifier)>19 or int(identifier)>9223372036854775807: raise HTTPException(404,'Exposure not found')
+            record=require(db,ProviderAttempt if kind=='attempt' else UsageReservation,int(identifier))
+            if kind=='reservation' and db.scalar(select(ProviderAttempt.id).where(ProviderAttempt.legacy_reservation_id==record.id)):
+                raise HTTPException(409,'Review the associated provider attempt instead')
+            if kind=='attempt' and record.confirmed_micros is not None: raise HTTPException(409,'This attempt already has a confirmed charge')
+            job=require(db,Job,record.job_id)
+            if job.status in ('queued','running','scheduled','paused'):
+                raise HTTPException(409,'Wait until the associated job is inactive before reviewing its exposure')
+        else:
+            try: key=str(UUID(identifier))
+            except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
+            record=require(db,PaidVoicePreviewAttempt if kind=='voice_preview' else PaidDirectorAttempt,key)
+            if record.status=='intent' and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
+                raise HTTPException(409,'This request may still be running. Check again later before reviewing it.')
+        if record.reviewed_at is None:
+            record.reviewed_at=datetime.now(timezone.utc).replace(tzinfo=None);db.commit()
+        return {'reviewed_at':record.reviewed_at,'confirmed_charge':False,
+                'note':'Prior-month exposure is no longer reserved; the actual charge remains unknown.'}
 
 @app.get('/api/cost-capabilities')
 def cost_capabilities():

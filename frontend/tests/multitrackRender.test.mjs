@@ -107,6 +107,7 @@ test('spending status remains explicitly disabled before capability data loads',
     const html=renderToStaticMarkup(React.createElement(Usage));
     assert.match(html,/Paid generation is disabled/);
     assert.match(html,/Estimates and reservations are not confirmed charges/);
+    assert.match(html,/Review does not confirm the charge/);
   } finally {rmSync(target,{force:true})}
 });
 

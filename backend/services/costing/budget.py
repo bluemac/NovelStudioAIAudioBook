@@ -5,7 +5,7 @@ still have been billed. Amounts are configured estimates, not provider invoices.
 """
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from ...database.db import Session
 from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt
 
@@ -46,18 +46,22 @@ def monthly_reserved(db) -> int:
     cutoff = month_start()
     settled_before_cutoff = (select(ProviderAttempt.id).where(
         ProviderAttempt.legacy_reservation_id == UsageReservation.id,
-        ProviderAttempt.confirmed_micros.is_not(None), ProviderAttempt.updated_at < cutoff).exists())
+        or_(and_(ProviderAttempt.confirmed_micros.is_not(None), ProviderAttempt.updated_at < cutoff),
+            and_(ProviderAttempt.confirmed_micros.is_(None), ProviderAttempt.reviewed_at.is_not(None), ProviderAttempt.created_at < cutoff))).exists())
     legacy = int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros), 0)).where(
-        or_(UsageReservation.created_at >= cutoff, ~settled_before_cutoff))) or 0)
+        or_(UsageReservation.created_at >= cutoff, and_(~settled_before_cutoff, UsageReservation.reviewed_at.is_(None))))) or 0)
     exposure = case((ProviderAttempt.confirmed_micros > ProviderAttempt.reserved_micros, ProviderAttempt.confirmed_micros), else_=ProviderAttempt.reserved_micros)
     incremental = case((ProviderAttempt.legacy_reservation_id.is_not(None), exposure - ProviderAttempt.reserved_micros), else_=exposure)
     extra = int(db.scalar(select(func.coalesce(func.sum(incremental), 0)).where(or_(
-        ProviderAttempt.created_at >= cutoff, ProviderAttempt.confirmed_micros.is_(None),
-        ProviderAttempt.updated_at >= cutoff))) or 0)
-    # Preview attempts have no trusted charge receipt, so retain their exposure
-    # across month boundaries just like other unresolved paid requests.
-    previews = int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros), 0))) or 0)
-    directors = int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros), 0))) or 0)
+        ProviderAttempt.created_at >= cutoff,
+        and_(ProviderAttempt.confirmed_micros.is_(None), ProviderAttempt.reviewed_at.is_(None)),
+        and_(ProviderAttempt.confirmed_micros.is_not(None), ProviderAttempt.updated_at >= cutoff)))) or 0)
+    # A user's review is not a receipt. It only removes reviewed prior-month
+    # estimates from this month's application reservation total.
+    previews = int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros), 0)).where(
+        or_(PaidVoicePreviewAttempt.created_at>=cutoff,PaidVoicePreviewAttempt.reviewed_at.is_(None)))) or 0)
+    directors = int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros), 0)).where(
+        or_(PaidDirectorAttempt.created_at>=cutoff,PaidDirectorAttempt.reviewed_at.is_(None)))) or 0)
     return legacy + extra + previews + directors
 
 def _reserve_image(db, job, price_micros: int, provider: str):
@@ -152,6 +156,7 @@ def record_runpod_submission(intent_id: int, remote_id: str) -> None:
         attempt = db.scalar(select(ProviderAttempt).where(ProviderAttempt.legacy_reservation_id == intent.reservation_id))
         if attempt:
             attempt.remote_id = remote_id
+            attempt.reviewed_at = None
             if attempt.confirmed_micros is None and attempt.status not in ('cancelled_uncertain', 'response_received'): attempt.status = 'submitted'
         db.commit()
 
@@ -164,8 +169,9 @@ def record_provider_usage(reservation_id: int | None, usage: dict | None) -> Non
         if reservation:
             # Token usage is reported by the provider; the dollar amount remains an estimate.
             reservation.status = 'response_received'
+            reservation.reviewed_at = None
             filtered = {k: v for k, v in (usage or {}).items() if k in ('input_tokens', 'output_tokens', 'total_tokens') and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1000000000}
             reservation.usage_json = json.dumps(filtered, separators=(',', ':')) if filtered else None
             attempt = db.scalar(select(ProviderAttempt).where(ProviderAttempt.legacy_reservation_id == reservation_id))
-            if attempt and attempt.confirmed_micros is None: attempt.status = 'response_received'
+            if attempt and attempt.confirmed_micros is None: attempt.status = 'response_received'; attempt.reviewed_at = None
             db.commit()

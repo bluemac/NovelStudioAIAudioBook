@@ -37,6 +37,7 @@ class PaidVoicePreviewAttempt(Base):
     estimate_token: Mapped[str] = mapped_column(String(64))
     estimate_micros: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(30), default='intent')
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 class PaidDirectorAttempt(Base):
@@ -47,6 +48,7 @@ class PaidDirectorAttempt(Base):
     estimate_micros: Mapped[int] = mapped_column(Integer)
     plan_revision: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(30), default='intent')
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 class Novel(Base):
@@ -147,6 +149,7 @@ class UsageReservation(Base):
     amount_micros: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(30), default='reserved')
     usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
 
 class RecurringSeries(Base):
@@ -187,6 +190,7 @@ class ProviderAttempt(Base):
     remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     evidence_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     evidence_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 

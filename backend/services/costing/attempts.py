@@ -70,6 +70,7 @@ def record_submission(attempt_id: int, remote_id: str) -> None:
             raise RuntimeError('Attempt already has a different remote ID')
         if attempt.status not in ('intent','uncertain','cancelled_uncertain','response_received','confirmed'): raise RuntimeError('Attempt cannot accept a submission ID')
         attempt.remote_id=remote_id
+        attempt.reviewed_at=None
         if attempt.status not in ('cancelled_uncertain','response_received','confirmed'): attempt.status='submitted'
         db.commit()
 
@@ -79,6 +80,7 @@ def mark_uncertain(attempt_id: int, *, cancelled: bool = False) -> None:
         db.execute(text('BEGIN IMMEDIATE')); attempt=db.get(ProviderAttempt,attempt_id)
         if not attempt: raise RuntimeError('Provider attempt not found')
         if attempt.confirmed_micros is not None: return
+        attempt.reviewed_at=None
         if cancelled or attempt.status=='cancelled_uncertain': attempt.status='cancelled_uncertain'
         else: attempt.status='uncertain'
         db.commit()
@@ -90,7 +92,10 @@ def record_response(attempt_id: int) -> None:
         db.execute(text('BEGIN IMMEDIATE')); attempt=db.get(ProviderAttempt,attempt_id)
         if not attempt: raise RuntimeError('Provider attempt not found')
         if attempt.legacy_reservation_id is not None: raise RuntimeError('Use the image adapter to record a legacy response')
-        if attempt.confirmed_micros is None and attempt.status!='cancelled_uncertain': attempt.status='response_received'; db.commit()
+        if attempt.confirmed_micros is None:
+            if attempt.status!='cancelled_uncertain': attempt.status='response_received'
+            attempt.reviewed_at=None
+            db.commit()
 
 
 def record_confirmed_charge(attempt_id: int, amount_micros: int, *, evidence_kind: str, evidence_reference: str) -> None:
@@ -110,4 +115,5 @@ def record_confirmed_charge(attempt_id: int, amount_micros: int, *, evidence_kin
         # further episode/monthly reservations using the larger exposure.
         job.reserved_micros+=max(0,amount_micros-attempt.reserved_micros)
         attempt.confirmed_micros=amount_micros; attempt.evidence_kind=evidence_kind; attempt.evidence_reference=evidence_reference
+        attempt.reviewed_at=None
         attempt.status='confirmed'; db.commit()
