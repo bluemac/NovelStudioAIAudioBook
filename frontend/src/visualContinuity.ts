@@ -1,0 +1,27 @@
+/** Suggest only chapter-valid, explicitly named visual facts for user review. */
+type Fact={category:string;subject:string;content:string;start_chapter:number;end_chapter:number|null};
+type Scene={characters?:string[];visual_prompt:string};
+const visualCategories=new Set(['appearance','clothing','injury','weapon']);
+const normalized=(value:string)=>value.normalize('NFKC').trim().replace(/\s+/gu,' ').toLocaleLowerCase();
+export function suggestVisualContinuity(scenes:Scene[],facts:Fact[],chapterNumber:number):{index:number;text:string}[]{
+ if(!Array.isArray(scenes)||!Array.isArray(facts)||!Number.isSafeInteger(chapterNumber)||chapterNumber<1)return [];
+ const bySubject=new Map<string,Fact[]>();
+ for(const fact of facts){
+  if(!fact||!visualCategories.has(fact.category)||typeof fact.subject!=='string'||typeof fact.content!=='string'||!fact.content.trim()||!Number.isSafeInteger(fact.start_chapter)||fact.start_chapter>chapterNumber||fact.start_chapter<1||(fact.end_chapter!==null&&(!Number.isSafeInteger(fact.end_chapter)||fact.end_chapter<chapterNumber)))continue;
+  const subject=normalized(fact.subject);if(!subject)continue;
+  const existing=bySubject.get(subject);if(existing)existing.push(fact);else bySubject.set(subject,[fact]);
+ }
+ const result:{index:number;text:string}[]=[];
+ scenes.forEach((scene,index)=>{
+  if(!scene||typeof scene.visual_prompt!=='string'||!Array.isArray(scene.characters))return;
+  const names=new Set(scene.characters.filter(name=>typeof name==='string').map(normalized).filter(Boolean));
+  const included=new Set<string>();let prompt=scene.visual_prompt;let added=0;
+  for(const name of names)for(const fact of bySubject.get(name)||[]){
+   if(added>=10)break;
+   const detail=`${fact.subject.trim()}: ${fact.content.trim()}`;const key=normalized(detail);
+   if(included.has(key)||normalized(prompt).includes(key)||prompt.length+detail.length+2>8000)continue;
+   included.add(key);result.push({index,text:detail});prompt+=`; ${detail}`;added++;
+  }
+ });
+ return result;
+}

@@ -38,5 +38,11 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   const referenceTree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[{id:7,character_name:'Rowan',label:'Front'}],imageProvider:'runpod'});
   const apply=walk(referenceTree).find(node=>node.type==='button'&&JSON.stringify(node.props.children).includes('unambiguous references'));
   assert.equal(apply.props.disabled,false);apply.props.onClick();assert.equal(changed.scenes[0].reference_item_id,7);
+  plan.scenes[0].characters=['Rowan'];
+  const visualTree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock',chapterNumber:2,facts:[{category:'appearance',subject:'Rowan',content:'silver hair',start_chapter:1,end_chapter:null},{category:'injury',subject:'Rowan',content:'future scar',start_chapter:3,end_chapter:null}]});
+  const addFacts=walk(visualTree).find(node=>node.type==='button'&&node.props.children==='Add these facts to visual prompts');
+  assert.equal(addFacts.props.disabled,false);addFacts.props.onClick();
+  assert.ok(changed.scenes[0].visual_prompt.includes('Rowan: silver hair'));
+  assert.ok(!changed.scenes[0].visual_prompt.includes('future scar'));
  } finally {rmSync(target,{force:true})}
 });
