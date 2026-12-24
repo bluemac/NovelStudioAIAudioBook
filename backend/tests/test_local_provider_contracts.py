@@ -124,6 +124,6 @@ def test_voice_settings_snapshotted_on_queue_and_paid_voice_rejected(client, mon
 def test_capabilities_do_not_advertise_unimplemented_paid_services(client):
     capabilities=client.get('/api/providers/capabilities').json()
     assert capabilities['voice']['openai'] == 'unavailable'
-    assert capabilities['sound']['elevenlabs'] == 'unavailable'
+    assert capabilities['sound']['elevenlabs'] == 'paid library effects; live compatibility unverified'
     assert capabilities['music']['licensed_catalog'].startswith('unavailable')
     assert capabilities['image_details']['paid_generation'] == 'disabled'

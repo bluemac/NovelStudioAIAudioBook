@@ -129,7 +129,7 @@ def require(db, cls, id):
 @app.get('/api/health')
 def health():
     with Session() as db: preferences = provider_selections(db)
-    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled', 'video':preferences['video'] or os.environ.get('VIDEO_PROVIDER', 'none'), 'sound':'local procedural and uploaded audio'}}
+    return {'status':'ok', 'providers': {'director':preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock'), 'voice':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'image':preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled', 'video':preferences['video'] or os.environ.get('VIDEO_PROVIDER', 'none'), 'sound':'uploaded, local, or paid ElevenLabs effects'}}
 @app.get('/api/providers/status')
 def check_provider_status():
     with Session() as db: preferences = provider_selections(db)
@@ -174,7 +174,7 @@ def image_capabilities():
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
             'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
-            'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
+            'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'paid library effects; live compatibility unverified'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
             'image_details':{'seed_supported':provider in ('comfyui', 'runpod'), 'paid_generation':'enabled' if paid_generation_enabled() else 'disabled'},
             'reference_conditioning':{'supported':provider in ('comfyui', 'runpod'),
