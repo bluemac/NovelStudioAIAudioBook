@@ -65,3 +65,32 @@ def test_long_unbroken_word_and_quoted_dialogue_are_not_altered():
     assert all(s.speaker == 'Mira' for s in spoken)
     assert all(s.pause_after == 0 for s in spoken[:-1])
     assert preserves_full_source(source, plan)
+
+
+def test_full_plan_director_splits_long_speech_without_losing_metadata(monkeypatch):
+    import httpx
+    from backend.providers import director
+    from backend.schemas import Plan, Scene, Segment
+
+    speech = ('Run toward the open gate. ' * 300).strip()
+    source = f'“{speech}”'
+    original = Segment(kind='dialogue',speaker='Mira',text=speech,emotion='fear',pause_after=0.8)
+    plan = Plan(scenes=[Scene(id='scene-1',chapter_id=1,description='A warning',
+        visual_prompt='fantasy',segments=[original])])
+    monkeypatch.setattr(director,'bounded_post',lambda *args,**kwargs:httpx.Response(200,json={'message':{'content':plan.model_dump_json()}},request=httpx.Request('POST','http://localhost/fixture')))
+    result = director.OllamaDirector('http://localhost:11434','fixture').analyze(1,source,'fantasy')
+    segments = result.scenes[0].segments
+    assert len(segments)>1 and ''.join(s.text for s in segments)==speech
+    assert len({s.id for s in segments})==len(segments)
+    assert all(s.speaker=='Mira' and s.emotion=='fear' and s.speaker_needs_review for s in segments)
+    assert all(s.pause_after==0 for s in segments[:-1]) and segments[-1].pause_after==0.8
+    assert director.preserves_full_source(source,result)
+
+
+def test_full_plan_splitting_does_not_invent_subtitle_alignment():
+    from backend.providers.director import split_model_speech
+    from backend.schemas import Plan, Scene, Segment
+
+    segment=Segment(kind='narration',speaker='Narrator',text='word '*1200,subtitle_text='A custom caption')
+    plan=Plan(scenes=[Scene(id='1',chapter_id=1,description='A scene',visual_prompt='fantasy',segments=[segment])])
+    assert len(split_model_speech(plan).scenes[0].segments)==1

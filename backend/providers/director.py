@@ -2,12 +2,13 @@
 import json
 import os
 import zlib
+from uuid import uuid4
 from typing import Protocol, Literal, Annotated
 from urllib.parse import urlsplit
 import httpx
 from pydantic import BaseModel, Field
 from ..schemas import Plan
-from ..agents.director.director import analyze, conflicting_speaker_tags, is_pronoun
+from ..agents.director.director import analyze, conflicting_speaker_tags, is_pronoun, split_long_segment
 from ..agents.continuity.memory import mentions_subject, matching_text
 
 class DirectorProvider(Protocol):
@@ -161,6 +162,27 @@ def preserves_full_source(text: str, plan: Plan) -> bool:
             open_quote = quoted_kind = None
     return cursor == len(source) and open_quote is None
 
+
+def split_model_speech(plan: Plan) -> Plan:
+    """Keep full-plan model output usable with per-request speech limits.
+
+    Explicit subtitle overrides and timing targets remain untouched because
+    splitting them would require inventing an alignment chosen by the user.
+    """
+    for scene in plan.scenes:
+        result = []
+        for segment in scene.segments:
+            chunks = ([segment.text] if segment.subtitle_text is not None or segment.start_offset is not None
+                      else split_long_segment(segment.text))
+            for index, chunk in enumerate(chunks):
+                result.append(segment.model_copy(deep=True, update={
+                    'id': segment.id if index == 0 else uuid4(),
+                    'text': chunk,
+                    'pause_after': segment.pause_after if index == len(chunks) - 1 else 0,
+                }))
+        scene.segments = result
+    return Plan.model_validate(plan.model_dump())
+
 class OllamaDirector:
     def __init__(self, url: str, model: str, timeout: float = 600, mode: str = 'full'):
         parsed = urlsplit(url)
@@ -199,7 +221,7 @@ class OllamaDirector:
             for segment in scene.segments:
                 if segment.kind in ('dialogue', 'thought'):
                     segment.speaker_needs_review = True
-        return plan
+        return split_model_speech(plan)
 
 
     def analyze_indexed(self, chapter_id: int, text: str, style: str, context: list[dict] | None = None) -> Plan:

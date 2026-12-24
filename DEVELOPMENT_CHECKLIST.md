@@ -23,7 +23,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   inferred segment for review, and preserve ambiguous conflicting thought tags.
   Offline analysis splits long narration and quoted speech at word boundaries
   while preserving text, attribution, and quotation-aware fidelity checks;
-  exceptionally long unbroken words still need manual correction.
+  full-plan local Director results also split ordinary long speech unless it
+  has explicit timing or subtitle overrides. Exceptionally long unbroken words
+  and overridden segments still need manual correction.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
