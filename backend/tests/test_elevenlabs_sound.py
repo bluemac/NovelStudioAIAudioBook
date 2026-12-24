@@ -69,6 +69,33 @@ def test_paid_sound_requires_approval_and_is_idempotent(client,monkeypatch,sound
     assert client.get(base).json()[0]['source_type']=='elevenlabs'
     assert client.get('/api/usage').json()['monthly_reserved_micros']>=100000
     assert len(calls)==1
+    # The saved sound can be selected by a scene and snapshotted into an
+    # episode job without executing the worker or rendering media.
+    chapter=client.post(f'/api/novels/{sound_project}/chapters',json={'title':'One','number':1,'text':'Rain falls.'}).json()
+    chapter_path=f"/api/chapters/{chapter['id']}"
+    plan=client.post(chapter_path+'/analyze').json()
+    plan['scenes'][0]['sound_cues']=[{'asset_id':response.json()['sound_id'],'offset':0,'volume':0.4}]
+    assert client.put(chapter_path+'/plan',json=plan).status_code==200
+    queued=client.post(chapter_path+'/jobs',json={'resolution':'preview'})
+    assert queued.status_code==202,queued.text
+    from backend.models import Job
+    from backend.database.db import Session
+    import json
+    with Session() as db:
+        job=db.get(Job,queued.json()['id'])
+        paths=json.loads(job.sound_snapshot)
+        job.status='cancelled';db.commit()
+    assert str(response.json()['sound_id']) in paths
+    # Prior-month unknown charges stay reserved until explicitly reviewed;
+    # review must not falsely claim the provider's charge is confirmed.
+    from datetime import datetime
+    from backend.models import PaidSoundAttempt
+    with Session() as db:
+        db.get(PaidSoundAttempt,key).created_at=datetime(2000,1,1);db.commit()
+    before=client.get('/api/usage').json()['monthly_reserved_micros']
+    reviewed=client.post(f'/api/usage/exposure/sound/{key}/review',json={'checked_provider':True})
+    assert reviewed.status_code==200 and reviewed.json()['confirmed_charge'] is False
+    assert client.get('/api/usage').json()['monthly_reserved_micros']==before-100000
 
 
 def test_paid_sound_uncertain_response_is_not_resubmitted(client,monkeypatch,sound_project):
