@@ -31,14 +31,18 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
     if mode=='cinematic':candidates=[pair for pair in candidates if pair[1].animation_priority>0]
     for index,scene in candidates:
         desired=scene_seconds(scene)
-        if desired>10 or not scene.animation_prompt.strip() or scene.parallax_mask_asset_id is not None or scene.visual_cuts or scene.visual_effects:
+        if not scene.animation_prompt.strip() or scene.parallax_mask_asset_id is not None or scene.visual_cuts or scene.visual_effects:
             skipped.append(str(scene.timeline_id));continue
-        clip_seconds=6 if desired<=6 else 10
-        cost=settings.price_6s_micros if clip_seconds==6 else settings.price_10s_micros
-        if clip_seconds>seconds_left or cost>budget_left:
+        preferred=6 if desired<=6 else 10
+        choices=[preferred] if preferred==6 else [10,6]
+        available=[(seconds,settings.price_6s_micros if seconds==6 else settings.price_10s_micros)
+                   for seconds in choices if seconds<=seconds_left and
+                   (settings.price_6s_micros if seconds==6 else settings.price_10s_micros)<=budget_left]
+        if not available:
             skipped.append(str(scene.timeline_id));continue
+        clip_seconds,cost=available[0]
         allocations.append({'scene_id':str(scene.timeline_id),'scene_index':index,'priority':scene.animation_priority,
-            'estimated_scene_seconds':desired,'allocated_seconds':clip_seconds,'estimated_cost_micros':cost,'partial':False})
+            'estimated_scene_seconds':desired,'allocated_seconds':clip_seconds,'estimated_cost_micros':cost,'partial':desired>clip_seconds})
         seconds_left-=clip_seconds;budget_left-=cost
     allocations.sort(key=lambda item:item['scene_index'])
     binding={'chapter_id':chapter_id,'revision':revision,'plan':plan.model_dump(mode='json'),'mode':mode,
@@ -48,4 +52,4 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
     return {'mode':mode,'plan_revision':revision,'estimate_token':token,'allocations':allocations,'skipped_scene_ids':skipped,
         'estimated_seconds':sum(item['allocated_seconds'] for item in allocations),
         'estimated_cost_micros':sum(item['estimated_cost_micros'] for item in allocations),'confirmed_cost_micros':None,
-        'generation_available':False,'note':'Planning only. Fixed 6/10 second clips; actual speech timing can cause still-image fallback. Provider invoices can exceed estimates.'}
+        'generation_available':False,'note':'Planning only. Fixed 6/10 second clips; longer measured scenes hold the final frame after the clip. Incompatible scene effects use a still-image fallback. Provider invoices can exceed estimates.'}

@@ -563,7 +563,9 @@ def produce_with_inputs(job_id, input_dir):
             raise RuntimeError('Mask-based parallax cannot be combined with generated animation')
         animation_path = None
         animation_status = 'economy'
-        if animation and not scene.visual_cuts and not scene.visual_effects and d <= animation['allocated_seconds']:
+        animation_partial = False
+        paid_animation = bool(video_settings and video_settings.provider == 'runpod_hailuo')
+        if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
             # Actual measured scene duration must fit the immutable approved allocation.
             paid_video = video_settings.provider == 'runpod_hailuo'
             clip_duration = int(animation['allocated_seconds']) if paid_video else d
@@ -605,6 +607,7 @@ def produce_with_inputs(job_id, input_dir):
                     ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
                     marker.unlink(missing_ok=True)
                 animation_status = video_settings.provider
+                animation_partial = paid_video and d > clip_duration
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
                 if paid_video: raise
@@ -617,7 +620,7 @@ def produce_with_inputs(job_id, input_dir):
         elif animation:
             animation_status = 'economy_fallback'
         lip_status = 'not_requested' if not lip_settings else 'unsupported_scene'
-        if (lip_settings and animation_path and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
+        if (lip_settings and animation_path and not animation_partial and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
                 and scene.segments[0].speaker != 'Narrator' and not scene.sound_cues and not scene.music_clips
                 and (scene.segments[0].start_offset or 0) == 0):
             sync_key = hashlib.sha256(json.dumps({'job':job_id, 'scene':str(scene.timeline_id),
@@ -655,7 +658,7 @@ def produce_with_inputs(job_id, input_dir):
         if scene.parallax_mask_asset_id is not None and (animation_path or si in regenerated or scene.visual_cuts):
             raise RuntimeError('Mask-based parallax requires its original still illustration without cuts or animation')
         if animation_path:
-            filters = f'tpad=stop_mode=clone:stop_duration=0.15,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
+            filters = f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
             run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
         elif scene.parallax_mask_asset_id is not None:
             relative = image_paths.get(str(scene.parallax_mask_asset_id))
@@ -732,7 +735,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

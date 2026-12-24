@@ -12,7 +12,8 @@ from backend.models import Job
 
 
 @pytest.mark.parametrize('failed',[False,True])
-def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client,monkeypatch,tmp_path,failed):
+@pytest.mark.parametrize('partial',[False,True])
+def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client,monkeypatch,tmp_path,failed,partial):
     monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
     novel=client.post('/api/novels',json={'title':'Synthetic animation'}).json()
     chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The gate opens.'}).json()
@@ -30,8 +31,11 @@ def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client
     monkeypatch.setattr(worker,'ROOT',tmp_path)
     monkeypatch.setattr(worker.media,'speech',lambda text,voice,path,*args:Path(path).write_bytes(b'synthetic speech'))
     monkeypatch.setattr(worker,'ensure_audio_cache_integrity',lambda *args:None)
-    monkeypatch.setattr(worker,'duration',lambda path:1.0)
-    monkeypatch.setattr(worker,'run',lambda args:Path(args[-1]).write_bytes(b'synthetic output'))
+    monkeypatch.setattr(worker,'duration',lambda path:12.0 if partial else 1.0)
+    commands=[]
+    def fake_run(args):
+        commands.append(args);Path(args[-1]).write_bytes(b'synthetic output')
+    monkeypatch.setattr(worker,'run',fake_run)
     image=io.BytesIO();Image.new('RGB',(64,64),'blue').save(image,format='PNG')
     class ImageProvider:
         def generate(self,prompt,output,check_cancel):output.write_bytes(image.getvalue())
@@ -47,3 +51,8 @@ def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client
     result=client.get(f'/api/jobs/{job_id}').json()
     assert result['status']==('failed' if failed else 'completed'),result['error']
     assert len(calls)==1
+    if not failed:
+        manifest=json.loads((tmp_path/'episodes'/str(job_id)/'timeline.json').read_text())
+        assert manifest['scenes'][0]['animation']['partial'] is partial
+        filters=[argument for command in commands for argument in command if isinstance(argument,str) and 'tpad=stop_mode=clone' in argument]
+        assert filters and ('stop_duration=12.150' in filters[0] if partial else 'stop_duration=1.150' in filters[0])

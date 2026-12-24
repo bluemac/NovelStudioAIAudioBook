@@ -18,10 +18,13 @@ def test_hailuo_allocations_respect_clip_lengths_budget_and_priority(monkeypatch
     assert changed['estimated_seconds']==6 and changed['estimate_token']!=quote['estimate_token']
 
 
-def test_hailuo_skips_incompatible_or_long_scenes(monkeypatch):
+def test_hailuo_allocates_partial_animation_to_long_scenes(monkeypatch):
     monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
     plan=analyze(1,'First scene.\n\nSecond scene.','fantasy')
     plan.scenes[0].estimated_duration=11;plan.scenes[0].animation_prompt='Motion'
     plan.scenes[1].estimated_duration=4;plan.scenes[1].animation_prompt=''
     result=estimate_hailuo(plan,1,1,'full',100,1000000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
-    assert result['allocations']==[] and len(result['skipped_scene_ids'])==2
+    assert len(result['allocations'])==1 and len(result['skipped_scene_ids'])==1
+    assert result['allocations'][0]['allocated_seconds']==10 and result['allocations'][0]['partial']
+    shorter=estimate_hailuo(plan,1,1,'full',6,100000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
+    assert shorter['allocations'][0]['allocated_seconds']==6 and shorter['allocations'][0]['partial']

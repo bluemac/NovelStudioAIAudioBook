@@ -63,7 +63,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   worker reserves before submission, resumes known remote IDs without a second
   POST, and records exact provider costs where returned. A paid request failure
   fails the job for recovery rather than silently completing with a still.
-  Worker tests are synthetic; live provider compatibility and playback are not verified.
+  Longer scenes can now use a budgeted partial clip followed by a held frame; lip sync is skipped for partial clips. Worker tests are synthetic; live provider compatibility and playback are not verified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
