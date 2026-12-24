@@ -66,7 +66,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   worker reserves before submission, resumes known remote IDs without a second
   POST, and records exact provider costs where returned. A paid request failure
   fails the job for recovery rather than silently completing with a still.
-  Longer scenes can now use a budgeted partial clip followed by a held frame; lip sync is skipped for partial clips, and completed scene previews report partial animation. Worker tests are synthetic; live provider compatibility and playback are not verified.
+  Full mode can now allocate up to 20 budgeted clips per scene; clips reuse the same starting illustration and may jump. Longer measured scenes hold the last frame. Lip sync is skipped for partial or multi-clip scenes, and completed scene previews report partial animation. Worker tests are synthetic; live provider compatibility and playback are not verified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
@@ -91,7 +91,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 694 backend tests passed with 31 skipped; 82 frontend
+Latest full integration run: 698 backend tests passed with 31 skipped; 84 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

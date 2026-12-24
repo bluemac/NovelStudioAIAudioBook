@@ -25,6 +25,18 @@ def test_hailuo_allocates_partial_animation_to_long_scenes(monkeypatch):
     plan.scenes[1].estimated_duration=4;plan.scenes[1].animation_prompt=''
     result=estimate_hailuo(plan,1,1,'full',100,1000000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
     assert len(result['allocations'])==1 and len(result['skipped_scene_ids'])==1
-    assert result['allocations'][0]['allocated_seconds']==10 and result['allocations'][0]['partial']
+    assert result['allocations'][0]['allocated_seconds']==16 and result['allocations'][0]['clips']==[10,6]
+    assert not result['allocations'][0]['partial']
     shorter=estimate_hailuo(plan,1,1,'full',6,100000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
     assert shorter['allocations'][0]['allocated_seconds']==6 and shorter['allocations'][0]['partial']
+
+
+def test_full_allocation_respects_duration_budget_and_clip_limit(monkeypatch):
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    plan=analyze(1,'One scene.','fantasy');scene=plan.scenes[0]
+    scene.estimated_duration=300;scene.animation_prompt='Motion'
+    settings=HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000)
+    result=estimate_hailuo(plan,1,1,'full',3600,100000000,settings)
+    allocation=result['allocations'][0]
+    assert len(allocation['clips'])==20 and allocation['allocated_seconds']==200 and allocation['partial']
+    assert result['estimated_cost_micros']==4000000

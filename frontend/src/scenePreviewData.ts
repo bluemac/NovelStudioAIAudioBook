@@ -11,6 +11,7 @@ export function validTiming(value:unknown):boolean {
     object(scene) && index(scene.index) && number(scene.start) && number(scene.duration) &&
     (scene.animation == null || (object(scene.animation) && optionalString(scene.animation.status) &&
       (scene.animation.partial === undefined || typeof scene.animation.partial === 'boolean') &&
+      (scene.animation.clip_count === undefined || index(scene.animation.clip_count)) &&
       (scene.animation.allocated_seconds === undefined || number(scene.animation.allocated_seconds)))) &&
     Array.isArray(scene.speech) && scene.speech.every((track:unknown) =>
       object(track) && index(track.index) && typeof track.kind === 'string' && typeof track.speaker === 'string' && number(track.start) && number(track.end) && optionalString(track.voice_provider) && optionalString(track.voice_id)) &&

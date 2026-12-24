@@ -562,65 +562,86 @@ def produce_with_inputs(job_id, input_dir):
         if animation and scene.parallax_mask_asset_id is not None:
             raise RuntimeError('Mask-based parallax cannot be combined with generated animation')
         animation_path = None
+        animation_paths = []
         animation_status = 'economy'
         animation_partial = False
         paid_animation = bool(video_settings and video_settings.provider == 'runpod_hailuo')
         if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
-            # Actual measured scene duration must fit the immutable approved allocation.
             paid_video = video_settings.provider == 'runpod_hailuo'
-            clip_duration = int(animation['allocated_seconds']) if paid_video else d
-            if paid_video and (clip_duration not in (6,10) or animation['allocated_seconds'] != clip_duration):
-                raise RuntimeError('The saved RunPod animation allocation is invalid')
-            video_identity={'job':job_id, 'scene':str(scene.timeline_id),
-                'image_sha256':hashlib.sha256(pic.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
-                'duration':d, 'settings':video_settings.model_dump()}
-            if paid_video: video_identity['clip_duration']=clip_duration
-            digest = hashlib.sha256(json.dumps(video_identity,sort_keys=True).encode()).hexdigest()
-            animation_path = cache / ('video-' + digest + '.mp4')
-            marker = cache / ('video-' + digest + '.pending')
-            temp_video = (folder if paid_video else cache) / ('video-' + digest + '.tmp.mp4')
-            if paid_video and (temp_video.exists() or temp_video.is_symlink()):
-                raise RuntimeError('A previous temporary animation file needs review before retrying')
+            if paid_video:
+                durations = animation.get('clips', [animation['allocated_seconds']])
+                if (not isinstance(durations,list) or not durations or len(durations)>20 or
+                    any(isinstance(value,bool) or value not in (6,10) for value in durations) or
+                    sum(durations)!=animation['allocated_seconds']):
+                    raise RuntimeError('The saved RunPod animation allocation is invalid')
+                durations = [int(value) for value in durations]
+            else:
+                durations = [d]
+            covered = 0.0
             try:
-                if animation_path.exists() or animation_path.is_symlink():
-                    ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
-                    probe_video(animation_path, clip_duration)
-                    marker.unlink(missing_ok=True)
-                else:
-                    ensure_missing_cache_may_be_created(animation_path, 'animation')
-                    if not paid_video and (marker.exists() or marker.is_symlink()):
-                        raise RuntimeError('A previous local animation submission has an unknown outcome; review it before retrying')
-                    with provider_slot('comfyui' if video_settings.provider == 'comfyui_svd' else 'video', lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))):
-                        checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
-                        if not paid_video:
-                            with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
-                        with provider_failure_boundary('animation'):
-                            check=lambda: checkpoint(job_id, f'Animating scene {si+1} of {len(plan.scenes)}', 5 + int(75 * si / len(plan.scenes)))
-                            if paid_video:
-                                price=video_settings.price_6s_micros if clip_duration==6 else video_settings.price_10s_micros
-                                generate_paid_video(job_id,'scene:'+str(scene.timeline_id),digest,price,approved_estimate_token,
-                                    pic,scene.animation_prompt,clip_duration,temp_video,check)
-                            else:
-                                provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
-                                provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)
-                    temp_video.replace(animation_path)
-                    ensure_cache_integrity(animation_path, 'animation', check_asset_cancel)
-                    marker.unlink(missing_ok=True)
+                for clip_index, clip_duration in enumerate(durations):
+                    if covered >= d: break
+                    clip_stage = (f'Animating scene {si+1} of {len(plan.scenes)} (clip {clip_index+1} of up to {len(durations)})'
+                                  if len(durations)>1 else f'Animating scene {si+1} of {len(plan.scenes)}')
+                    video_identity={'job':job_id, 'scene':str(scene.timeline_id),
+                        'image_sha256':hashlib.sha256(pic.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
+                        'duration':d, 'settings':video_settings.model_dump()}
+                    if paid_video: video_identity['clip_duration']=clip_duration
+                    # Preserve the first clip's identity for previously queued jobs.
+                    if clip_index: video_identity['clip_index']=clip_index
+                    digest = hashlib.sha256(json.dumps(video_identity,sort_keys=True).encode()).hexdigest()
+                    clip_path = cache / ('video-' + digest + '.mp4')
+                    marker = cache / ('video-' + digest + '.pending')
+                    temp_video = (folder if paid_video else cache) / ('video-' + digest + '.tmp.mp4')
+                    if paid_video and (temp_video.exists() or temp_video.is_symlink()):
+                        raise RuntimeError('A previous temporary animation file needs review before retrying')
+                    try:
+                        if clip_path.exists() or clip_path.is_symlink():
+                            ensure_cache_integrity(clip_path, 'animation', check_asset_cancel)
+                            probe_video(clip_path, clip_duration)
+                            marker.unlink(missing_ok=True)
+                        else:
+                            ensure_missing_cache_may_be_created(clip_path, 'animation')
+                            if not paid_video and (marker.exists() or marker.is_symlink()):
+                                raise RuntimeError('A previous local animation submission has an unknown outcome; review it before retrying')
+                            with provider_slot('comfyui' if video_settings.provider == 'comfyui_svd' else 'video', lambda: checkpoint(job_id, clip_stage, 5 + int(75 * si / len(plan.scenes)))):
+                                checkpoint(job_id, clip_stage, 5 + int(75 * si / len(plan.scenes)))
+                                if not paid_video:
+                                    with marker.open('x') as pending: pending.write('Submission outcome may be unknown; do not automatically resubmit.')
+                                with provider_failure_boundary('animation'):
+                                    check=lambda: checkpoint(job_id, clip_stage, 5 + int(75 * si / len(plan.scenes)))
+                                    if paid_video:
+                                        price=video_settings.price_6s_micros if clip_duration==6 else video_settings.price_10s_micros
+                                        item='scene:'+str(scene.timeline_id)+(f':clip:{clip_index}' if clip_index else '')
+                                        generate_paid_video(job_id,item,digest,price,approved_estimate_token,
+                                            pic,scene.animation_prompt,clip_duration,temp_video,check)
+                                    else:
+                                        provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
+                                        provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)
+                            temp_video.replace(clip_path)
+                            ensure_cache_integrity(clip_path, 'animation', check_asset_cancel)
+                            marker.unlink(missing_ok=True)
+                        animation_paths.append(clip_path)
+                        # Clip containers may be slightly shorter than their
+                        # advertised length; base the held-frame decision on
+                        # measured material rather than the allocation alone.
+                        covered += min(duration(clip_path),clip_duration) if paid_video else clip_duration
+                    finally: temp_video.unlink(missing_ok=True)
+                animation_path = animation_paths[0] if animation_paths else None
                 animation_status = video_settings.provider
-                animation_partial = paid_video and d > clip_duration
+                animation_partial = paid_video and d > covered
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
                 if paid_video: raise
                 # Preserve uncertain-submission markers so a later retry never
                 # resubmits automatically. Render the approved still instead.
                 logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
-                animation_path = None
+                animation_path = None; animation_paths = []
                 animation_status = 'economy_fallback'
-            finally: temp_video.unlink(missing_ok=True)
         elif animation:
             animation_status = 'economy_fallback'
         lip_status = 'not_requested' if not lip_settings else 'unsupported_scene'
-        if (lip_settings and animation_path and not animation_partial and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
+        if (lip_settings and animation_path and len(animation_paths) == 1 and not animation_partial and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
                 and scene.segments[0].speaker != 'Narrator' and not scene.sound_cues and not scene.music_clips
                 and (scene.segments[0].start_offset or 0) == 0):
             sync_key = hashlib.sha256(json.dumps({'job':job_id, 'scene':str(scene.timeline_id),
@@ -658,8 +679,19 @@ def produce_with_inputs(job_id, input_dir):
         if scene.parallax_mask_asset_id is not None and (animation_path or si in regenerated or scene.visual_cuts):
             raise RuntimeError('Mask-based parallax requires its original still illustration without cuts or animation')
         if animation_path:
-            filters = f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
-            run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
+            if len(animation_paths)>1:
+                inputs=[FFMPEG,'-loglevel','error','-y']
+                filters=[]
+                for clip_index,path in enumerate(animation_paths):
+                    inputs += ['-protocol_whitelist','file,pipe','-i',str(path)]
+                    filters.append(f'[{clip_index}:v]fps=24,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{clip_index}]')
+                inputs += ['-protocol_whitelist','file,pipe','-i',str(scene_audio)]
+                tracks=''.join(f'[v{index}]' for index in range(len(animation_paths)))
+                filters.append(f'{tracks}concat=n={len(animation_paths)}:v=1:a=0,tpad=stop_mode=clone:stop_duration={d+0.15:.3f},'+transition_filter(scene.transition,d)+'[v]')
+                run(inputs+['-filter_complex',';'.join(filters),'-map','[v]','-map',f'{len(animation_paths)}:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
+            else:
+                filters = f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
+                run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
         elif scene.parallax_mask_asset_id is not None:
             relative = image_paths.get(str(scene.parallax_mask_asset_id))
             mask = (ROOT / relative).resolve() if relative else None
@@ -735,7 +767,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

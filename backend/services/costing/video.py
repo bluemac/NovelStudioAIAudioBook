@@ -33,17 +33,24 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
         desired=scene_seconds(scene)
         if not scene.animation_prompt.strip() or scene.parallax_mask_asset_id is not None or scene.visual_cuts or scene.visual_effects:
             skipped.append(str(scene.timeline_id));continue
-        preferred=6 if desired<=6 else 10
-        choices=[preferred] if preferred==6 else [10,6]
-        available=[(seconds,settings.price_6s_micros if seconds==6 else settings.price_10s_micros)
-                   for seconds in choices if seconds<=seconds_left and
-                   (settings.price_6s_micros if seconds==6 else settings.price_10s_micros)<=budget_left]
-        if not available:
+        clips=[];cost=0;allocated=0
+        # Bound request count even for an unusually long scene. Full mode can
+        # allocate multiple clips; cinematic mode uses one per selected scene.
+        while allocated < desired and len(clips) < (20 if mode=='full' else 1):
+            preferred=6 if desired-allocated<=6 else 10
+            choices=[6,10] if preferred==6 else [10,6]
+            available=[(seconds,settings.price_6s_micros if seconds==6 else settings.price_10s_micros)
+                       for seconds in choices if seconds<=seconds_left and
+                       (settings.price_6s_micros if seconds==6 else settings.price_10s_micros)<=budget_left]
+            if not available: break
+            clip_seconds,clip_cost=available[0]
+            clips.append(clip_seconds);allocated+=clip_seconds;cost+=clip_cost
+            seconds_left-=clip_seconds;budget_left-=clip_cost
+        if not clips:
             skipped.append(str(scene.timeline_id));continue
-        clip_seconds,cost=available[0]
         allocations.append({'scene_id':str(scene.timeline_id),'scene_index':index,'priority':scene.animation_priority,
-            'estimated_scene_seconds':desired,'allocated_seconds':clip_seconds,'estimated_cost_micros':cost,'partial':desired>clip_seconds})
-        seconds_left-=clip_seconds;budget_left-=cost
+            'estimated_scene_seconds':desired,'allocated_seconds':allocated,'clips':clips,
+            'estimated_cost_micros':cost,'partial':desired>allocated})
     allocations.sort(key=lambda item:item['scene_index'])
     binding={'chapter_id':chapter_id,'revision':revision,'plan':plan.model_dump(mode='json'),'mode':mode,
              'max_seconds':max_seconds,'max_cost_micros':max_cost_micros,'settings':settings.model_dump(),
@@ -52,4 +59,4 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
     return {'mode':mode,'plan_revision':revision,'estimate_token':token,'allocations':allocations,'skipped_scene_ids':skipped,
         'estimated_seconds':sum(item['allocated_seconds'] for item in allocations),
         'estimated_cost_micros':sum(item['estimated_cost_micros'] for item in allocations),'confirmed_cost_micros':None,
-        'generation_available':False,'note':'Planning only. Fixed 6/10 second clips; longer measured scenes hold the final frame after the clip. Incompatible scene effects use a still-image fallback. Provider invoices can exceed estimates.'}
+        'generation_available':False,'note':'Planning only. Full mode can allocate up to 20 fixed 6/10-second clips per scene; consecutive clips may jump. A longer measured scene holds the last frame. Incompatible effects use a still-image fallback. Provider invoices can exceed estimates.'}

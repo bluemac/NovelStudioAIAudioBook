@@ -1727,7 +1727,7 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
             if data.price_per_second_micros: raise HTTPException(400, 'RunPod clip prices come from backend configuration')
             result=estimate_hailuo(plan,chapter.id,chapter.plan_revision,data.mode,data.max_seconds,data.max_cost_micros,video_settings)
             result['generation_available']=paid_generation_enabled() and bool(os.environ.get('RUNPOD_API_KEY'))
-            result['note']='Configured RunPod clip estimates; provider charges and infrastructure can differ. Actual speech timing may cause a still-image fallback.'
+            result['note']='Configured RunPod clip estimates; provider charges and infrastructure can differ. Full mode can use up to 20 clips per scene; clips may jump, and the final frame is held when speech runs longer.'
         elif video_settings and data.mode != 'economy':
             result['estimate_token'] = hashlib.sha256((result['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
             result['generation_available'] = True
