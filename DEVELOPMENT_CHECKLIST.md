@@ -82,8 +82,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
   recovery remain incomplete. Where supported, Web Locks now reject simultaneous
-  creation submissions from another tab; standalone previews and sounds still
-  require single-tab use.
+  creation submissions and standalone paid previews or sounds from another
+  tab. Recovery actions and browsers without Web Locks still require care.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 

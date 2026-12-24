@@ -1,5 +1,6 @@
 import React,{useRef,useState} from 'react';
 import {timedRead} from './timedRead';
+import {withOptionalCreationLock} from './creationLock';
 
 type Attempt={token:string;novel_id:number;status:'intent'|'completed'|'uncertain';estimate_micros:number;sound_id:number|null};
 type Inputs={name:string;prompt:string;duration:number};
@@ -21,11 +22,11 @@ export default function PaidSoundGenerator({novelId,onCreated,sounds}:{novelId:n
  const valid=!!name.trim()&&!!prompt.trim()&&duration!==''&&Number.isFinite(Number(duration))&&Number(duration)>=0.5&&Number(duration)<=30;
  async function estimate(){await run(async()=>{setQuote(null);const chosen={name:name.trim(),prompt:prompt.trim(),duration:Number(duration)};const response=await fetch(`/api/novels/${novelId}/sounds/paid-estimate`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(chosen)});const data=await response.json().catch(()=>null);if(!response.ok||!data||typeof data.estimate_token!=='string'||!/^[0-9a-f]{64}$/.test(data.estimate_token)||!safe(data.estimate_micros)||data.estimate_micros===0||!safe(data.monthly_limit_micros)||!safe(data.monthly_reserved_micros))throw new Error(typeof data?.detail==='string'?data.detail:'Could not estimate sound generation.');setQuote({...data,inputs:chosen})})}
  async function generate(){if(!quote||token||!window.confirm(`Generate a paid sound estimated at ${money(quote.estimate_micros)}? Provider charges may differ.`))return;
-  await run(async()=>{const existing=localStorage.getItem(storageKey);if(existing){setToken(existing);throw new Error('Review the existing sound request before starting another.')}
+  await run(()=>withOptionalCreationLock(`novelstudio.paid-sound:${novelId}`,async()=>{const existing=localStorage.getItem(storageKey);if(existing){setToken(existing);throw new Error('Review the existing sound request before starting another.')}
    const key=crypto.randomUUID();localStorage.setItem(storageKey,key);if(localStorage.getItem(storageKey)!==key)throw new Error('Browser storage is unavailable; safe recovery requires it.');setToken(key);
    const response=await fetch(`/api/novels/${novelId}/sounds/generate-paid`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({...quote.inputs,estimate_token:quote.estimate_token,max_cost:(quote.estimate_micros/1000000).toFixed(6),paid_confirmed:true})});
    const data=await response.json().catch(()=>null);if(!response.ok||!validAttempt(data,novelId,key))throw new Error('The request may have been submitted. Check its status before starting another.');setAttempt(data);if(data.status==='completed')await onCreated();
-  })}
+  }))}
  async function recover(){if(!token)return;await run(async()=>{const {response,data}=await timedRead(`/api/paid-sound-attempts/${encodeURIComponent(token)}`);if(!response.ok||!validAttempt(data,novelId,token))throw new Error('The request is not visible. Check provider billing before starting another.');setAttempt(data);if(data.status==='completed')await onCreated()})}
  async function findRecent(){await run(async()=>{const {response,data}=await timedRead(`/api/novels/${novelId}/sounds/paid-attempts`);if(!response.ok||!Array.isArray(data)||!data.every(v=>typeof v?.token==='string'&&validAttempt(v,novelId,v.token)))throw new Error('Could not load sound request history.');setRecent(data)})}
  function openRecent(item:Attempt){try{if(localStorage.getItem(storageKey))throw new Error('Review the current request first.');localStorage.setItem(storageKey,item.token);if(localStorage.getItem(storageKey)!==item.token)throw new Error('Browser storage is unavailable.');setToken(item.token);setAttempt(item);setRecent([])}catch(e){setError(e instanceof Error?e.message:'Could not retain the recovery record.')}}

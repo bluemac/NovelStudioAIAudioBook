@@ -1,5 +1,6 @@
 import React,{useState} from 'react';
 import {timedRead} from './timedRead';
+import {withOptionalCreationLock} from './creationLock';
 
 type Quote={estimate_token:string;estimate_micros:number;monthly_limit_micros:number;monthly_reserved_micros:number};
 type Attempt={token:string;character_id:number;status:string;estimate_micros:number;remote_id?:string|null};
@@ -24,12 +25,14 @@ export default function PaidVoicePreview({characterId,provider}:{characterId:num
  async function generate(){
   if(!quote||token)return;
   if(!window.confirm(`Generate a paid voice preview estimated at ${money(quote.estimate_micros)}? Provider charges may differ.`))return;
-  let key:string;
-  try{const existing=localStorage.getItem(storageKey);if(existing){setToken(existing);setError('An existing preview request needs review before another can start.');return}key=crypto.randomUUID();localStorage.setItem(storageKey,key);if(localStorage.getItem(storageKey)!==key)throw new Error('storage');setToken(key)}catch{setError('Browser storage is unavailable; preview creation is disabled because recovery would be unsafe.');return}
   setBusy(true);setError('');try{
+   await withOptionalCreationLock(`novelstudio.paid-voice:${characterId}`,async()=>{
+   let key:string;
+   try{const existing=localStorage.getItem(storageKey);if(existing){setToken(existing);throw new Error('An existing preview request needs review before another can start.')}key=crypto.randomUUID();localStorage.setItem(storageKey,key);if(localStorage.getItem(storageKey)!==key)throw new Error('storage');setToken(key)}catch(e){if(e instanceof Error&&e.message.startsWith('An existing'))throw e;throw new Error('Browser storage is unavailable; preview creation is disabled because recovery would be unsafe.')}
    const response=await fetch(`/api/characters/${characterId}/paid-voice-preview`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({estimate_token:quote.estimate_token,max_cost:(quote.estimate_micros/1000000).toFixed(6),paid_confirmed:true,emotion})});
    const data:unknown=await response.json().catch(()=>null);
    if(!response.ok||!attemptValid(data,key,characterId))throw new Error('The request may have been submitted. Check its status before starting another.');setAttempt(data);
+   });
   }catch(e){setError(e instanceof Error?e.message:'The request may have been submitted. Check its status before starting another.')}finally{setBusy(false)}
  }
  function dismiss(){if(!window.confirm('Have you checked the provider and billing for this request? Dismissing it allows a new paid request.'))return;try{localStorage.removeItem(storageKey);if(localStorage.getItem(storageKey)!==null)throw new Error('storage');setToken('');setAttempt(null);setQuote(null);setError('')}catch{setError('Could not clear the recovery record in browser storage.')}}

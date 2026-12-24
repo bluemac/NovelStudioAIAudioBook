@@ -1,4 +1,5 @@
 import {isUncertainMutation,UncertainMutationError} from './actionResult';
+import {withOptionalCreationLock} from './creationLock';
 
 /** Only operation IDs and scopes are stored; chapter and project text stay out of browser storage. */
 export type PendingCreation={token:string;scope:string};
@@ -108,16 +109,9 @@ export async function submitPersistedCreation<T>(
  storage:StorageLike, label:string, scope:string, token:string,
  submit:(token:string)=>Promise<T>, onUncertain:()=>void
 ):Promise<T> {
- const locks=typeof navigator!=='undefined'?navigator.locks:undefined;
- if(locks){
-  // One lock protects the shared recovery map across tabs. Never queue a
-  // second click behind a successful request: that could create a duplicate.
-  return locks.request('novelstudio.creation-recovery.v1',{ifAvailable:true},async lock=>{
-   if(!lock)throw new Error('Another tab is creating an item. Wait for it to finish and refresh before trying again.');
-   return submitWithRecovery(storage,label,scope,token,submit,onUncertain);
-  });
- }
- return submitWithRecovery(storage,label,scope,token,submit,onUncertain);
+ // One lock protects the shared recovery map across tabs.
+ return withOptionalCreationLock('novelstudio.creation-recovery.v1',()=>
+  submitWithRecovery(storage,label,scope,token,submit,onUncertain));
 }
 
 async function submitWithRecovery<T>(
