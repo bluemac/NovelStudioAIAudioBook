@@ -30,7 +30,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   music and useful asset regeneration; keep unavailable options honest.
   ElevenLabs sound effects now have a quoted standalone library flow and
   durable uncertain-request handling; direct per-cue regeneration and live
-  provider and playback verification remain outstanding.
+  provider and playback verification remain outstanding. Director sound notes
+  are editable in the scene editor, and users can add exact, unambiguous
+  library matches at scene start for timing and volume review.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
