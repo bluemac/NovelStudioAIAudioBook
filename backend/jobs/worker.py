@@ -572,7 +572,8 @@ def produce_with_inputs(job_id, input_dir):
                 durations = animation.get('clips', [animation['allocated_seconds']])
                 if (not isinstance(durations,list) or not durations or len(durations)>20 or
                     any(isinstance(value,bool) or value not in (6,10) for value in durations) or
-                    sum(durations)!=animation['allocated_seconds']):
+                    sum(durations)!=animation['allocated_seconds'] or
+                    animation.get('continuation') not in (None,'previous_frame')):
                     raise RuntimeError('The saved RunPod animation allocation is invalid')
                 durations = [int(value) for value in durations]
             else:
@@ -583,8 +584,18 @@ def produce_with_inputs(job_id, input_dir):
                     if covered >= d: break
                     clip_stage = (f'Animating scene {si+1} of {len(plan.scenes)} (clip {clip_index+1} of up to {len(durations)})'
                                   if len(durations)>1 else f'Animating scene {si+1} of {len(plan.scenes)}')
+                    clip_image = pic
+                    if clip_index and animation.get('continuation') == 'previous_frame':
+                        # Carry visual state forward using a frame near the end.
+                        # The image is extracted only from the previous generated
+                        # clip and is included in this clip's request identity.
+                        clip_image = folder / f'scene-{si:04}-animation-frame-{clip_index:02}.png'
+                        if clip_image.is_symlink(): raise RuntimeError('Animation frame storage is unavailable')
+                        run([FFMPEG,'-loglevel','error','-y','-sseof','-0.1','-protocol_whitelist','file,pipe',
+                             '-i',str(animation_paths[-1]),'-map','0:v:0','-frames:v','1','-update','1',str(clip_image)])
+                        if clip_image.is_symlink() or not clip_image.is_file(): raise RuntimeError('Could not extract an animation continuation frame')
                     video_identity={'job':job_id, 'scene':str(scene.timeline_id),
-                        'image_sha256':hashlib.sha256(pic.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
+                        'image_sha256':hashlib.sha256(clip_image.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
                         'duration':d, 'settings':video_settings.model_dump()}
                     if paid_video: video_identity['clip_duration']=clip_duration
                     # Preserve the first clip's identity for previously queued jobs.
@@ -614,7 +625,7 @@ def produce_with_inputs(job_id, input_dir):
                                         price=video_settings.price_6s_micros if clip_duration==6 else video_settings.price_10s_micros
                                         item='scene:'+str(scene.timeline_id)+(f':clip:{clip_index}' if clip_index else '')
                                         generate_paid_video(job_id,item,digest,price,approved_estimate_token,
-                                            pic,scene.animation_prompt,clip_duration,temp_video,check)
+                                            clip_image,scene.animation_prompt,clip_duration,temp_video,check)
                                     else:
                                         provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
                                         provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)

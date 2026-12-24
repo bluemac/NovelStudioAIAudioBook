@@ -26,6 +26,7 @@ def test_hailuo_allocates_partial_animation_to_long_scenes(monkeypatch):
     result=estimate_hailuo(plan,1,1,'full',100,1000000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
     assert len(result['allocations'])==1 and len(result['skipped_scene_ids'])==1
     assert result['allocations'][0]['allocated_seconds']==16 and result['allocations'][0]['clips']==[10,6]
+    assert result['allocations'][0]['continuation']=='previous_frame'
     assert not result['allocations'][0]['partial']
     shorter=estimate_hailuo(plan,1,1,'full',6,100000,HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
     assert shorter['allocations'][0]['allocated_seconds']==6 and shorter['allocations'][0]['partial']

@@ -76,11 +76,14 @@ test('estimate inputs stay fixed while loading and unsaved edits block approval'
     reset();tree=walk(render(Planner,paidProps));
     tree.find(item=>item.props.id==='animation-mode').props.onChange({target:{value:'full'}});
     tree=walk(render(Planner,paidProps));tree.find(item=>item.props.id==='animation-budget').props.onChange({target:{value:'0.4',validity:{badInput:false}}});
-    globalThis.fetch=async()=>({ok:true,json:async()=>({mode:'full',plan_revision:2,estimated_seconds:12,estimated_cost_micros:400000,estimate_token:'c'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:12,clips:[6,6],priority:1,estimated_cost_micros:400000,partial:false}]})});
+    globalThis.fetch=async()=>({ok:true,json:async()=>({mode:'full',plan_revision:2,estimated_seconds:12,estimated_cost_micros:400000,estimate_token:'c'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:12,clips:[6,6],continuation:'previous_frame',priority:1,estimated_cost_micros:400000,partial:false}]})});
     tree=walk(render(Planner,paidProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
     tree=walk(render(Planner,paidProps));tree.find(item=>item.type==='button'&&item.props.children==='Approve paid animation allocation').props.onClick();
     assert.equal(approved.token,'c'.repeat(64));
     globalThis.fetch=async()=>({ok:true,json:async()=>({mode:'full',plan_revision:2,estimated_seconds:12,estimated_cost_micros:400000,estimate_token:'d'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:12,clips:[6,10],priority:1,estimated_cost_micros:400000,partial:false}]})});
+    tree=walk(render(Planner,paidProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
+    tree=walk(render(Planner,paidProps));assert.ok(tree.some(item=>item.props.className==='error'));
+    globalThis.fetch=async()=>({ok:true,json:async()=>({mode:'full',plan_revision:2,estimated_seconds:12,estimated_cost_micros:400000,estimate_token:'e'.repeat(64),generation_available:true,allocations:[{scene_id:'a',scene_index:0,allocated_seconds:12,clips:[6,6],continuation:'unknown',priority:1,estimated_cost_micros:400000,partial:false}]})});
     tree=walk(render(Planner,paidProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
     tree=walk(render(Planner,paidProps));assert.ok(tree.some(item=>item.props.className==='error'));
     // A well-formed-looking response with an understated total is also rejected.

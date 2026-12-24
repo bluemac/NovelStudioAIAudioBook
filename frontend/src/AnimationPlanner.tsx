@@ -1,7 +1,7 @@
 import { numericInputAllowed } from './numericInput';
 import React, {useState} from 'react';
 import {timedRead} from './timedRead';
-type Allocation = {scene_id:string;scene_index:number;priority:number;allocated_seconds:number;estimated_cost_micros:number;partial:boolean;clips?:number[]};
+type Allocation = {scene_id:string;scene_index:number;priority:number;allocated_seconds:number;estimated_cost_micros:number;partial:boolean;clips?:number[];continuation?:'previous_frame'};
 type Result = {allocations:Allocation[];estimated_seconds:number;estimated_cost_micros:number;plan_revision:number;estimate_token:string;generation_available:boolean};
 function validEstimate(value:unknown,revision:number,mode:string,maxSeconds:number,maxCost:number):value is Result {
  if(!value||typeof value!=='object'||Array.isArray(value))return false;
@@ -15,6 +15,7 @@ function validEstimate(value:unknown,revision:number,mode:string,maxSeconds:numb
   if(!item||typeof item!=='object'||Array.isArray(item))return false;const a=item as Record<string,unknown>;
   if(typeof a.scene_id!=='string'||!a.scene_id||sceneIds.has(a.scene_id)||!Number.isSafeInteger(a.scene_index)||Number(a.scene_index)<0||indices.has(Number(a.scene_index))||!finiteNonnegative(a.priority)||!finiteNonnegative(a.allocated_seconds)||a.allocated_seconds===0||!integerAmount(a.estimated_cost_micros)||typeof a.partial!=='boolean')return false;
   if(a.clips!==undefined&&(!Array.isArray(a.clips)||a.clips.length<1||a.clips.length>20||!a.clips.every(clip=>clip===6||clip===10)||a.clips.reduce((sum,clip)=>sum+clip,0)!==a.allocated_seconds))return false;
+  if(a.continuation!==undefined&&a.continuation!=='previous_frame')return false;
   sceneIds.add(a.scene_id);indices.add(Number(a.scene_index));sumSeconds+=a.allocated_seconds;sumCost+=a.estimated_cost_micros;
  }
  return Number.isSafeInteger(sumCost)&&sumCost===result.estimated_cost_micros&&sumCost<=maxCost&&Math.abs(sumSeconds-result.estimated_seconds)<0.000001&&sumSeconds<=maxSeconds+0.000001&&(mode!=='economy'||result.allocations.length===0);
@@ -36,7 +37,7 @@ export default function AnimationPlanner({chapterId, revision, dirty, provider, 
     } catch (e) {setError(e instanceof Error?e.message:String(e))} finally {setBusy(false)}
   }
   return <details className="panel"><summary>Animation allocation preview</summary>
-    <p>{paid?'RunPod uses configured 6- and 10-second clip prices. Full mode can use up to 20 clips per scene; adjacent clips start from the same illustration and may jump. Longer scenes hold the last frame after the allocated clips. Incompatible scene effects use a still-image fallback. Provider invoices may exceed estimates.':'Plan against the saved revision. A separately installed and explicitly configured local animation service is required. Lip sync requires a separate configured local service and authorization.'}</p>
+    <p>{paid?'RunPod uses configured 6- and 10-second clip prices. Full mode can use up to 20 clips per scene; each uses a frame near the end of the previous clip, but motion may still jump. Longer scenes hold the last frame after the allocated clips. Incompatible scene effects use a still-image fallback. Provider invoices may exceed estimates.':'Plan against the saved revision. A separately installed and explicitly configured local animation service is required. Lip sync requires a separate configured local service and authorization.'}</p>
     <label htmlFor="animation-mode">PLANNING MODE</label><select id="animation-mode" disabled={busy} value={mode} onChange={e=>{setMode(e.target.value as typeof mode);setResult(null);onApprove(null)}}><option value="economy">Economy</option><option value="cinematic">Cinematic</option><option value="full">Full Animation</option></select>
     <label htmlFor="animation-seconds">MAXIMUM ANIMATED SECONDS</label><input id="animation-seconds" disabled={busy} type="number" min="0" max="3600" step="0.1" value={seconds} onChange={e=>{setSeconds(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>
     <label htmlFor="animation-budget">{paid?'ANIMATION RESERVATION LIMIT':'HYPOTHETICAL ANIMATION BUDGET'} (USD)</label><input id="animation-budget" disabled={busy} type="number" min="0" max="1000000" step="0.000001" value={budget} onChange={e=>{setBudget(numericInputAllowed(e.target)?e.target.value:'');setResult(null);onApprove(null)}}/>

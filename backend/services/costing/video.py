@@ -49,7 +49,7 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
         if not clips:
             skipped.append(str(scene.timeline_id));continue
         allocations.append({'scene_id':str(scene.timeline_id),'scene_index':index,'priority':scene.animation_priority,
-            'estimated_scene_seconds':desired,'allocated_seconds':allocated,'clips':clips,
+            'estimated_scene_seconds':desired,'allocated_seconds':allocated,'clips':clips,'continuation':'previous_frame',
             'estimated_cost_micros':cost,'partial':desired>allocated})
     allocations.sort(key=lambda item:item['scene_index'])
     binding={'chapter_id':chapter_id,'revision':revision,'plan':plan.model_dump(mode='json'),'mode':mode,
@@ -59,4 +59,4 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
     return {'mode':mode,'plan_revision':revision,'estimate_token':token,'allocations':allocations,'skipped_scene_ids':skipped,
         'estimated_seconds':sum(item['allocated_seconds'] for item in allocations),
         'estimated_cost_micros':sum(item['estimated_cost_micros'] for item in allocations),'confirmed_cost_micros':None,
-        'generation_available':False,'note':'Planning only. Full mode can allocate up to 20 fixed 6/10-second clips per scene; consecutive clips may jump. A longer measured scene holds the last frame. Incompatible effects use a still-image fallback. Provider invoices can exceed estimates.'}
+        'generation_available':False,'note':'Planning only. Full mode can allocate up to 20 fixed 6/10-second clips per scene, using a frame near the end of the previous clip as the next input; continuity is not guaranteed. A longer measured scene holds the last frame. Incompatible effects use a still-image fallback. Provider invoices can exceed estimates.'}
