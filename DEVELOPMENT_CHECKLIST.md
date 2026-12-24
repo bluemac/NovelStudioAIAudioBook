@@ -41,7 +41,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   using documented contracts, offline simulations and explicit paid opt-in.
   RunPod image jobs now accept approved reference snapshots up to 6 MiB through
   the documented worker image input. Visual consistency and live compatibility
-  remain unverified. RunPod indexed Director analysis has configurable cost
+  remain unverified. A reviewable timeline shortcut applies references only to
+  unambiguous single-character scenes without changing existing selections.
+  RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. Live compatibility and output quality remain
   unverified. A RunPod Hailuo image-to-video transport has offline request,
@@ -74,9 +76,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: a broad backend run passed 662 tests with 31 skipped
-before the latest internal-thought changes; the focused Director suite passed.
-78 frontend tests and the frontend production build passed before those changes;
-the affected frontend checks and build were rerun. Docker Compose configuration
+Latest integration checks: 670 backend tests passed with 31 skipped; 79 frontend
+tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

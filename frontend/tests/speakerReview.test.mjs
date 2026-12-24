@@ -23,7 +23,7 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   assert.equal(Editor({value:JSON.stringify(invalid),onChange:()=>{},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock'}),null);
   const nodes=walk(tree);
   assert.ok(nodes.some(node=>node.props.role==='status'&&JSON.stringify(node.props.children).includes('AI-assigned')));
-  nodes.find(node=>node.type==='button'&&node.props.children==='Confirm speaker reviewed').props.onClick();
+  nodes.find(node=>node.type==='button'&&node.props.children==='Confirm segment reviewed').props.onClick();
   assert.equal(changed.scenes[0].segments[0].speaker,'Rowan');
   assert.equal(changed.scenes[0].segments[0].speaker_needs_review,false);
   nodes.find(node=>node.props.id==='segment-subtitle-0-0').props.onChange({target:{value:'Run quickly.'}});
@@ -35,5 +35,8 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   assert.equal(changed.scenes[0].location,'North gate');
   nodes.find(node=>node.props.id==='scene-continuity-0').props.onChange({target:{value:'Mira carries the silver lantern'}});
   assert.equal(changed.scenes[0].continuity,'Mira carries the silver lantern');
+  const referenceTree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[{id:7,character_name:'Rowan',label:'Front'}],imageProvider:'runpod'});
+  const apply=walk(referenceTree).find(node=>node.type==='button'&&JSON.stringify(node.props.children).includes('unambiguous references'));
+  assert.equal(apply.props.disabled,false);apply.props.onClick();assert.equal(changed.scenes[0].reference_item_id,7);
  } finally {rmSync(target,{force:true})}
 });
