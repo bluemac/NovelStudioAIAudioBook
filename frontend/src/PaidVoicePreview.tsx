@@ -2,7 +2,7 @@ import React,{useState} from 'react';
 import {timedRead} from './timedRead';
 
 type Quote={estimate_token:string;estimate_micros:number;monthly_limit_micros:number;monthly_reserved_micros:number};
-type Attempt={token:string;character_id:number;status:string;estimate_micros:number};
+type Attempt={token:string;character_id:number;status:string;estimate_micros:number;remote_id?:string|null};
 const safe=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0;
 const money=(micros:number)=>`$${(micros/1000000).toFixed(6)}`;
 function quoteValid(value:unknown):value is Quote {
@@ -11,7 +11,7 @@ function quoteValid(value:unknown):value is Quote {
 }
 function attemptValid(value:unknown,token:string,characterId:number):value is Attempt {
  if(!value||typeof value!=='object')return false;const x=value as Record<string,unknown>;
- return x.token===token&&x.character_id===characterId&&['intent','completed','uncertain'].includes(String(x.status))&&safe(x.estimate_micros);
+ return x.token===token&&x.character_id===characterId&&['intent','completed','uncertain'].includes(String(x.status))&&safe(x.estimate_micros)&&(x.remote_id===undefined||x.remote_id===null||(typeof x.remote_id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(x.remote_id)));
 }
 export default function PaidVoicePreview({characterId}:{characterId:number}) {
  const storageKey=`novelstudio-paid-voice-preview:${characterId}`;
@@ -35,7 +35,7 @@ export default function PaidVoicePreview({characterId}:{characterId:number}) {
  function dismiss(){if(!window.confirm('Have you checked the provider and billing for this request? Dismissing it allows a new paid request.'))return;try{localStorage.removeItem(storageKey);if(localStorage.getItem(storageKey)!==null)throw new Error('storage');setToken('');setAttempt(null);setQuote(null);setError('')}catch{setError('Could not clear the recovery record in browser storage.')}}
  return <section><h4>Generate a voice preview</h4><p className="hint">Requires an explicitly enabled paid provider. Estimates are not confirmed charges; provider bills may differ.</p>
   {!token&&<><button type="button" className="secondary" disabled={busy} onClick={estimate}>Review preview cost</button><button type="button" className="secondary" disabled={busy} onClick={findRecent}>Find recent preview requests</button>{recent.map(item=><p key={item.token}>{item.status} · {money(item.estimate_micros)} <button type="button" className="secondary" onClick={()=>useRecent(item)}>Open request</button></p>)}{quote&&<><p>Estimated: {money(quote.estimate_micros)}. Monthly reservations: {money(quote.monthly_reserved_micros)} / {money(quote.monthly_limit_micros)}.</p><button type="button" disabled={busy} onClick={generate}>Generate paid preview</button></>}</>}
-  {token&&<><p role="status">{attempt?.status==='completed'?'Preview ready.':attempt?.status==='uncertain'?'The outcome is uncertain and may be billed.':'Request in progress or awaiting recovery.'}</p><button type="button" className="secondary" disabled={busy} onClick={recover}>Check request status</button>{attempt?.status==='completed'&&<audio controls preload="none" src={`/api/paid-voice-previews/${encodeURIComponent(token)}/audio`}/>}<button type="button" className="secondary" disabled={busy} onClick={dismiss}>Dismiss recovery record</button></>}
+  {token&&<><p role="status">{attempt?.status==='completed'?'Preview ready.':attempt?.status==='uncertain'?'The outcome is uncertain and may be billed.':'Request in progress or awaiting recovery.'}</p>{attempt?.remote_id&&<p>Provider request ID: {attempt.remote_id}</p>}<button type="button" className="secondary" disabled={busy} onClick={recover}>Check request status</button>{attempt?.status==='completed'&&<audio controls preload="none" src={`/api/paid-voice-previews/${encodeURIComponent(token)}/audio`}/>}<button type="button" className="secondary" disabled={busy} onClick={dismiss}>Dismiss recovery record</button></>}
   {error&&<p className="error" role="alert">{error}</p>}
  </section>;
 }

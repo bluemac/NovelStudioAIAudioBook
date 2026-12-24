@@ -1,4 +1,4 @@
-"""Guarded RunPod MiniMax speech transport; not yet selectable in the app."""
+"""Guarded RunPod MiniMax speech transport."""
 from __future__ import annotations
 import logging
 import math

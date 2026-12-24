@@ -39,7 +39,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   never automatically resubmitted. No real provider
   interoperability has been verified. RunPod MiniMax episode speech now has
   configurable voices and prices, supported emotion mapping, durable request
-  recovery and synthetic worker tests; fresh RunPod previews remain unavailable.
+  recovery and synthetic worker tests. Fresh RunPod previews use a separate quote, confirmation, and durable remote ID; an uncertain preview still requires provider-side review.
   Local voice previews allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
@@ -81,7 +81,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: 670 backend tests passed with 31 skipped; 79 frontend
+Latest integration checks: 682 backend tests passed with 31 skipped; 80 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

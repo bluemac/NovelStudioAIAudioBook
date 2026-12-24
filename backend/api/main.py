@@ -172,7 +172,7 @@ def image_capabilities():
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
-            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes; live compatibility unverified; fresh previews unavailable'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'unavailable'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
@@ -1350,20 +1350,27 @@ class PaidPreviewCreate(BaseModel):
 
 def paid_preview_quote(db, character_id):
     from ..providers.elevenlabs_voice import ElevenLabsSettings
+    from ..providers.runpod_voice import RunpodVoiceSettings
     character = require(db, Character, character_id)
     preferences = provider_selections(db)
     try:
         settings = configured_voice_settings(character.voice_provider or preferences['voice'], preferences['local_config'])
-        if settings.provider != 'elevenlabs': raise ValueError('Select ElevenLabs for this character first')
-        if not 0.7 <= character.speaking_rate <= 1.2: raise ValueError('ElevenLabs speed must be between 0.7 and 1.2')
         content = f'I am {character.name}. This is a preview of my voice.'
-        pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
-            micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+        if settings.provider == 'elevenlabs':
+            if not 0.7 <= character.speaking_rate <= 1.2: raise ValueError('Invalid ElevenLabs speed')
+            pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
+                micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+            if not resolve_voice_id(character.voice_id, settings.elevenlabs_voice_map): raise ValueError('Voice mapping is unavailable')
+        elif settings.provider == 'runpod_voice':
+            if not 0.65 <= character.speaking_rate <= 1.5: raise ValueError('Invalid RunPod speed')
+            pricing = RunpodVoiceSettings(voice_map=settings.runpod_voice_map,
+                micros_per_1000_characters=settings.runpod_micros_per_1000_characters)
+            if not resolve_runpod_voice_id(character.voice_id, settings.runpod_voice_map): raise ValueError('Voice mapping is unavailable')
+        else: raise ValueError('Select a supported paid voice provider')
         amount = pricing.estimate_segment_micros(content)
-        if not resolve_voice_id(character.voice_id, settings.elevenlabs_voice_map): raise ValueError('Voice mapping is unavailable')
         monthly_limit = configured_monthly_limit()
     except ValueError as exc:
-        raise HTTPException(400, 'Check the ElevenLabs voice configuration, mapping, speed and monthly budget.') from exc
+        raise HTTPException(400, 'Check the paid voice configuration, mapping, speed and monthly budget.') from exc
     binding = {'character_id':character.id, 'revision':character.revision, 'content':content,
         'voice':character.voice_id, 'speed':character.speaking_rate, 'settings':settings.cache_dump(),
         'monthly_limit':monthly_limit, 'estimate_micros':amount}
@@ -1378,7 +1385,7 @@ def paid_voice_preview_estimate(character_id: int):
 
 def paid_preview_result(attempt):
     return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
-            'estimate_micros':attempt.estimate_micros}
+            'estimate_micros':attempt.estimate_micros, 'remote_id':attempt.remote_id}
 
 @app.get('/api/characters/{character_id}/paid-voice-previews')
 def recent_paid_voice_previews(character_id: int):
@@ -1408,8 +1415,9 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
             return paid_preview_result(existing)
         if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
-        if not os.environ.get('ELEVENLABS_API_KEY'): raise HTTPException(400, 'Configure the ElevenLabs credential on the backend')
         quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id)
+        credential = 'RUNPOD_API_KEY' if settings.provider == 'runpod_voice' else 'ELEVENLABS_API_KEY'
+        if not os.environ.get(credential): raise HTTPException(400, 'Configure the selected voice provider credential on the backend')
         if data.estimate_token != quote['estimate_token']: raise HTTPException(409, 'Voice settings changed; review a new estimate')
         if dollars_to_micros(data.max_cost) < quote['estimate_micros']: raise HTTPException(400, 'Preview limit is below the estimate')
         if quote['monthly_reserved_micros'] + quote['estimate_micros'] > quote['monthly_limit_micros']:
@@ -1427,8 +1435,20 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
         with tempfile.NamedTemporaryFile(dir=folder, prefix='.paid-preview-', suffix='.wav', delete=False) as handle:
             temporary = Path(handle.name)
         with provider_slot('voice'):
-            ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(
-                content, voice, temporary, 'neutral', speed, lambda:None)
+            if settings.provider == 'runpod_voice':
+                from ..providers.runpod_voice import RunpodVoiceProvider
+                temporary.unlink()
+                def submitted(remote_id):
+                    with Session() as db:
+                        attempt = db.get(PaidVoicePreviewAttempt, token)
+                        if not attempt: raise RuntimeError('Preview reservation is unavailable')
+                        attempt.remote_id = remote_id; db.commit()
+                RunpodVoiceProvider(settings.runpod_voice_map).synthesize(
+                    content, voice, temporary, 'neutral', speed, lambda:None,
+                    authorize=lambda:True, on_submitted=submitted, on_response=lambda metadata:None)
+            else:
+                ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(
+                    content, voice, temporary, 'neutral', speed, lambda:None)
         # An atomic hard link cannot overwrite a concurrent file or symlink.
         os.link(temporary, target)
         temporary.unlink(); temporary = None

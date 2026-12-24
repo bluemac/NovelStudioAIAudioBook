@@ -37,6 +37,7 @@ class PaidVoicePreviewAttempt(Base):
     estimate_token: Mapped[str] = mapped_column(String(64))
     estimate_micros: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(30), default='intent')
+    remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
