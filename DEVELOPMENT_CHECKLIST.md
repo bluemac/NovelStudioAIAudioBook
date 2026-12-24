@@ -28,6 +28,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   and overridden segments still need manual correction.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
+  ElevenLabs sound effects now have a quoted standalone library flow and
+  durable uncertain-request handling; direct per-cue regeneration and live
+  provider and playback verification remain outstanding.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
@@ -83,7 +86,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest integration checks: 682 backend tests passed with 31 skipped; 80 frontend
+Latest full integration run: 692 backend tests passed with 31 skipped; 80 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

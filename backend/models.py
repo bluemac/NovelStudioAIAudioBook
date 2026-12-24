@@ -52,6 +52,17 @@ class PaidDirectorAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidSoundAttempt(Base):
+    __tablename__ = 'paid_sound_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey('novels.id'))
+    estimate_token: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    sound_id: Mapped[int | None] = mapped_column(ForeignKey('sound_assets.id'), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class Novel(Base):
     __tablename__ = 'novels'
     id: Mapped[int] = mapped_column(primary_key=True)

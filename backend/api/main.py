@@ -20,9 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select, update, delete, or_, and_, case, func, text
 from sqlalchemy.exc import IntegrityError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
@@ -323,6 +323,113 @@ def create_local_sound(novel_id: int, data: LocalSoundCreate):
         require(db, Novel, novel_id)
         sound=SoundAsset(novel_id=novel_id,name=data.name,path=path,source_type='local_http',generation_json=recipe.model_dump_json())
         db.add(sound); db.commit(); return obj(sound)
+
+class PaidSoundInput(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=2000)
+    duration: float = Field(ge=0.5, le=30, allow_inf_nan=False)
+
+    @field_validator('name', 'prompt')
+    @classmethod
+    def clean_sound_text(cls, value):
+        value=value.strip()
+        if not value: raise ValueError('Name and prompt cannot be blank')
+        return value
+
+class PaidSoundCreate(PaidSoundInput):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
+    paid_confirmed: bool = False
+
+def paid_sound_quote(db, novel_id: int, data: PaidSoundInput):
+    require(db, Novel, novel_id)
+    try:
+        price=dollars_to_micros(os.environ.get('ELEVENLABS_SOUND_ESTIMATE_PER_REQUEST_USD','0'))
+        limit=configured_monthly_limit()
+        if price<=0: raise ValueError('A positive sound estimate is required')
+    except ValueError as exc:
+        raise HTTPException(400, 'Configure a positive ElevenLabs sound request estimate and monthly budget on the backend.') from exc
+    binding={'novel_id':novel_id,'name':data.name,'prompt':data.prompt,'duration':data.duration,
+             'model':'eleven_text_to_sound_v3','estimate_micros':price,'monthly_limit':limit}
+    token=hashlib.sha256(json.dumps(binding,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()).hexdigest()
+    return {'estimate_token':token,'estimate_micros':price,'monthly_limit_micros':limit,
+            'monthly_reserved_micros':monthly_reserved(db)}
+
+@app.post('/api/novels/{novel_id}/sounds/paid-estimate')
+def paid_sound_estimate(novel_id: int, data: PaidSoundInput):
+    with Session() as db: return paid_sound_quote(db,novel_id,data)
+
+def paid_sound_result(attempt):
+    return {'token':attempt.token,'novel_id':attempt.novel_id,'status':attempt.status,
+            'estimate_micros':attempt.estimate_micros,'sound_id':attempt.sound_id}
+
+@app.get('/api/paid-sound-attempts/{token}')
+def paid_sound_status(token: UUID):
+    with Session() as db:
+        attempt=db.get(PaidSoundAttempt,str(token))
+        if not attempt: raise HTTPException(404,'Sound request not found')
+        return paid_sound_result(attempt)
+
+@app.get('/api/novels/{novel_id}/sounds/paid-attempts')
+def recent_paid_sound_attempts(novel_id: int):
+    with Session() as db:
+        require(db,Novel,novel_id)
+        attempts=db.scalars(select(PaidSoundAttempt).where(PaidSoundAttempt.novel_id==novel_id)
+            .order_by(PaidSoundAttempt.created_at.desc(),PaidSoundAttempt.token.desc()).limit(20))
+        return [paid_sound_result(attempt) for attempt in attempts]
+
+@app.post('/api/novels/{novel_id}/sounds/generate-paid')
+def create_paid_sound(novel_id: int, data: PaidSoundCreate, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    from ..providers.sound.elevenlabs import ElevenLabsSoundProvider
+    token=str(idempotency_key)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        existing=db.get(PaidSoundAttempt,token)
+        if existing:
+            if existing.novel_id != novel_id or existing.estimate_token != data.estimate_token:
+                raise HTTPException(409,'This recovery key belongs to another sound request')
+            return paid_sound_result(existing)
+        if not paid_generation_enabled(): raise HTTPException(403,'Paid generation is disabled in backend configuration')
+        if not data.paid_confirmed: raise HTTPException(400,'Confirm the paid sound after reviewing its estimate')
+        if not os.environ.get('ELEVENLABS_API_KEY'): raise HTTPException(400,'Configure the ElevenLabs credential on the backend')
+        quote=paid_sound_quote(db,novel_id,data)
+        if data.estimate_token != quote['estimate_token']: raise HTTPException(409,'Sound settings changed; review a new estimate')
+        if dollars_to_micros(data.max_cost)<quote['estimate_micros']: raise HTTPException(400,'Sound limit is below the estimate')
+        if quote['monthly_reserved_micros']+quote['estimate_micros']>quote['monthly_limit_micros']:
+            raise HTTPException(400,'Monthly reservation limit is too low for this sound')
+        db.add(PaidSoundAttempt(token=token,novel_id=novel_id,estimate_token=quote['estimate_token'],
+                                estimate_micros=quote['estimate_micros'],status='intent'))
+        db.commit()
+    folder=ROOT/'novels'/str(novel_id)/'sounds'; temporary=None
+    try:
+        if any(p.is_symlink() for p in (ROOT/'novels',folder.parent,folder)):
+            raise RuntimeError('Sound storage is unavailable')
+        folder.mkdir(parents=True,exist_ok=True)
+        if not folder.resolve().is_relative_to(ROOT.resolve()): raise RuntimeError('Sound storage is unavailable')
+        target=folder/('paid-'+token+'.wav')
+        if target.exists() or target.is_symlink(): raise RuntimeError('Sound storage already exists')
+        with tempfile.NamedTemporaryFile(dir=folder,prefix='.paid-sound-',suffix='.wav',delete=False) as handle:
+            temporary=Path(handle.name)
+        temporary.unlink()
+        with provider_slot('sound'):
+            ElevenLabsSoundProvider().generate(data.prompt,data.duration,temporary,lambda:True,lambda:None)
+        os.link(temporary,target); temporary.unlink();temporary=None
+        with Session() as db:
+            require(db,Novel,novel_id)
+            sound=SoundAsset(novel_id=novel_id,name=data.name,path=str(target.relative_to(ROOT)),source_type='elevenlabs',
+                generation_json=json.dumps({'prompt':data.prompt,'duration':data.duration,'model':'eleven_text_to_sound_v3'}),
+                creator='ElevenLabs',source_description='Generated sound effect')
+            db.add(sound);db.flush()
+            attempt=db.get(PaidSoundAttempt,token);attempt.status='completed';attempt.sound_id=sound.id;attempt.reviewed_at=None
+            db.commit();return paid_sound_result(attempt)
+    except Exception as exc:
+        logging.warning('Paid sound generation failed: %s',type(exc).__name__)
+        with Session() as db:
+            attempt=db.get(PaidSoundAttempt,token)
+            if attempt: attempt.status='uncertain';attempt.reviewed_at=None;db.commit()
+        raise HTTPException(502,'Sound request outcome may be billable; check its recovery status before retrying.') from exc
+    finally:
+        if temporary: temporary.unlink(missing_ok=True)
 
 @app.get('/api/sounds/{sound_id}/file')
 def sound_file(sound_id: int):
@@ -1684,6 +1791,7 @@ def usage():
         attempts = list(db.scalars(select(ProviderAttempt).order_by(attempt_order,ProviderAttempt.id.asc()).limit(100)))
         previews = list(db.scalars(select(PaidVoicePreviewAttempt).order_by(PaidVoicePreviewAttempt.reviewed_at.is_not(None),PaidVoicePreviewAttempt.created_at.asc()).limit(100)))
         directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
+        sounds = list(db.scalars(select(PaidSoundAttempt).order_by(PaidSoundAttempt.reviewed_at.is_not(None),PaidSoundAttempt.created_at.asc()).limit(100)))
         linked_rows = dict(db.execute(select(ProviderAttempt.legacy_reservation_id,ProviderAttempt.id).where(
             ProviderAttempt.legacy_reservation_id.in_([row.id for row in rows]))).all()) if rows else {}
         start=month_start()
@@ -1696,10 +1804,12 @@ def usage():
         unknown+=int(db.scalar(select(func.count()).select_from(UsageReservation).where(UsageReservation.id.not_in(linked))) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidDirectorAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidSoundAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros),0)).where(PaidDirectorAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros),0)).where(PaidSoundAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
@@ -1709,13 +1819,14 @@ def usage():
                               'confirmed_micros':a.confirmed_micros,'evidence_kind':a.evidence_kind,'created_at':a.created_at}
                              for a in attempts],
                 'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in previews),
-                                        *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors)]}
+                                        *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors),
+                                        *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds)]}
 
 class ExposureReview(BaseModel):
     checked_provider: Literal[True]
 
 @app.post('/api/usage/exposure/{kind}/{identifier}/review')
-def review_exposure(kind: Literal['attempt','reservation','voice_preview','director'], identifier: str, data: ExposureReview):
+def review_exposure(kind: Literal['attempt','reservation','voice_preview','director','sound'], identifier: str, data: ExposureReview):
     """Acknowledge a checked estimate without claiming a provider-confirmed charge."""
     with Session() as db:
         db.execute(text('BEGIN IMMEDIATE'))
@@ -1731,7 +1842,8 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
         else:
             try: key=str(UUID(identifier))
             except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
-            record=require(db,PaidVoicePreviewAttempt if kind=='voice_preview' else PaidDirectorAttempt,key)
+            model={'voice_preview':PaidVoicePreviewAttempt,'director':PaidDirectorAttempt,'sound':PaidSoundAttempt}[kind]
+            record=require(db,model,key)
             if record.status=='intent' and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
                 raise HTTPException(409,'This request may still be running. Check again later before reviewing it.')
         if record.reviewed_at is None:
