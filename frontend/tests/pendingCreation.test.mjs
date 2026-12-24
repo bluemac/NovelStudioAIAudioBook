@@ -91,3 +91,22 @@ test('a lost response survives reload and is reconciled without resubmission',as
   assert.deepEqual(library,[novel]);assert.equal(readPendingCreations(storage).novel,undefined);assert.equal(calls,1);
  } finally {rmSync(target,{force:true})}
 });
+
+test('a simultaneous cross-tab creation is rejected before dispatch when Web Locks are available',async()=>{
+ const target=fileURLToPath(new URL('./.creation-lock-test.cjs',import.meta.url));
+ const oldNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+ try{
+  await build({entryPoints:[fileURLToPath(new URL('../src/pendingCreation.ts',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
+  const {submitPersistedCreation}=createRequire(import.meta.url)(target);
+  let locked=false;
+  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks:{request:async(_name,options,callback)=>{
+   assert.equal(options.ifAvailable,true);if(locked)return callback(null);locked=true;try{return await callback({})}finally{locked=false}
+  }}}});
+  const map=new Map(),storage={getItem:key=>map.get(key)??null,setItem:(key,value)=>map.set(key,value)};
+  let release;const wait=new Promise(resolve=>{release=resolve});let calls=0;
+  const first=submitPersistedCreation(storage,'novel','novel','00000000-0000-4000-8000-000000000001',async()=>{calls++;await wait;return 'created'},()=>{});
+  await new Promise(resolve=>setImmediate(resolve));
+  await assert.rejects(submitPersistedCreation(storage,'novel','novel','00000000-0000-4000-8000-000000000002',async()=>{calls++;return 'duplicate'},()=>{}),/Another tab/);
+  assert.equal(calls,1);release();assert.equal(await first,'created');
+ }finally{if(oldNavigator)Object.defineProperty(globalThis,'navigator',oldNavigator);else delete globalThis.navigator;rmSync(target,{force:true})}
+});

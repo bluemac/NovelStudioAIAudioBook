@@ -108,6 +108,22 @@ export async function submitPersistedCreation<T>(
  storage:StorageLike, label:string, scope:string, token:string,
  submit:(token:string)=>Promise<T>, onUncertain:()=>void
 ):Promise<T> {
+ const locks=typeof navigator!=='undefined'?navigator.locks:undefined;
+ if(locks){
+  // One lock protects the shared recovery map across tabs. Never queue a
+  // second click behind a successful request: that could create a duplicate.
+  return locks.request('novelstudio.creation-recovery.v1',{ifAvailable:true},async lock=>{
+   if(!lock)throw new Error('Another tab is creating an item. Wait for it to finish and refresh before trying again.');
+   return submitWithRecovery(storage,label,scope,token,submit,onUncertain);
+  });
+ }
+ return submitWithRecovery(storage,label,scope,token,submit,onUncertain);
+}
+
+async function submitWithRecovery<T>(
+ storage:StorageLike, label:string, scope:string, token:string,
+ submit:(token:string)=>Promise<T>, onUncertain:()=>void
+):Promise<T> {
  try {beginPendingCreation(storage,label,scope,token)}
  catch {throw new Error('Could not save the creation recovery key. No request was sent; reload the page or check browser storage.')}
  try {

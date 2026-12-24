@@ -81,7 +81,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   paid voice and image batch generation remain unavailable. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
-  recovery remain incomplete.
+  recovery remain incomplete. Where supported, Web Locks now reject simultaneous
+  creation submissions from another tab; standalone previews and sounds still
+  require single-tab use.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
   remaining offline regression checks. Clean-host acceptance remains deferred.
 
