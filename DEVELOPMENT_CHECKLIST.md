@@ -95,7 +95,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 712 backend tests passed with 31 skipped; 92 frontend
+Latest full integration run: 712 backend tests passed with 31 skipped; 93 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
