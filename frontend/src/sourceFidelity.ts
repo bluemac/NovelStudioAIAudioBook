@@ -28,9 +28,10 @@ export function compareSourceText(source: string, serializedPlan: string): Sourc
    if(openQuote&&segment.kind!==quotedKind)return 'different';
    const closing=opening==='“'?'”':opening==='"'?'"':null;
    const omit=!openQuote&&(segment.kind==='dialogue'||segment.kind==='thought')&&closing!==null&&!part.startsWith(opening);
-   if(omit){cursor++;openQuote=closing;quotedKind=segment.kind}
+   if(omit){cursor++;if(original[cursor]===' ')cursor++;openQuote=closing;quotedKind=segment.kind}
    if(!original.startsWith(part,cursor))return 'different';
    cursor+=part.length;
+   if(openQuote&&original[cursor]===' '&&original[cursor+1]===openQuote)cursor++;
    if(openQuote&&original[cursor]===openQuote){cursor++;openQuote=null;quotedKind=null;previousQuoteClosed=true}
   }
   return cursor===original.length&&!openQuote?'matching':'different';

@@ -156,9 +156,11 @@ def preserves_full_source(text: str, plan: Plan) -> bool:
         omit_delimiters = not open_quote and segment.kind in ('dialogue', 'thought') and closing and not part.startswith(opening)
         if omit_delimiters:
             cursor += 1
+            if source.startswith(' ', cursor): cursor += 1
             open_quote, quoted_kind = closing, segment.kind
         if not source.startswith(part, cursor): return False
         cursor += len(part)
+        if open_quote and source.startswith(' '+open_quote, cursor): cursor += 1
         if open_quote and source.startswith(open_quote, cursor):
             cursor += len(open_quote)
             open_quote = quoted_kind = None

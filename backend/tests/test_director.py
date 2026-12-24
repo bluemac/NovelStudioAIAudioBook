@@ -99,5 +99,5 @@ def test_full_plan_splitting_does_not_invent_subtitle_alignment():
 def test_source_fidelity_accepts_quotation_without_adjacent_spaces():
     from backend.agents.director.director import analyze
     from backend.providers.director import preserves_full_source
-    for source in ('Mira said,“Go!”', '“Go!”Mira said.'):
+    for source in ('Mira said,“Go!”', '“Go!”Mira said.', 'Mira said, “  Go!  ”'):
         assert preserves_full_source(source, analyze(1,source,'fantasy'))
