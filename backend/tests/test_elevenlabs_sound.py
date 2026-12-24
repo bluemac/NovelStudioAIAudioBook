@@ -64,6 +64,7 @@ def test_paid_sound_requires_approval_and_is_idempotent(client,monkeypatch,sound
     response=client.post(base+'/generate-paid',headers={'Idempotency-Key':key},json=body)
     assert response.status_code==200,response.text
     assert response.json()['status']=='completed' and response.json()['sound_id']
+    assert response.json()['created_at'].endswith('+00:00')
     assert client.post(base+'/generate-paid',headers={'Idempotency-Key':key},json=body).json()==response.json()
     assert client.get(f'/api/paid-sound-attempts/{key}').json()==response.json()
     assert client.get(base).json()[0]['source_type']=='elevenlabs'

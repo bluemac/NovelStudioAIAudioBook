@@ -361,7 +361,8 @@ def paid_sound_estimate(novel_id: int, data: PaidSoundInput):
 
 def paid_sound_result(attempt):
     return {'token':attempt.token,'novel_id':attempt.novel_id,'status':attempt.status,
-            'estimate_micros':attempt.estimate_micros,'sound_id':attempt.sound_id}
+            'estimate_micros':attempt.estimate_micros,'sound_id':attempt.sound_id,
+            'created_at':attempt.created_at.replace(tzinfo=timezone.utc).isoformat()}
 
 @app.get('/api/paid-sound-attempts/{token}')
 def paid_sound_status(token: UUID):
