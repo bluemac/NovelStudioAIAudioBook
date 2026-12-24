@@ -1496,7 +1496,8 @@ def paid_voice_preview_estimate(character_id: int, emotion: Literal['neutral', '
 
 def paid_preview_result(attempt):
     return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
-            'estimate_micros':attempt.estimate_micros, 'remote_id':attempt.remote_id}
+            'estimate_micros':attempt.estimate_micros, 'remote_id':attempt.remote_id,
+            'created_at':attempt.created_at.replace(tzinfo=timezone.utc).isoformat()}
 
 @app.get('/api/characters/{character_id}/paid-voice-previews')
 def recent_paid_voice_previews(character_id: int):

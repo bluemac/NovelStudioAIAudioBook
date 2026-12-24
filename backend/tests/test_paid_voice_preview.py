@@ -49,6 +49,7 @@ def test_preview_requires_consent_and_recovers_completed_request(client,monkeypa
     created=client.post(path,headers={'Idempotency-Key':key},json=body)
     assert created.status_code==200,created.text
     assert created.json()['status']=='completed'
+    assert created.json()['created_at'].endswith('+00:00')
     assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='completed'
     assert len(requests)==1
     assert client.get(f'/api/paid-voice-previews/{key}').json()['status']=='completed'
