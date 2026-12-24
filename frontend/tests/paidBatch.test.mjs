@@ -49,6 +49,22 @@ test('batch queues each approved revision and never dispatches after an invalid 
  await assert.rejects(estimatePaidBatch([chapter(2)],'runpod',store,async()=>quote(2),2),/pending request/);
 });
 
+test('paid batch binds each animation allocation to its episode quote',async()=>{
+ const store=storage(),request={mode:'full',seconds:12,budgetMicros:400000};
+ const animation=id=>({mode:'full',plan_revision:id,estimate_token:'b'.repeat(64),generation_available:true,
+  estimated_seconds:6,estimated_cost_micros:200000,allocations:[{scene_id:`scene-${id}`,scene_index:0,priority:5,allocated_seconds:6,clips:[6],continuation:'previous_frame',estimated_cost_micros:200000,partial:true}]});
+ const load=async id=>({...quote(id),video_estimated_micros:200000,estimated_paid_total_micros:300000});
+ const plan=await estimatePaidBatch([chapter(1),chapter(2)],'runpod',store,load,2,request,async c=>animation(c.id));
+ const sent=[];await queuePaidBatch(plan,store,{resolution:'720p',max_images:2},async(id,body)=>{sent.push(body);return {id:100+id,chapter_id:id}},()=>{},()=>{});
+ assert.equal(plan.total,600000);assert.equal(sent[0].animation_mode,'full');assert.equal(sent[0].animation_estimate_token,'b'.repeat(64));
+ assert.equal(sent[0].max_animated_seconds,12);assert.equal(sent[0].max_animation_cost_micros,400000);assert.equal(sent[0].max_cost,'0.300000');
+ await assert.rejects(estimatePaidBatch([chapter(1)],'runpod',store,load,2,request,async()=>({...animation(1),estimated_cost_micros:1})),/animation estimate/);
+ await assert.rejects(estimatePaidBatch([chapter(1)],'runpod',store,async()=>({...quote(1),video_estimated_micros:300000,estimated_paid_total_micros:400000}),2,request,async()=>animation(1)),/animation cost/);
+ await assert.rejects(estimatePaidBatch([chapter(1)],'runpod',store,load,2,request,async()=>({...animation(1),allocations:[]})),/No animation fits/);
+ const disabled=await estimatePaidBatch([chapter(1)],'runpod',store,load,2,request,async()=>({...animation(1),generation_available:false}));
+ let submitted=false;await assert.rejects(queuePaidBatch(disabled,store,{},async()=>{submitted=true},()=>{},()=>{}),/not enabled/);assert.equal(submitted,false);
+});
+
 test('batch review queues only the confirmed saved chapters and surfaces partial failure',async()=>{
  const uiTarget=fileURLToPath(new URL('./.paid-batch-ui-test.cjs',import.meta.url));
  const oldWindow=globalThis.window;
@@ -61,13 +77,17 @@ test('batch review queues only the confirmed saved chapters and surfaces partial
   }}]});
   const {Batch,render,reset}=createRequire(import.meta.url)(uiTarget);const store=storage();
   globalThis.window={localStorage:store,confirm:()=>true};
-  const queued=[],uncertain=[],sent=[];let refreshed=0;
+  const queued=[],uncertain=[],sent=[];let refreshed=0,rejectSecond;
+  const heldFailure=new Promise((_resolve,reject)=>{rejectSecond=reject});
   const props={novelId:1,chapters:[chapter(1),chapter(2),chapter(3)],provider:'runpod',paidEnabled:true,disabled:false,
    options:{resolution:'720p',render_quality:'fast',video_encoder:'libx264',embed_subtitles:false,normalize_audio:false,aspect_ratio:'16:9',max_images:2,music_volume:.15,ducking_ratio:8,narrator_volume:1,scheduled_at:'',approval_expires_at:''},
-   load:async id=>quote(id),submit:async(id)=>{sent.push(id);if(id===2)throw new TypeError('lost response');return {id:100+id,chapter_id:id}},onQueued:id=>queued.push(id),onUncertain:id=>uncertain.push(id),onRefresh:async()=>{refreshed++},onBusyChange:()=>{}};
+   load:async id=>quote(id),submit:async(id)=>{sent.push(id);if(id===2)return heldFailure;return {id:100+id,chapter_id:id}},onQueued:id=>queued.push(id),onUncertain:id=>uncertain.push(id),onRefresh:async()=>{refreshed++},onBusyChange:()=>{}};
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   reset();let tree=walk(render(Batch,props));await tree.find(item=>item.type==='button'&&item.props.children==='Review selected episode costs').props.onClick();
-  tree=walk(render(Batch,props));const confirm=tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue'));assert.ok(confirm);await confirm.props.onClick();
+  tree=walk(render(Batch,props));const confirm=tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue'));assert.ok(confirm);
+  const running=confirm.props.onClick();await new Promise(resolve=>setImmediate(resolve));
+  tree=walk(render(Batch,props));assert.ok(tree.some(item=>item.props.role==='status'&&JSON.stringify(item.props.children).includes('Queued')&&JSON.stringify(item.props.children).includes('1')));
+  rejectSecond(new TypeError('lost response'));await running;
   tree=walk(render(Batch,props));assert.deepEqual(sent,[1,2]);assert.deepEqual(queued,[1]);assert.deepEqual(uncertain,[2]);assert.equal(refreshed,1);
   assert.ok(tree.some(item=>item.props.role==='status'&&JSON.stringify(item.props.children).includes('batch stopped')));
   assert.ok(readPendingCreations(store)['episode-job:2']);
@@ -79,5 +99,16 @@ test('batch review queues only the confirmed saved chapters and surfaces partial
   const changed={...slow,chapters:slow.chapters.slice(0,2)};render(Batch,changed);release();await pending;
   tree=walk(render(Batch,changed));assert.equal(tree.some(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue')),false);
   assert.ok(tree.some(item=>item.props.role==='status'&&JSON.stringify(item.props.children).includes('Selection or settings changed')));
+  // A RunPod animation batch includes the reviewed per-episode allocation.
+  globalThis.window={localStorage:storage(),confirm:()=>true};const animatedBodies=[];
+  const animated={...props,chapters:[chapter(1)],videoProvider:'runpod_hailuo',
+   load:async()=>({...quote(1),video_estimated_micros:200000,estimated_paid_total_micros:300000}),
+   loadAnimation:async()=>({mode:'full',plan_revision:1,estimate_token:'b'.repeat(64),generation_available:true,estimated_seconds:6,estimated_cost_micros:200000,allocations:[{scene_id:'scene-1',scene_index:0,priority:5,allocated_seconds:6,clips:[6],continuation:'previous_frame',estimated_cost_micros:200000,partial:true}]}),
+   submit:async(id,body)=>{animatedBodies.push(body);return {id:101,chapter_id:id}}};
+  reset();tree=walk(render(Batch,animated));tree.find(item=>item.props.id==='paid-batch-animation').props.onChange({target:{value:'full'}});
+  tree=walk(render(Batch,animated));tree.find(item=>item.props.id==='paid-batch-video-budget').props.onChange({target:{value:'0.4'}});
+  tree=walk(render(Batch,animated));await tree.find(item=>item.type==='button'&&item.props.children==='Review selected episode costs').props.onClick();
+  tree=walk(render(Batch,animated));await tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue')).props.onClick();
+  assert.equal(animatedBodies[0].animation_mode,'full');assert.equal(animatedBodies[0].animation_estimate_token,'b'.repeat(64));assert.equal(animatedBodies[0].max_cost,'0.300000');
  }finally{globalThis.window=oldWindow;rmSync(uiTarget,{force:true})}
 });

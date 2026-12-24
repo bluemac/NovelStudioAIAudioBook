@@ -79,8 +79,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   limits do not guarantee invoices; paid image adapters remain live-unverified.
   Paid image regeneration and voice choices bind to the episode estimate;
   paid voice and image batches can now be reviewed and queued sequentially in
-  Economy mode using per-episode recovery; the batch is not atomic, and paid
-  animation batches remain unavailable. Users can now
+  Economy or RunPod animation modes using per-episode recovery and allocation
+  review; the batch is not atomic, and batch lip sync remains unavailable. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
   recovery remain incomplete. Where supported, Web Locks now reject simultaneous
@@ -93,7 +93,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 712 backend tests passed with 31 skipped; 88 frontend
+Latest full integration run: 712 backend tests passed with 31 skipped; 89 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
