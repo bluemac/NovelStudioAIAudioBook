@@ -32,7 +32,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   durable uncertain-request handling; direct per-cue regeneration and live
   provider and playback verification remain outstanding. Director sound notes
   are editable in the scene editor, and users can add exact, unambiguous
-  library matches at scene start for timing and volume review.
+  library matches at scene start for timing and volume review. Music mood is
+  exposed as a planning note; users still assign an authorized track.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
@@ -88,7 +89,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 694 backend tests passed with 31 skipped; 80 frontend
+Latest full integration run: 694 backend tests passed with 31 skipped; 82 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
