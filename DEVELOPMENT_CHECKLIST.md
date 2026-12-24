@@ -21,6 +21,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   remain separately indexed in the Story timeline. Indexed Directors can now
   propose an attributed internal thought when a name is grounded, flag the
   inferred segment for review, and preserve ambiguous conflicting thought tags.
+  Offline analysis splits long narration and quoted speech at word boundaries
+  while preserving text, attribution, and quotation-aware fidelity checks;
+  exceptionally long unbroken words still need manual correction.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;

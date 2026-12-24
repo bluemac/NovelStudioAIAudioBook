@@ -22,3 +22,10 @@ test('source comparison is explicit about invalid plans and ignores only stated 
  assert.equal(compareSourceText('Text',JSON.stringify({scenes:[{segments:[{}]}]})),'unavailable');
  assert.equal(compareSourceText('Text',JSON.stringify({production_mode:'unknown',scenes:[]})),'unavailable');
 });
+test('source comparison accepts a quotation split into consecutive speech segments',()=>{
+ const source='Mira said, “The gate is open.” Then she ran.';
+ const segments=['Mira said,',{text:'The gate ',kind:'dialogue'},{text:'is open.',kind:'dialogue'},'Then she ran.'];
+ assert.equal(compareSourceText(source,plan(segments)),'matching');
+ assert.equal(compareSourceText(source,plan([segments[0],segments[1],{text:'is open.',kind:'narration'},segments[3]])),'different');
+ assert.equal(compareSourceText('Mira said, “The gate is open.',plan(segments.slice(0,3))),'different');
+});

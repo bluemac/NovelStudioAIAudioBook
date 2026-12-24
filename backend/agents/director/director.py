@@ -107,6 +107,7 @@ def split_long_segment(text: str) -> list[str]:
             cut=re.search(r'\s+',remaining[MAX_AUTOMATIC_SEGMENT_CHARS+1:])
             if not cut:break
             end=cut.end()+MAX_AUTOMATIC_SEGMENT_CHARS+1
+        if not remaining[end:].strip(): break
         result.append(remaining[:end]);remaining=remaining[end:]
     if remaining:result.append(remaining)
     return result
@@ -138,14 +139,13 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
                 kind,content=('thought' if thought else 'dialogue'),part[1:-1]
             else:
                 kind,speaker,content='narration','Narrator',part
-            # Quoted speech remains one segment so omitted quote delimiters
-            # continue to pass the source-fidelity check. Long dialogue needs
-            # manual splitting until speech-level chunking is supported.
-            chunks=split_long_segment(content) if kind == 'narration' else [content]
+            chunks=split_long_segment(content)
             segment_count += len(chunks)
             if segment_count > MAX_OFFLINE_SEGMENTS:
                 raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
-            segments.extend(Segment(kind=kind,speaker=speaker,text=chunk) for chunk in chunks)
+            segments.extend(Segment(kind=kind,speaker=speaker,text=chunk,
+                                    pause_after=0 if n < len(chunks)-1 else 0.25)
+                            for n,chunk in enumerate(chunks))
         names = list(dict.fromkeys(s.speaker for s in segments if s.speaker != 'Narrator'))
         scenes.append(Scene(id=f'scene-{i+1}', chapter_id=chapter_id, description=para[:240], characters=names, segments=segments, visual_prompt=f'{style}, {para[:500]}', estimated_duration=len(para.split()) / 2.4))
     return Plan(scenes=scenes)

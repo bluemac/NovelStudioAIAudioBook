@@ -59,5 +59,9 @@ def test_long_unbroken_word_and_quoted_dialogue_are_not_altered():
     assert analyze(1, word, 'fantasy').scenes[0].segments[0].text == word
     source = 'Mira said, “' + ('run ' * 1500).strip() + '.”'
     plan = analyze(1, source, 'fantasy')
-    assert len([s for s in plan.scenes[0].segments if s.kind == 'dialogue']) == 1
+    spoken = [s for s in plan.scenes[0].segments if s.kind == 'dialogue']
+    assert len(spoken) > 1
+    assert ''.join(s.text for s in spoken) == ('run ' * 1500).strip() + '.'
+    assert all(s.speaker == 'Mira' for s in spoken)
+    assert all(s.pause_after == 0 for s in spoken[:-1])
     assert preserves_full_source(source, plan)

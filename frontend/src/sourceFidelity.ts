@@ -20,17 +20,18 @@ export function compareSourceText(source: string, serializedPlan: string): Sourc
   }
   if(!segments.length)return 'unavailable';
   const normalize=(value:string)=>value.replace(/\s+/gu,' ').trim();
-  const original=normalize(source);let cursor=0;
+  const original=normalize(source);let cursor=0;let openQuote:string|null=null;let quotedKind:string|null=null;
   for(let index=0;index<segments.length;index++){
    if(index){if(original[cursor]!==' ')return 'different';cursor++}
    const segment=segments[index],part=normalize(segment.text),opening=original[cursor];
+   if(openQuote&&segment.kind!==quotedKind)return 'different';
    const closing=opening==='“'?'”':opening==='"'?'"':null;
-   const omit=(segment.kind==='dialogue'||segment.kind==='thought')&&closing!==null&&!part.startsWith(opening);
-   if(omit)cursor++;
+   const omit=!openQuote&&(segment.kind==='dialogue'||segment.kind==='thought')&&closing!==null&&!part.startsWith(opening);
+   if(omit){cursor++;openQuote=closing;quotedKind=segment.kind}
    if(!original.startsWith(part,cursor))return 'different';
    cursor+=part.length;
-   if(omit){if(original[cursor]!==closing)return 'different';cursor++}
+   if(openQuote&&original[cursor]===openQuote){cursor++;openQuote=null;quotedKind=null}
   }
-  return cursor===original.length?'matching':'different';
+  return cursor===original.length&&!openQuote?'matching':'different';
  }catch{return 'unavailable'}
 }

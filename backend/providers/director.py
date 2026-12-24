@@ -139,22 +139,27 @@ def preserves_full_source(text: str, plan: Plan) -> bool:
     normalized = lambda value: ' '.join(value.split())
     source = normalized(text)
     cursor = 0
+    open_quote = None
+    quoted_kind = None
     segments = [segment for scene in plan.scenes for segment in scene.segments]
     for index, segment in enumerate(segments):
         if index:
             if not source.startswith(' ', cursor): return False
             cursor += 1
         part = normalized(segment.text)
+        if open_quote and segment.kind != quoted_kind: return False
         opening = source[cursor:cursor + 1]
         closing = {'“':'”', '"':'"'}.get(opening)
-        omit_delimiters = segment.kind in ('dialogue', 'thought') and closing and not part.startswith(opening)
-        if omit_delimiters: cursor += 1
+        omit_delimiters = not open_quote and segment.kind in ('dialogue', 'thought') and closing and not part.startswith(opening)
+        if omit_delimiters:
+            cursor += 1
+            open_quote, quoted_kind = closing, segment.kind
         if not source.startswith(part, cursor): return False
         cursor += len(part)
-        if omit_delimiters:
-            if not source.startswith(closing, cursor): return False
-            cursor += len(closing)
-    return cursor == len(source)
+        if open_quote and source.startswith(open_quote, cursor):
+            cursor += len(open_quote)
+            open_quote = quoted_kind = None
+    return cursor == len(source) and open_quote is None
 
 class OllamaDirector:
     def __init__(self, url: str, model: str, timeout: float = 600, mode: str = 'full'):
