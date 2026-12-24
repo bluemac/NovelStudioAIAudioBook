@@ -3,6 +3,17 @@ type Fact={category:string;subject:string;content:string;start_chapter:number;en
 type Scene={characters?:string[];visual_prompt:string};
 const visualCategories=new Set(['appearance','clothing','injury','weapon']);
 const normalized=(value:string)=>value.normalize('NFKC').trim().replace(/\s+/gu,' ').toLocaleLowerCase();
+const word=/[\p{L}\p{N}_]/u;
+function containsDetail(prompt:string,detail:string):boolean {
+ let start=0;
+ while(start<prompt.length){
+  const index=prompt.indexOf(detail,start);if(index<0)return false;
+  const before=prompt[index-1],after=prompt[index+detail.length];
+  if((!before||!word.test(before))&&(!after||!word.test(after)))return true;
+  start=index+1;
+ }
+ return false;
+}
 export function suggestVisualContinuity(scenes:Scene[],facts:Fact[],chapterNumber:number):{index:number;text:string}[]{
  if(!Array.isArray(scenes)||!Array.isArray(facts)||!Number.isSafeInteger(chapterNumber)||chapterNumber<1)return [];
  const bySubject=new Map<string,Fact[]>();
@@ -19,7 +30,7 @@ export function suggestVisualContinuity(scenes:Scene[],facts:Fact[],chapterNumbe
   for(const name of names)for(const fact of bySubject.get(name)||[]){
    if(added>=10)break;
    const detail=`${fact.subject.trim()}: ${fact.content.trim()}`;const key=normalized(detail);
-   if(included.has(key)||normalized(prompt).includes(key)||prompt.length+detail.length+2>8000)continue;
+   if(included.has(key)||containsDetail(normalized(prompt),key)||prompt.length+detail.length+2>8000)continue;
    included.add(key);result.push({index,text:detail});prompt+=`; ${detail}`;added++;
   }
  });

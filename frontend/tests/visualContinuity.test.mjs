@@ -24,3 +24,8 @@ test('visual facts are bounded per scene and can be reviewed in later groups',()
  scene.visual_prompt+=first.map(item=>`; ${item.text}`).join('');
  assert.deepEqual(suggestVisualContinuity([scene],facts,1).map(item=>item.text),['Mira: detail 10','Mira: detail 11']);
 });
+test('a partial word match is not mistaken for an existing complete fact',()=>{
+ const facts=[{category:'injury',subject:'Mira',content:'scar',start_chapter:1,end_chapter:null}];
+ assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'Almira: scarlet cloak'}],facts,1),[{index:0,text:'Mira: scar'}]);
+ assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'continuity: Mira: scar.'}],facts,1),[]);
+});
