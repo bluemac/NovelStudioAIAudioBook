@@ -17,6 +17,8 @@ test('malformed saved timing shows a retry while valid scene previews remain ava
   }}]});
   const {Preview,validTiming,validScenes,render,reset,runEffects}=createRequire(import.meta.url)(target);
   assert.equal(validTiming({duration:1,music:'none',scenes:[{index:0,start:0,duration:1,speech:[{index:0,kind:'dialogue',speaker:'Mira',start:0,end:1,voice_provider:'system',voice_id:'en-us'}],sound_cues:[]}]}),true);
+  assert.equal(validTiming({duration:12,music:'none',scenes:[{index:0,start:0,duration:12,speech:[],sound_cues:[],animation:{status:'runpod_hailuo',partial:true,allocated_seconds:6}}]}),true);
+  assert.equal(validTiming({duration:12,music:'none',scenes:[{index:0,start:0,duration:12,speech:[],sound_cues:[],animation:{status:'runpod_hailuo',partial:'yes'}}]}),false);
   assert.equal(validScenes([{index:0,id:'one',description:'Opening',available:true}]),true);
   globalThis.fetch=async url=>({ok:true,status:200,json:async()=>url.endsWith('/timeline')?{duration:'corrupt',scenes:[]}:[{index:0,id:'one',description:'Opening',available:true}]});
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
@@ -25,5 +27,9 @@ test('malformed saved timing shows a retry while valid scene previews remain ava
   assert.ok(tree.some(item=>item.props.role==='alert'));
   assert.ok(tree.some(item=>item.type==='button'&&item.props.children==='Retry loading previews'));
   assert.ok(tree.some(item=>item.type==='video'&&item.props.src==='/api/jobs/4/scenes/0/preview'));
+  globalThis.fetch=async url=>({ok:true,status:200,json:async()=>url.endsWith('/timeline')?{duration:12,music:'none',scenes:[{index:0,start:0,duration:12,speech:[],sound_cues:[],animation:{status:'runpod_hailuo',partial:true,allocated_seconds:6}}]}:[{index:0,id:'one',description:'Opening',available:true}]});
+  reset();render(Preview,{jobId:5});runEffects();await new Promise(resolve=>setImmediate(resolve));
+  const partialTree=walk(render(Preview,{jobId:5}));
+  assert.ok(partialTree.some(item=>item.type==='p'&&JSON.stringify(item.props.children).includes('Partial animation')));
  }finally{globalThis.fetch=oldFetch;rmSync(target,{force:true})}
 });

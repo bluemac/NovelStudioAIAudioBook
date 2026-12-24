@@ -8,7 +8,11 @@ export function validScenes(value:unknown):boolean {
 }
 export function validTiming(value:unknown):boolean {
   return object(value) && number(value.duration) && typeof value.music === 'string' && Array.isArray(value.scenes) && value.scenes.every(scene =>
-    object(scene) && index(scene.index) && number(scene.start) && number(scene.duration) && Array.isArray(scene.speech) && scene.speech.every((track:unknown) =>
+    object(scene) && index(scene.index) && number(scene.start) && number(scene.duration) &&
+    (scene.animation == null || (object(scene.animation) && typeof scene.animation.status === 'string' &&
+      (scene.animation.partial === undefined || typeof scene.animation.partial === 'boolean') &&
+      (scene.animation.allocated_seconds === undefined || number(scene.animation.allocated_seconds)))) &&
+    Array.isArray(scene.speech) && scene.speech.every((track:unknown) =>
       object(track) && index(track.index) && typeof track.kind === 'string' && typeof track.speaker === 'string' && number(track.start) && number(track.end) && optionalString(track.voice_provider) && optionalString(track.voice_id)) &&
     Array.isArray(scene.sound_cues) && scene.sound_cues.every((cue:unknown) => object(cue) && index(cue.index) && index(cue.asset_id) && number(cue.start) && number(cue.volume) && (cue.regenerated === undefined || typeof cue.regenerated === 'boolean')));
 }
