@@ -82,7 +82,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   Paid image regeneration and voice choices bind to the episode estimate;
   paid voice and image batches can now be reviewed and queued sequentially in
   Economy or RunPod animation modes using per-episode recovery and allocation
-  review; the batch is not atomic, and batch lip sync remains unavailable. Users can now
+  review; the batch is not atomic. A configured local lip-sync service can be
+  explicitly authorized for eligible scenes. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
   recovery remain incomplete. Where supported, Web Locks now reject simultaneous

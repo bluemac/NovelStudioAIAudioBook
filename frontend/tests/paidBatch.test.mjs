@@ -101,14 +101,16 @@ test('batch review queues only the confirmed saved chapters and surfaces partial
   assert.ok(tree.some(item=>item.props.role==='status'&&JSON.stringify(item.props.children).includes('Selection or settings changed')));
   // A RunPod animation batch includes the reviewed per-episode allocation.
   globalThis.window={localStorage:storage(),confirm:()=>true};const animatedBodies=[];
-  const animated={...props,chapters:[chapter(1)],videoProvider:'runpod_hailuo',
+  const animated={...props,chapters:[chapter(1)],videoProvider:'runpod_hailuo',lipAvailable:true,
    load:async()=>({...quote(1),video_estimated_micros:200000,estimated_paid_total_micros:300000}),
    loadAnimation:async()=>({mode:'full',plan_revision:1,estimate_token:'b'.repeat(64),generation_available:true,estimated_seconds:6,estimated_cost_micros:200000,allocations:[{scene_id:'scene-1',scene_index:0,priority:5,allocated_seconds:6,clips:[6],continuation:'previous_frame',estimated_cost_micros:200000,partial:true}]}),
    submit:async(id,body)=>{animatedBodies.push(body);return {id:101,chapter_id:id}}};
   reset();tree=walk(render(Batch,animated));tree.find(item=>item.props.id==='paid-batch-animation').props.onChange({target:{value:'full'}});
   tree=walk(render(Batch,animated));tree.find(item=>item.props.id==='paid-batch-video-budget').props.onChange({target:{value:'0.4'}});
+  tree=walk(render(Batch,animated));tree.find(item=>item.type==='input'&&item.props.type==='checkbox').props.onChange({target:{checked:true}});
   tree=walk(render(Batch,animated));await tree.find(item=>item.type==='button'&&item.props.children==='Review selected episode costs').props.onClick();
   tree=walk(render(Batch,animated));await tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue')).props.onClick();
   assert.equal(animatedBodies[0].animation_mode,'full');assert.equal(animatedBodies[0].animation_estimate_token,'b'.repeat(64));assert.equal(animatedBodies[0].max_cost,'0.300000');
+  assert.equal(animatedBodies[0].lip_sync,true);assert.equal(animatedBodies[0].lip_sync_authorized,true);
  }finally{globalThis.window=oldWindow;rmSync(uiTarget,{force:true})}
 });
