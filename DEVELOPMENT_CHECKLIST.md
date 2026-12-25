@@ -31,7 +31,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   ElevenLabs sound effects now have a quoted standalone library flow and
-  durable uncertain-request handling; direct per-cue regeneration and live
+  durable uncertain-request handling. The same library generator is available in the episode editor, where a new effect can be selected for a cue without discarding plan edits; direct per-cue replacement and live
   provider and playback verification remain outstanding. Director sound notes
   are editable in the scene editor, and users can add exact, unambiguous
   library matches at scene start for timing and volume review. Music mood is
