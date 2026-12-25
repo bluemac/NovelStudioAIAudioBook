@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import and_, case, func, or_, select, text
 from ...database.db import Session
-from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt
+from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, PaidReferenceAttempt
 
 MICROS = Decimal('1000000')
 MAX_MICROS = 1_000_000_000_000
@@ -64,7 +64,9 @@ def monthly_reserved(db) -> int:
         or_(PaidDirectorAttempt.created_at>=cutoff,PaidDirectorAttempt.reviewed_at.is_(None)))) or 0)
     sounds = int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros), 0)).where(
         or_(PaidSoundAttempt.created_at>=cutoff,PaidSoundAttempt.reviewed_at.is_(None)))) or 0)
-    return legacy + extra + previews + directors + sounds
+    references = int(db.scalar(select(func.coalesce(func.sum(PaidReferenceAttempt.estimate_micros), 0)).where(
+        or_(PaidReferenceAttempt.created_at>=cutoff,PaidReferenceAttempt.reviewed_at.is_(None)))) or 0)
+    return legacy + extra + previews + directors + sounds + references
 
 def _reserve_image(db, job, price_micros: int, provider: str):
     if isinstance(price_micros, bool) or not isinstance(price_micros, int) or not 0 <= price_micros <= MAX_MICROS:

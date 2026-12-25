@@ -69,6 +69,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   POST, and records exact provider costs where returned. A paid request failure
   fails the job for recovery rather than silently completing with a still.
   Full mode can now allocate up to 20 budgeted clips per scene; each later clip uses a frame near the end of the preceding clip, though continuity is not guaranteed. Longer measured scenes hold the last frame. Lip sync is skipped for partial or multi-clip scenes, and completed scene previews report partial animation. Worker tests are synthetic; live provider compatibility and playback are not verified.
+  Character Studio now supports RunPod reference-sheet candidates with quote confirmation, monthly reservations and durable remote-ID recovery. Offline tests cover uncertain submissions; live compatibility and resulting character consistency remain unverified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;

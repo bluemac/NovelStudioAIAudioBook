@@ -364,3 +364,88 @@ def test_scene_cancellation_before_comfy_slot_does_not_leave_pending_submission(
     assert client.post(f"/api/jobs/{job['id']}/retry").status_code==200
     assert worker.claim()==job['id'];worker.execute(job['id'])
     assert client.get(f"/api/jobs/{job['id']}").json()['status']=='completed'
+
+
+def test_runpod_reference_approval_recovery_and_reservation(client, monkeypatch, tmp_path):
+    from uuid import uuid4
+    from PIL import Image
+    from backend.models import PaidReferenceAttempt
+    monkeypatch.setattr(worker,'ROOT',tmp_path)
+    person=character(client)
+    for name,value in {'IMAGE_PROVIDER':'runpod','RUNPOD_ENDPOINT_ID':'offline-test','RUNPOD_CHECKPOINT':'model.safetensors',
+                       'RUNPOD_IMAGE_MAX_COST_USD':'0.1','MONTHLY_BUDGET_USD':'50',
+                       'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'offline-only'}.items():
+        monkeypatch.setenv(name,value)
+    root=f"/api/characters/{person['id']}"
+    quote=client.get(root+'/reference-estimate').json()
+    assert quote['estimate_micros']==100000
+    key=str(uuid4());headers={'Idempotency-Key':key}
+    assert client.post(root+'/reference-jobs',headers=headers).status_code==400
+    approval={'estimate_token':quote['estimate_token'],'max_cost':'0.100000','paid_confirmed':True}
+    created=client.post(root+'/reference-jobs',headers=headers,json=approval)
+    assert created.status_code==202,created.text
+    job_id=created.json()['id']
+    assert client.post(root+'/reference-jobs',headers=headers,json=approval).json()['id']==job_id
+    assert any(a['kind']=='reference' and a['id']==str(job_id) for a in client.get('/api/usage').json()['standalone_attempts'])
+    assert client.post(f'/api/usage/exposure/reference/{job_id}/review',json={'checked_provider':True}).status_code==409
+    calls=[]
+    class Provider:
+        def generate(self,prompt,output,check_cancel,*,remote_id,on_submitted):
+            calls.append(remote_id)
+            if len(calls)==1:
+                on_submitted('offline-remote-id')
+                raise TimeoutError('simulated status failure')
+            assert remote_id=='offline-remote-id'
+            Image.new('RGB',(16,16),'green').save(output,format='PNG')
+    monkeypatch.setattr(worker,'image_provider',lambda settings:Provider())
+    assert worker.claim_reference()==job_id
+    worker.execute_reference(job_id)
+    assert client.get(f'/api/reference-jobs/{job_id}').json()['status']=='failed'
+    with Session() as db: assert db.get(PaidReferenceAttempt,job_id).remote_id=='offline-remote-id'
+    assert client.post(f'/api/reference-jobs/{job_id}/retry').status_code==200
+    assert worker.claim_reference()==job_id
+    worker.execute_reference(job_id)
+    state=client.get(f'/api/reference-jobs/{job_id}').json()
+    assert state['status']=='completed' and calls==[None,'offline-remote-id']
+    item=client.get(root+'/references').json()[0]
+    assert item['approved']==0 and json.loads(item['generation_json'])['provider']=='runpod'
+    assert client.post(f'/api/usage/exposure/reference/{job_id}/review',json={'checked_provider':True}).status_code==200
+
+
+def test_runpod_reference_unknown_submission_is_never_resubmitted(client,monkeypatch,tmp_path):
+    from uuid import uuid4
+    monkeypatch.setattr(worker,'ROOT',tmp_path)
+    person=character(client)
+    for name,value in {'IMAGE_PROVIDER':'runpod','RUNPOD_ENDPOINT_ID':'offline-test','RUNPOD_CHECKPOINT':'model.safetensors',
+                       'RUNPOD_IMAGE_MAX_COST_USD':'0.1','MONTHLY_BUDGET_USD':'50',
+                       'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'offline-only'}.items(): monkeypatch.setenv(name,value)
+    root=f"/api/characters/{person['id']}";quote=client.get(root+'/reference-estimate').json()
+    response=client.post(root+'/reference-jobs',headers={'Idempotency-Key':str(uuid4())},json={'estimate_token':quote['estimate_token'],'max_cost':'0.1','paid_confirmed':True})
+    assert response.status_code==202,response.text
+    job_id=response.json()['id'];calls=[]
+    class Provider:
+        def generate(self,*args,**kwargs): calls.append(1);raise TimeoutError('simulated lost response')
+    monkeypatch.setattr(worker,'image_provider',lambda settings:Provider())
+    assert worker.claim_reference()==job_id;worker.execute_reference(job_id)
+    assert client.post(f'/api/reference-jobs/{job_id}/retry').status_code==200
+    assert worker.claim_reference()==job_id;worker.execute_reference(job_id)
+    result=client.get(f'/api/reference-jobs/{job_id}').json()
+    assert result['status']=='failed' and 'may have succeeded' in result['error'] and calls==[1]
+
+
+def test_runpod_reference_rejects_stale_or_underfunded_approval(client,monkeypatch):
+    from uuid import uuid4
+    person=character(client)
+    for name,value in {'IMAGE_PROVIDER':'runpod','RUNPOD_ENDPOINT_ID':'offline-test','RUNPOD_CHECKPOINT':'model.safetensors',
+                       'RUNPOD_IMAGE_MAX_COST_USD':'0.1','MONTHLY_BUDGET_USD':'50',
+                       'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'offline-only'}.items(): monkeypatch.setenv(name,value)
+    root=f"/api/characters/{person['id']}";quote=client.get(root+'/reference-estimate').json()
+    approval={'estimate_token':quote['estimate_token'],'max_cost':'0.05','paid_confirmed':True}
+    headers={'Idempotency-Key':str(uuid4())}
+    assert client.post(root+'/reference-jobs',headers=headers,json=approval).status_code==400
+    approval['max_cost']='0.1';monkeypatch.setenv('RUNPOD_IMAGE_MAX_COST_USD','0.2')
+    assert client.post(root+'/reference-jobs',headers=headers,json=approval).status_code==409
+    quote=client.get(root+'/reference-estimate').json();approval.update(estimate_token=quote['estimate_token'],max_cost='0.2')
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','false')
+    assert client.post(root+'/reference-jobs',headers=headers,json=approval).status_code==403
+    assert client.get(root+'/reference-jobs').json()==[]

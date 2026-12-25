@@ -97,5 +97,15 @@ test('reference cards block unguarded revisions and retain drafts on malformed s
   tree=walk(render(ReferenceGallery,galleryProps));await tree.find(node=>node.type==='button'&&node.props.children==='Generate reference-sheet candidate').props.onClick();
   tree=walk(render(ReferenceGallery,galleryProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Generate reference-sheet candidate').props.disabled,true);
   assert.ok(tree.some(node=>node.type==='p'&&JSON.stringify(node.props.children).includes('101')));
+  // Paid references cannot be submitted until a quote is reviewed and confirmed.
+  storage.clear();let paidPosts=0,confirmed=0;
+  globalThis.window.confirm=()=>{confirmed++;return true};
+  globalThis.fetch=async (url,options)=>{if(url.endsWith('/reference-estimate'))return {ok:true,status:200,json:async()=>({estimate_token:'a'.repeat(64),estimate_micros:100000,monthly_reserved_micros:0,monthly_limit_micros:5000000})};if(options?.method==='POST'){paidPosts++;const body=JSON.parse(options.body);assert.equal(body.paid_confirmed,true);assert.equal(body.max_cost,'0.100000');return {ok:true,status:202,json:async()=>({...job(102),status:'queued'})}}return {ok:true,status:200,json:async()=>[]}};
+  const paidProps={...galleryProps,provider:'runpod',paidEnabled:true};reset();tree=walk(render(ReferenceGallery,paidProps));
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Confirm and generate paid reference').props.disabled,true);
+  await tree.find(node=>node.type==='button'&&node.props.children==='Review RunPod reference cost').props.onClick();
+  tree=walk(render(ReferenceGallery,paidProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Confirm and generate paid reference').props.disabled,false);
+  tree.find(node=>node.type==='button'&&node.props.children==='Confirm and generate paid reference').props.onClick();
+  await new Promise(resolve=>setTimeout(resolve,10));assert.equal(confirmed,1);assert.equal(paidPosts,1);
  }finally{globalThis.fetch=oldFetch;globalThis.window=oldWindow;rmSync(target,{force:true})}
 });

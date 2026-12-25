@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from sqlalchemy import select, update, case, text, exists
 from sqlalchemy.orm import aliased
 from ..database.db import ROOT, Session
-from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence
+from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, PaidReferenceAttempt, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence
 from ..providers import media
 from ..providers.voice import VoiceSettings, effective_piper_revision, voice_provider
 from ..providers.image import ImageSettings, image_provider, comfy_seed
@@ -32,7 +32,7 @@ from .state import matches_plan
 from .single_worker import exclusive_worker
 from .locks import cache_lock
 from .provider_limits import provider_slot
-from ..services.costing.budget import reserve_image_attempt, reserve_openai_image_attempt, record_provider_usage, paid_generation_enabled, reserve_or_resume_runpod, record_runpod_submission
+from ..services.costing.budget import reserve_image_attempt, reserve_openai_image_attempt, record_provider_usage, paid_generation_enabled, reserve_or_resume_runpod, record_runpod_submission, monthly_reserved, configured_monthly_limit
 from ..services.costing.attempts import begin_attempt, mark_uncertain, record_response
 from ..providers.elevenlabs_voice import ElevenLabsSettings
 from ..services.animation import overlapping_scenes_graph, visual_cuts_graph, camera_filter, transition_filter, visual_crossfade_graph, masked_parallax_graph, validate_parallax_dimensions
@@ -60,6 +60,9 @@ INPUT_COPY_MARKER = '.novelstudio-input-copy-v1'
 ATTEMPT_MARKER = '.novelstudio-render-attempt-v1'
 
 class PaidVoiceSubmissionUncertain(RuntimeError):
+    pass
+
+class PaidReferenceSubmissionUncertain(RuntimeError):
     pass
 
 
@@ -128,7 +131,7 @@ def provider_failure_boundary(category: str):
     """Do not persist arbitrary external service payloads in job history."""
     try:
         yield
-    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain):
+    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain, PaidReferenceSubmissionUncertain):
         raise
     except Exception as exc:
         logging.warning('%s provider failed: %s', category, type(exc).__name__)
@@ -911,7 +914,7 @@ def execute_reference(job_id):
             if not character: raise RuntimeError('Character no longer exists')
             novel_id, character_id, prompt = character.novel_id, character.id, job.prompt
             settings = ImageSettings.model_validate_json(job.image_config).model_copy(update={'seed_variant':job_id})
-        if settings.provider not in ('mock', 'comfyui'):
+        if settings.provider not in ('mock', 'comfyui', 'runpod'):
             raise RuntimeError('Reference generation is unavailable for this provider')
         reference_checkpoint(job_id)
         cache = ROOT / 'cache'; cache.mkdir(exist_ok=True)
@@ -933,7 +936,29 @@ def execute_reference(job_id):
                             with pending.open('x',encoding='utf-8') as marker:
                                 marker.write('Submission outcome may be unknown; do not automatically resubmit.\n')
                         with provider_failure_boundary('image'):
-                            image_provider(settings).generate(prompt, temporary, lambda: reference_checkpoint(job_id))
+                            if settings.provider == 'runpod':
+                                with Session() as db:
+                                    db.execute(text('BEGIN IMMEDIATE'))
+                                    attempt=db.get(PaidReferenceAttempt,job_id)
+                                    current=db.get(ReferenceGenerationJob,job_id)
+                                    if not attempt or not current or current.status!='running' or current.cancel_requested:
+                                        raise RuntimeError('Paid reference authorization is unavailable or cancelled')
+                                    remote_id=attempt.remote_id
+                                    if not remote_id:
+                                        if attempt.submission_started: raise PaidReferenceSubmissionUncertain('The prior RunPod submission may have succeeded. Check RunPod before starting a new reference job.')
+                                        if not paid_generation_enabled(): raise RuntimeError('Paid generation is disabled')
+                                        if monthly_reserved(db)>min(configured_monthly_limit(),attempt.monthly_limit_micros): raise RuntimeError('Monthly budget no longer permits this reference')
+                                        attempt.submission_started=1
+                                        db.commit()
+                                def submitted(identifier):
+                                    with Session() as db:
+                                        attempt=db.get(PaidReferenceAttempt,job_id)
+                                        if not attempt or attempt.remote_id: raise RuntimeError('RunPod reference submission state changed')
+                                        attempt.remote_id=identifier
+                                        db.commit()
+                                image_provider(settings).generate(prompt,temporary,lambda: reference_checkpoint(job_id),remote_id=remote_id,on_submitted=submitted)
+                            else:
+                                image_provider(settings).generate(prompt, temporary, lambda: reference_checkpoint(job_id))
                     reference_checkpoint(job_id)
                     temporary.replace(generated)
                 finally:
@@ -967,9 +992,9 @@ def execute_reference(job_id):
         with target.open('rb') as source: existing = source.read(25 * 1024 * 1024 + 1)
         if len(existing) > 25 * 1024 * 1024 or hashlib.sha256(existing).hexdigest() != digest:
             raise RuntimeError('Stored reference illustration is unavailable or changed; review the illustration storage')
-        provenance = {'provider':settings.provider, 'workflow':'comfyui-text2image-v1' if settings.provider == 'comfyui' else 'mock-placeholder',
+        provenance = {'provider':settings.provider, 'workflow':'comfyui-text2image-v1' if settings.provider in ('comfyui','runpod') else 'mock-placeholder',
                       'model':settings.checkpoint, 'model_revision':settings.model_revision, 'prompt':prompt,
-                      'seed':comfy_seed(prompt, settings.seed_variant) if settings.provider == 'comfyui' else None,
+                      'seed':comfy_seed(prompt, settings.seed_variant) if settings.provider in ('comfyui','runpod') else None,
                       'seed_variant':settings.seed_variant, 'width':settings.width, 'height':settings.height, 'steps':settings.steps,
                       'sha256':digest}
         with Session() as db:

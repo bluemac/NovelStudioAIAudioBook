@@ -355,6 +355,16 @@ class ReferenceGenerationJob(Base):
     reference_id: Mapped[int | None] = mapped_column(ForeignKey('character_reference_items.id'), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidReferenceAttempt(Base):
+    __tablename__ = 'paid_reference_attempts'
+    job_id: Mapped[int] = mapped_column(ForeignKey('reference_generation_jobs.id'), primary_key=True)
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    monthly_limit_micros: Mapped[int] = mapped_column(Integer)
+    submission_started: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class PlanRevision(Base):
     __tablename__ = 'plan_revisions'
     __table_args__ = (UniqueConstraint('chapter_id', 'version', name='uq_plan_revision_version'),)

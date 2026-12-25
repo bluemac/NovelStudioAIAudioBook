@@ -22,7 +22,7 @@ from sqlalchemy import select, update, delete, or_, and_, case, func, text
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan
@@ -1254,28 +1254,64 @@ def get_reference_job(job_id: int):
     with Session() as db:
         return reference_job_object(require(db,ReferenceGenerationJob,job_id))
 
+class PaidReferenceApproval(BaseModel):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
+    paid_confirmed: bool = False
+
+def reference_inputs(db, character_id):
+    character = require(db, Character, character_id)
+    novel = require(db, Novel, character.novel_id)
+    preferences = provider_selections(db)
+    try: settings = configured_image_settings(preferences['image'], preferences['local_config'])
+    except ValueError as exc: raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
+    profile = db.get(CharacterProfile, character.id)
+    data = json.loads(profile.profile_json) if profile else {}
+    details = '; '.join(str(data.get(field, '')) for field in ('appearance','apparent_age','hair','eyes','clothing') if data.get(field))
+    prompt = (f'{novel.style}. Character reference sheet: {character.name}. {character.description}. {details}. '
+              'Show the same character in front, side, and back views, with varied expressions and poses. Clear consistent costume, neutral background.')[:8000]
+    return character, settings, prompt
+
+def reference_quote(db, character_id, settings, prompt):
+    if settings.provider != 'runpod': raise HTTPException(400, 'RunPod image generation must be selected for this estimate')
+    try: limit = configured_monthly_limit()
+    except ValueError as exc: raise HTTPException(400, 'Configure a monthly budget on the backend') from exc
+    binding={'character_id':character_id,'settings':settings.model_dump(),'prompt':prompt,'monthly_limit':limit}
+    token=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return {'estimate_token':token,'estimate_micros':settings.price_micros,'monthly_limit_micros':limit,'monthly_reserved_micros':monthly_reserved(db)}
+
+@app.get('/api/characters/{character_id}/reference-estimate')
+def estimate_reference(character_id: int):
+    with Session() as db:
+        _,settings,prompt=reference_inputs(db,character_id)
+        return reference_quote(db,character_id,settings,prompt)
+
 @app.post('/api/characters/{character_id}/reference-jobs', status_code=202)
-def create_reference_job(character_id: int, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+def create_reference_job(character_id: int, approval: PaidReferenceApproval | None = None, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
     with Session() as db:
         scope=f'reference-job:{character_id}';payload={'character_id':character_id}
+        if approval is not None: payload['approval']=approval.model_dump(mode='json')
         receipt=begin_creation(db,idempotency_key,scope,payload)
         if receipt:return reference_job_object(receipt_resources(db,receipt)[0])
-        character = require(db, Character, character_id)
-        novel = require(db, Novel, character.novel_id)
-        preferences = provider_selections(db)
-        try: settings = configured_image_settings(preferences['image'], preferences['local_config'])
-        except ValueError as exc: raise HTTPException(400, 'Invalid image configuration; check the selected provider and backend settings.') from exc
-        if settings.provider not in ('mock', 'comfyui'):
+        character,settings,prompt=reference_inputs(db,character_id)
+        quote=None
+        if settings.provider == 'runpod':
+            if not idempotency_key: raise HTTPException(400, 'A recovery key is required for paid generation')
+            if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
+            if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400, 'Configure the RunPod credential on the backend')
+            if not approval or not approval.paid_confirmed: raise HTTPException(400, 'Review and confirm the paid reference estimate')
+            quote=reference_quote(db,character_id,settings,prompt)
+            if approval.estimate_token != quote['estimate_token']: raise HTTPException(409, 'Reference settings changed; review a new estimate')
+            if dollars_to_micros(approval.max_cost)<quote['estimate_micros']: raise HTTPException(400, 'Reference limit is below the estimate')
+            if quote['monthly_reserved_micros']+quote['estimate_micros']>quote['monthly_limit_micros']: raise HTTPException(400, 'Monthly reservation limit is too low for this reference')
+        elif settings.provider not in ('mock', 'comfyui'):
             raise HTTPException(403, 'Reference-sheet generation is unavailable for this provider')
-        profile = db.get(CharacterProfile, character.id)
-        data = json.loads(profile.profile_json) if profile else {}
-        details = '; '.join(str(data.get(field, '')) for field in ('appearance','apparent_age','hair','eyes','clothing') if data.get(field))
-        prompt = (f'{novel.style}. Character reference sheet: {character.name}. {character.description}. {details}. '
-                  'Show the same character in front, side, and back views, with varied expressions and poses. Clear consistent costume, neutral background.')[:8000]
         job = ReferenceGenerationJob(character_id=character.id, status='queued', prompt=prompt, image_config=settings.model_dump_json(),creation_marker=str(idempotency_key) if idempotency_key else None)
         db.add(job)
         try:
-            db.flush();save_receipt(db,idempotency_key,scope,payload,[job.id]);db.commit()
+            db.flush()
+            if quote: db.add(PaidReferenceAttempt(job_id=job.id,estimate_micros=quote['estimate_micros'],monthly_limit_micros=quote['monthly_limit_micros']))
+            save_receipt(db,idempotency_key,scope,payload,[job.id]);db.commit()
         except IntegrityError as exc:
             db.rollback(); raise HTTPException(409, 'A reference-sheet job is already active for this character') from exc
         return reference_job_object(job)
@@ -1305,6 +1341,8 @@ def retry_reference_job(job_id: int, idempotency_key: UUID | None = Header(defau
             changed=db.execute(update(ReferenceGenerationJob).where(ReferenceGenerationJob.id==job_id, ReferenceGenerationJob.status.in_(['failed','cancelled']))
                                .values(status='queued',cancel_requested=0,error=None,retry_marker=str(idempotency_key) if idempotency_key else None))
             if not changed.rowcount: raise HTTPException(409, 'Only failed or cancelled reference jobs can be retried')
+            paid_attempt=db.get(PaidReferenceAttempt,job_id)
+            if paid_attempt: paid_attempt.reviewed_at=None
             save_receipt(db,idempotency_key,scope,payload,[job_id])
             db.commit()
         except IntegrityError as exc:
@@ -1794,6 +1832,7 @@ def usage():
         previews = list(db.scalars(select(PaidVoicePreviewAttempt).order_by(PaidVoicePreviewAttempt.reviewed_at.is_not(None),PaidVoicePreviewAttempt.created_at.asc()).limit(100)))
         directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
         sounds = list(db.scalars(select(PaidSoundAttempt).order_by(PaidSoundAttempt.reviewed_at.is_not(None),PaidSoundAttempt.created_at.asc()).limit(100)))
+        references = list(db.execute(select(PaidReferenceAttempt,ReferenceGenerationJob.status).join(ReferenceGenerationJob,ReferenceGenerationJob.id==PaidReferenceAttempt.job_id).order_by(PaidReferenceAttempt.reviewed_at.is_not(None),PaidReferenceAttempt.created_at.asc()).limit(100)))
         linked_rows = dict(db.execute(select(ProviderAttempt.legacy_reservation_id,ProviderAttempt.id).where(
             ProviderAttempt.legacy_reservation_id.in_([row.id for row in rows]))).all()) if rows else {}
         start=month_start()
@@ -1807,11 +1846,13 @@ def usage():
         unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidDirectorAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidSoundAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidReferenceAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros),0)).where(PaidDirectorAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros),0)).where(PaidSoundAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidReferenceAttempt.estimate_micros),0)).where(PaidReferenceAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
@@ -1822,13 +1863,14 @@ def usage():
                              for a in attempts],
                 'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in previews),
                                         *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors),
-                                        *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds)]}
+                                        *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds),
+                                        *({'kind':'reference','id':str(a.job_id),'status':status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a,status in references)]}
 
 class ExposureReview(BaseModel):
     checked_provider: Literal[True]
 
 @app.post('/api/usage/exposure/{kind}/{identifier}/review')
-def review_exposure(kind: Literal['attempt','reservation','voice_preview','director','sound'], identifier: str, data: ExposureReview):
+def review_exposure(kind: Literal['attempt','reservation','voice_preview','director','sound','reference'], identifier: str, data: ExposureReview):
     """Acknowledge a checked estimate without claiming a provider-confirmed charge."""
     with Session() as db:
         db.execute(text('BEGIN IMMEDIATE'))
@@ -1841,6 +1883,11 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
             job=require(db,Job,record.job_id)
             if job.status in ('queued','running','scheduled','paused'):
                 raise HTTPException(409,'Wait until the associated job is inactive before reviewing its exposure')
+        elif kind=='reference':
+            if not identifier.isascii() or not identifier.isdigit() or len(identifier)>19 or int(identifier)>9223372036854775807: raise HTTPException(404,'Exposure not found')
+            record=require(db,PaidReferenceAttempt,int(identifier))
+            job=require(db,ReferenceGenerationJob,int(identifier))
+            if job.status in ('queued','running','finalizing'): raise HTTPException(409,'Wait until the reference job is inactive before reviewing its exposure')
         else:
             try: key=str(UUID(identifier))
             except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
