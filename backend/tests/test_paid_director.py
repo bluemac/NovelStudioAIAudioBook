@@ -205,3 +205,48 @@ def test_recovery_cache_does_not_cross_runpod_endpoints(client,monkeypatch,confi
     assert result.status_code==200,result.text
     assert len(calls)==2+next_quote['request_count']
     assert calls[0].url.path.startswith('/v2/fixture-id/') and calls[2].url.path.startswith('/v2/different-endpoint/')
+
+
+def test_only_one_paid_analysis_can_be_in_flight_per_chapter(client,monkeypatch,configured):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.providers import runpod_director
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    entered=threading.Event();release=threading.Event();calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request);entered.set()
+        assert release.wait(5)
+        payload=json.loads(request.content);source=json.loads(payload['messages'][1]['content'])
+        scenes=[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky','segments':[]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':scenes})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(client.post,path,headers={'Idempotency-Key':str(uuid4())},json=body)
+        try:
+            assert entered.wait(5)
+            second=client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+            assert second.status_code==409 and 'may still be running' in second.text
+        finally: release.set()
+        assert first.result(timeout=5).status_code==200
+    assert len(calls)==1
+
+
+def test_reviewed_abandoned_analysis_does_not_block_a_new_attempt(client,monkeypatch,configured):
+    from datetime import datetime,timedelta,timezone
+    from backend.providers import runpod_director
+    token=str(uuid4())
+    with Session() as db:
+        db.add(PaidDirectorAttempt(token=token,chapter_id=configured['id'],estimate_token='a'*64,
+            estimate_micros=100,plan_revision=0,status='intent',created_at=datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=25)))
+        db.commit()
+    assert client.post(f'/api/usage/exposure/director/{token}/review',json={'checked_provider':True}).status_code==200
+    original=httpx.Client
+    def handler(request):
+        payload=json.loads(request.content);source=json.loads(payload['messages'][1]['content'])
+        scenes=[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky','segments':[]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':scenes})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==200

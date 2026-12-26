@@ -84,7 +84,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   explicitly authorized for eligible scenes. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
-  recovery remain incomplete. Where supported, Web Locks now reject simultaneous
+  recovery remain incomplete. The backend rejects simultaneous paid Director analyses of the same chapter; stale in-progress exposure can be reviewed after 24 hours. Where supported, Web Locks also reject simultaneous
   creation submissions and standalone paid analyses, previews, or sounds from another
   tab. Recovery actions and browsers without Web Locks still require care.
 - [ ] F: Complete Mac installation, usability, local security, documentation and

@@ -1088,6 +1088,9 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
             if existing.chapter_id!=chapter_id or existing.estimate_token!=data.estimate_token:
                 raise HTTPException(409,'This recovery key belongs to a different analysis')
             return paid_director_result(existing)
+        active=db.scalar(select(PaidDirectorAttempt.token).where(PaidDirectorAttempt.chapter_id==chapter_id,
+            PaidDirectorAttempt.status=='intent',PaidDirectorAttempt.reviewed_at.is_(None)).limit(1))
+        if active: raise HTTPException(409,'Another analysis request for this chapter may still be running. Check its history and provider status before starting another.')
         if not paid_generation_enabled(): raise HTTPException(403,'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400,'Confirm paid analysis after reviewing its estimate')
         if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400,'Configure the RunPod credential on the backend')

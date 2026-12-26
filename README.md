@@ -187,7 +187,7 @@ chat server at `LOCAL_CHAT_URL`, with `LOCAL_CHAT_MODEL` and
 `LOCAL_CHAT_TIMEOUT_SECONDS`. The server must support JSON-object responses at
 `/v1/chat/completions`. NovelStudio retains its own source segments and asks the
 model only for indexed annotations; review all attribution and descriptions. If the model omits a segment or excerpt, the retained source is marked for review in the episode editor; confirming the review and saving clears the marker.
-After an interrupted paid RunPod analysis, check its request and provider billing before approving a new attempt. Validated completed batches from the same chapter revision and endpoint are reused, while the uncertain batch may be billed again; the estimate reserves the full analysis cost. Later intentional analyses use a new revision and do not reuse the previous completed plan.
+Only one paid RunPod analysis per chapter can be in progress at a time. After an interrupted analysis, check its request and provider billing before approving a new attempt. If it remains in progress, review its exposure in Settings after 24 hours to permit another attempt. Validated completed batches from the same chapter revision and endpoint are reused, while the uncertain batch may be billed again; the estimate reserves the full analysis cost. Later intentional analyses use a new revision and do not reuse the previous completed plan.
 
 Abridged mode is a deterministic excerpt, not an AI summary.
 
