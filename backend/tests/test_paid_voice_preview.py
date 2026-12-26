@@ -373,3 +373,19 @@ def test_preview_charge_recorded_this_month_remains_reserved_for_an_older_attemp
     with Session() as db:
         db.get(PaidVoicePreviewAttempt,token).confirmed_at=datetime(2000,1,2);db.commit()
     assert client.get('/api/usage').json()['monthly_reserved_micros']==before
+
+
+@pytest.mark.parametrize('invalid',[True,-1,'not-a-price',float('inf'),0.0000001])
+def test_invalid_provider_preview_cost_is_not_misreported(client,monkeypatch,configured,invalid):
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        on_submitted('cost-job');on_response({'cost':invalid});output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    response=client.post(path,headers={'Idempotency-Key':key},json=body)
+    assert response.status_code==200,response.text
+    assert response.json()['confirmed_micros'] is None
