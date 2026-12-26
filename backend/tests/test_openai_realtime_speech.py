@@ -21,10 +21,12 @@ def test_realtime_speech_requires_approval_and_validates_transcript(monkeypatch,
     with pytest.raises(RuntimeError,match='reservation'):
         provider.synthesize('Hello there.','coral',tmp_path/'denied.wav',lambda:None,authorize=lambda:False,connector=connector)
     assert not calls
-    provider.synthesize('Hello there.','coral',tmp_path/'test.wav',lambda:None,authorize=lambda:True,connector=connector)
+    provider.synthesize('Hello there.','coral',tmp_path/'test.wav',lambda:None,authorize=lambda:True,connector=connector,emotion='surprise')
     assert (tmp_path/'test.wav').read_bytes().startswith(b'RIFF')
     assert calls[0][0].startswith('wss://api.openai.com/v1/realtime?')
     assert [event['type'] for event in socket.sent]==['session.update','conversation.item.create','response.create']
+    assert 'surprised delivery' in socket.sent[0]['session']['instructions']
+    assert socket.sent[1]['item']['content'][0]['text']=='Hello there.'
     mismatch=Socket('Different words.')
     with pytest.raises(RuntimeError,match='does not match'):
         provider.synthesize('Hello there.','coral',tmp_path/'mismatch.wav',lambda:None,authorize=lambda:True,connector=lambda *args,**kwargs:mismatch)
@@ -140,3 +142,41 @@ def test_direct_openai_voice_ids_use_only_supported_voices():
     assert resolve_voice_id('openai:marin',DEFAULT_VOICE_MAP)=='marin'
     assert resolve_voice_id('openai:not-supported',DEFAULT_VOICE_MAP) is None
     assert resolve_voice_id('en-us',DEFAULT_VOICE_MAP)=='alloy'
+
+
+def test_openai_worker_saves_response_without_rendering(client,monkeypatch,tmp_path):
+    import io
+    from pathlib import Path
+    from uuid import uuid4
+    from PIL import Image
+    from sqlalchemy import select
+    from backend.database.db import Session
+    from backend.jobs import worker
+    from backend.models import ProviderAttempt
+    for key,value in {'VOICE_PROVIDER':'openai_realtime','OPENAI_API_KEY':'fixture',
+        'OPENAI_REALTIME_MAX_COST_USD':'0.05','MONTHLY_BUDGET_USD':'5',
+        'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true'}.items():monkeypatch.setenv(key,value)
+    monkeypatch.setattr(worker,'ROOT',tmp_path)
+    calls=[]
+    def synthesize(self,text,voice,output,check,*,authorize,**kwargs):
+        assert authorize();calls.append((text,voice));output.write_bytes(b'RIFF-synthetic')
+    monkeypatch.setattr(OpenAIRealtimeSpeech,'synthesize',synthesize)
+    monkeypatch.setattr(worker,'run',lambda args:Path(args[-1]).write_bytes(b'synthetic output'))
+    monkeypatch.setattr(worker,'duration',lambda path:1.0)
+    monkeypatch.setattr(worker,'ensure_audio_cache_integrity',lambda *args:None)
+    image=io.BytesIO();Image.new('RGB',(64,64),'blue').save(image,format='PNG')
+    class ImageProvider:
+        def generate(self,prompt,output,check_cancel):output.write_bytes(image.getvalue())
+    monkeypatch.setattr(worker,'image_provider',lambda settings:ImageProvider())
+    novel=client.post('/api/novels',json={'title':'OpenAI worker fixture'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The gate opens.'}).json()
+    path=f"/api/chapters/{chapter['id']}";assert client.post(path+'/analyze').status_code==200
+    quote=client.get(path+'/estimate').json()
+    queued=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'paid_confirmed':True,'max_cost':'1','approved_estimate_token':quote['estimate_token']})
+    assert queued.status_code==202,queued.text
+    job=queued.json()['id'];assert worker.claim()==job;worker.execute(job)
+    result=client.get(f'/api/jobs/{job}').json();assert result['status']=='completed',result['error']
+    with Session() as db:
+        attempt=db.scalar(select(ProviderAttempt).where(ProviderAttempt.job_id==job,ProviderAttempt.category=='voice'))
+        assert attempt and attempt.provider=='openai_realtime' and attempt.status=='response_received' and attempt.confirmed_micros is None
+    assert calls==[('The gate opens.','alloy')]
