@@ -278,7 +278,7 @@ class ProviderPreferencesWrite(BaseModel):
     model_config = ConfigDict(extra='forbid')
     expected_revision: int | None = Field(default=None, ge=0)
     director: Literal['mock', 'ollama', 'local_chat', 'runpod', 'openai', 'anthropic'] | None = None
-    voice: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice'] | None = None
+    voice: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice', 'openai_realtime'] | None = None
     image: Literal['mock', 'comfyui', 'openai', 'runpod'] | None = None
     video: Literal['none', 'local_http', 'comfyui_svd', 'runpod_hailuo'] | None = None
     lip_sync: Literal['none', 'local_http'] | None = None
@@ -337,7 +337,7 @@ class CharacterUpdate(BaseModel):
     description: str = ''
     voice_id: str = Field(min_length=1, max_length=100)
     speaking_rate: float | None = Field(default=None, ge=0.65, le=1.5, allow_inf_nan=False)
-    voice_provider: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice'] | None = None
+    voice_provider: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice', 'openai_realtime'] | None = None
 class CharacterProfileWrite(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0)
     appearance: str = Field(default='', max_length=2000)

@@ -15,7 +15,7 @@ def paid_voice_quote(plan, voices: dict[str, str], rates: dict[str, float], defa
     for scene in plan.scenes:
         for segment in scene.segments:
             settings = overrides.get(segment.speaker, default)
-            if settings.provider not in ('elevenlabs','runpod_voice'):
+            if settings.provider not in ('elevenlabs','runpod_voice','openai_realtime'):
                 continue
             voice = voices.get(segment.speaker, 'en-us')
             speed = rates.get(segment.speaker, 1.0)
@@ -24,11 +24,15 @@ def paid_voice_quote(plan, voices: dict[str, str], rates: dict[str, float], defa
                 if not 0.7 <= speed <= 1.2: raise ValueError('ElevenLabs speech speed must be between 0.7 and 1.2')
                 pricing = ElevenLabsSettings(model=settings.elevenlabs_model, voice_map=settings.elevenlabs_voice_map,
                     micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
-            else:
+            elif settings.provider == 'runpod_voice':
                 if not resolve_runpod(voice, settings.runpod_voice_map): raise ValueError('A speaker has no RunPod voice mapping')
                 if not 0.65 <= speed <= 1.5: raise ValueError('RunPod speech speed must be between 0.65 and 1.5')
                 pricing = RunpodVoiceSettings(voice_map=settings.runpod_voice_map,
                     micros_per_1000_characters=settings.runpod_micros_per_1000_characters)
+            else:
+                from ...providers.openai_realtime_speech import OpenAIRealtimeSettings
+                pricing=OpenAIRealtimeSettings(voice_map=settings.openai_realtime_voice_map,max_cost_micros=settings.openai_realtime_max_cost_micros)
+                if voice not in pricing.voice_map or not 0.65<=speed<=1.5:raise ValueError('OpenAI voice mapping or speed is invalid')
             amount = pricing.estimate_segment_micros(segment.text)
             total += amount
             if total > 1_000_000_000_000: raise ValueError('Voice estimate is too large')
@@ -42,7 +46,7 @@ def paid_voice_quote_for_chapter(db, chapter, plan, preferences) -> tuple[dict, 
     characters = list(db.scalars(select(Character).where(Character.novel_id == chapter.novel_id)))
     selected = [character for character in characters if character.name in speakers and character.name != 'Narrator']
     default_name = (preferences.get('voice') or os.environ.get('VOICE_PROVIDER', 'system')).lower()
-    paid_names={'elevenlabs','runpod_voice'}
+    paid_names={'elevenlabs','runpod_voice','openai_realtime'}
     used={name for name in [default_name,*(character.voice_provider for character in selected)] if name in paid_names}
     if not used:
         return {'segments':[], 'estimated_micros':0}, None

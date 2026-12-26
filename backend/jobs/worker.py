@@ -199,11 +199,15 @@ def checkpoint(job_id, stage, progress):
 
 def reserve_paid_voice(job_id, item_key, request_hash, settings, text, approval, attempt_ids):
     """Reserve before dispatch; a previous attempt is never a retry permit."""
-    pricing = ElevenLabsSettings(model=settings.elevenlabs_model,
-        voice_map=settings.elevenlabs_voice_map,
-        micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
+    if settings.provider=='openai_realtime':
+        from ..providers.openai_realtime_speech import OpenAIRealtimeSettings
+        pricing=OpenAIRealtimeSettings(voice_map=settings.openai_realtime_voice_map,max_cost_micros=settings.openai_realtime_max_cost_micros)
+    else:
+        pricing = ElevenLabsSettings(model=settings.elevenlabs_model,
+            voice_map=settings.elevenlabs_voice_map,
+            micros_per_1000_characters=settings.elevenlabs_micros_per_1000_characters)
     amount = pricing.estimate_segment_micros(text)
-    attempt, created = begin_attempt(job_id, provider='elevenlabs', category='voice',
+    attempt, created = begin_attempt(job_id, provider=settings.provider, category='voice',
         item_key=item_key, request_hash=request_hash, estimate_micros=amount,
         reserve_micros=amount, approved_estimate_token=approval)
     if not created:
@@ -231,7 +235,7 @@ def produce_with_inputs(job_id, input_dir):
         voice_settings = VoiceSettings.model_validate_json(job.voice_config) if job.voice_config else VoiceSettings()
         voice_overrides = {name: VoiceSettings.model_validate(config) for name, config in json.loads(job.voice_overrides_snapshot or '{}').items()}
         approved_estimate_token = job.approved_estimate_token
-        if any(voice_overrides.get(segment.speaker, voice_settings).provider in ('elevenlabs','runpod_voice')
+        if any(voice_overrides.get(segment.speaker, voice_settings).provider in ('elevenlabs','runpod_voice','openai_realtime')
                for scene in plan.scenes for segment in scene.segments) and not paid_generation_enabled():
             raise RuntimeError('Paid speech generation is disabled; no provider request was made')
         # Existing jobs created before this migration remain on the original mock provider.
@@ -381,7 +385,7 @@ def produce_with_inputs(job_id, input_dir):
                     if segment_settings.provider=='local_http' and (pending_voice.exists() or pending_voice.is_symlink()):
                         raise RuntimeError('The previous voice submission may still have run. Check the local voice service, then select this segment for regeneration in a new episode job if needed.')
                     tmp = folder / (key + '.tmp.wav')
-                    if segment_settings.provider == 'runpod_voice' and (tmp.exists() or tmp.is_symlink()):
+                    if segment_settings.provider in ('runpod_voice','openai_realtime') and (tmp.exists() or tmp.is_symlink()):
                         raise RuntimeError('A previous temporary voice file needs review before retrying')
                     paid_attempt = []
                     def authorize_voice():
@@ -402,7 +406,7 @@ def produce_with_inputs(job_id, input_dir):
                                         approved_estimate_token,segment.text,voice,tmp,segment.emotion,speed,segment_settings,check)
                                 else:
                                     provider = (voice_provider(segment_settings, current_piper_revision) if segment_settings.provider == 'piper'
-                                        else voice_provider(segment_settings, authorize_paid=authorize_voice) if segment_settings.provider == 'elevenlabs'
+                                        else voice_provider(segment_settings, authorize_paid=authorize_voice) if segment_settings.provider in ('elevenlabs','openai_realtime')
                                         else voice_provider(segment_settings))
                                     provider.synthesize(segment.text, voice, tmp, segment.emotion, speed, check)
                         if paid_attempt: record_response(paid_attempt[0])

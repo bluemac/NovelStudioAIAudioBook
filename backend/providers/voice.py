@@ -20,7 +20,7 @@ EMOTIONS = {'anger', 'fear', 'sadness', 'excitement', 'confidence', 'whispering'
 MAX_BYTES = 25 * 1024 * 1024
 
 class VoiceSettings(BaseModel):
-    provider: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice'] = 'system'
+    provider: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice', 'openai_realtime'] = 'system'
     url: str = ''
     model_revision: str = Field(default='', max_length=100)
     emotions: list[str] = Field(default_factory=list)
@@ -33,6 +33,8 @@ class VoiceSettings(BaseModel):
     elevenlabs_micros_per_1000_characters: int = 0
     runpod_voice_map: dict[str, str] = Field(default_factory=dict)
     runpod_micros_per_1000_characters: int = 0
+    openai_realtime_voice_map: dict[str, str] = Field(default_factory=dict)
+    openai_realtime_max_cost_micros: int = 0
 
     @model_validator(mode='after')
     def validate_settings(self):
@@ -59,6 +61,9 @@ class VoiceSettings(BaseModel):
         if self.provider == 'runpod_voice':
             from .runpod_voice import RunpodVoiceSettings
             RunpodVoiceSettings(voice_map=self.runpod_voice_map,micros_per_1000_characters=self.runpod_micros_per_1000_characters)
+        if self.provider == 'openai_realtime':
+            from .openai_realtime_speech import OpenAIRealtimeSettings
+            OpenAIRealtimeSettings(voice_map=self.openai_realtime_voice_map,max_cost_micros=self.openai_realtime_max_cost_micros)
         return self
 
     def cache_dump(self):
@@ -66,12 +71,14 @@ class VoiceSettings(BaseModel):
         excluded = set() if self.provider == 'elevenlabs' else {
             'elevenlabs_model', 'elevenlabs_voice_map', 'elevenlabs_micros_per_1000_characters'}
         if self.provider != 'runpod_voice': excluded.update({'runpod_voice_map','runpod_micros_per_1000_characters'})
+        if self.provider != 'openai_realtime': excluded.update({'openai_realtime_voice_map','openai_realtime_max_cost_micros'})
         return self.model_dump(mode='json', exclude=excluded)
 
     def cache_json(self):
         excluded = set() if self.provider == 'elevenlabs' else {
             'elevenlabs_model', 'elevenlabs_voice_map', 'elevenlabs_micros_per_1000_characters'}
         if self.provider != 'runpod_voice': excluded.update({'runpod_voice_map','runpod_micros_per_1000_characters'})
+        if self.provider != 'openai_realtime': excluded.update({'openai_realtime_voice_map','openai_realtime_max_cost_micros'})
         return self.model_dump_json(exclude=excluded)
 
 
@@ -91,6 +98,11 @@ def file_hash(path: Path, check_cancel: Callable[[], None] | None = None) -> str
 def configured_voice_settings(provider_override: str | None = None, local_config: dict | None = None) -> VoiceSettings:
     local_config = local_config or {}
     provider = (provider_override or os.environ.get('VOICE_PROVIDER', 'system')).lower()
+    if provider == 'openai_realtime':
+        from .openai_realtime_speech import configured_openai_realtime
+        settings=configured_openai_realtime()
+        return VoiceSettings(provider='openai_realtime',openai_realtime_voice_map=settings.voice_map,
+            openai_realtime_max_cost_micros=settings.max_cost_micros)
     if provider == 'runpod_voice':
         from .runpod_voice import configured_runpod_voice
         settings=configured_runpod_voice()
@@ -226,6 +238,9 @@ class PiperVoiceProvider:
             raise
 
 def voice_provider(settings: VoiceSettings, current_piper_revision=None, authorize_paid=None) -> VoiceProvider:
+    if settings.provider == 'openai_realtime':
+        from .openai_realtime_speech import OpenAIRealtimeVoiceProvider
+        return OpenAIRealtimeVoiceProvider(settings.openai_realtime_voice_map,authorize_paid)
     if settings.provider == 'runpod_voice': raise RuntimeError('RunPod voice requires a durable submission attempt')
     if settings.provider == 'elevenlabs':
         from .elevenlabs_voice import ElevenLabsVoiceProvider

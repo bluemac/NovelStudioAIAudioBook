@@ -10,7 +10,7 @@ function validCharacter(value:unknown):value is CharacterBasicsData {
  return typeof item.id==='number'&&Number.isSafeInteger(item.id)&&item.id>0
   &&typeof item.revision==='number'&&Number.isSafeInteger(item.revision)&&item.revision>=0
   &&typeof item.name==='string'&&typeof item.voice_id==='string'&&typeof item.description==='string'
-  &&(item.voice_provider===null||['system','piper','local_http','elevenlabs','runpod_voice'].includes(String(item.voice_provider)))
+  &&(item.voice_provider===null||['system','piper','local_http','openai_realtime','elevenlabs','runpod_voice'].includes(String(item.voice_provider)))
   &&typeof item.speaking_rate==='number'&&Number.isFinite(item.speaking_rate)&&item.speaking_rate>=.65&&item.speaking_rate<=1.5;
 }
 
@@ -49,7 +49,7 @@ export default function CharacterBasics({character,voices,defaultProvider,onChan
   finally {gate.current.end();setBusy(false)}
  }
  return <section className="character-basics">
-  <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option><option value="elevenlabs">ElevenLabs (paid)</option><option value="runpod_voice">RunPod speech (paid)</option></select>
+  <label htmlFor={`voice-provider-${character.id}`}>VOICE PROVIDER</label><select id={`voice-provider-${character.id}`} value={draft.voice_provider||''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_provider:e.target.value||null})}><option value="">Use default provider</option><option value="system">System speech</option><option value="piper">Piper</option><option value="local_http">Local voice service</option><option value="openai_realtime">OpenAI Realtime (paid)</option><option value="elevenlabs">ElevenLabs (paid)</option><option value="runpod_voice">RunPod speech (paid)</option></select>
   <label htmlFor={`voice-${character.id}`}>VOICE SLOT</label><select id={`voice-${character.id}`} value={draft.voice_id} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value})}>{direct&&<option value={draft.voice_id}>Custom provider voice</option>}{voices.map(voice=><option key={voice}>{voice}</option>)}</select>
   {['elevenlabs','runpod_voice'].includes(selectedProvider)&&<div><label htmlFor={`direct-voice-${character.id}`}>LICENSED {selectedProvider==='elevenlabs'?'ELEVENLABS':'RUNPOD'} VOICE ID (OPTIONAL)</label><input id={`direct-voice-${character.id}`} maxLength={selectedProvider==='elevenlabs'?88:93} value={(selectedProvider==='elevenlabs'&&directEleven)?draft.voice_id.slice('elevenlabs:'.length):(selectedProvider==='runpod_voice'&&directRunpod)?draft.voice_id.slice('runpod:'.length):''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value?(selectedProvider==='elevenlabs'?'elevenlabs:':'runpod:')+e.target.value:'en-us'})}/><p className="hint">Enter a licensed or original synthetic voice ID for this character, or leave it blank and select a shared slot.</p></div>}
   {!voiceValid&&<p role="alert">Select the matching provider and enter a valid voice ID, or choose a shared voice slot.</p>}

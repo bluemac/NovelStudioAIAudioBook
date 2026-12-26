@@ -173,7 +173,7 @@ def image_capabilities():
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
             'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'openai':'paid analysis; live compatibility unverified', 'anthropic':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
-            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
+            'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai_realtime':'paid episodes and previews; live compatibility unverified', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'paid library effects; live compatibility unverified'},
             'music':{'authorized_uploads':'implemented', 'licensed_catalog':'unavailable; licensing terms not configured'},
@@ -1587,6 +1587,10 @@ def paid_preview_quote(db, character_id, emotion='neutral'):
             pricing = RunpodVoiceSettings(voice_map=settings.runpod_voice_map,
                 micros_per_1000_characters=settings.runpod_micros_per_1000_characters)
             if not resolve_runpod_voice_id(character.voice_id, settings.runpod_voice_map): raise ValueError('Voice mapping is unavailable')
+        elif settings.provider == 'openai_realtime':
+            from ..providers.openai_realtime_speech import OpenAIRealtimeSettings
+            pricing=OpenAIRealtimeSettings(voice_map=settings.openai_realtime_voice_map,max_cost_micros=settings.openai_realtime_max_cost_micros)
+            if character.voice_id not in pricing.voice_map or not 0.65<=character.speaking_rate<=1.5: raise ValueError('Voice mapping or speed is invalid')
         else: raise ValueError('Select a supported paid voice provider')
         amount = pricing.estimate_segment_micros(content)
         monthly_limit = configured_monthly_limit()
@@ -1659,7 +1663,7 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
         if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
         quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id, data.emotion)
-        credential = 'RUNPOD_API_KEY' if settings.provider == 'runpod_voice' else 'ELEVENLABS_API_KEY'
+        credential = {'runpod_voice':'RUNPOD_API_KEY','elevenlabs':'ELEVENLABS_API_KEY','openai_realtime':'OPENAI_API_KEY'}[settings.provider]
         if not os.environ.get(credential): raise HTTPException(400, 'Configure the selected voice provider credential on the backend')
         if data.estimate_token != quote['estimate_token']: raise HTTPException(409, 'Voice settings changed; review a new estimate')
         if dollars_to_micros(data.max_cost) < quote['estimate_micros']: raise HTTPException(400, 'Preview limit is below the estimate')
@@ -1691,6 +1695,11 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
                 RunpodVoiceProvider(settings.runpod_voice_map).synthesize(
                     content, voice, temporary, data.emotion, speed, lambda:None,
                     authorize=lambda:True, on_submitted=submitted, on_response=lambda metadata:record_preview_cost(token,metadata))
+            elif settings.provider == 'openai_realtime':
+                from ..providers.openai_realtime_speech import OpenAIRealtimeVoiceProvider
+                temporary.unlink()
+                OpenAIRealtimeVoiceProvider(settings.openai_realtime_voice_map,lambda:True).synthesize(
+                    content,voice,temporary,data.emotion,speed,lambda:None)
             else:
                 ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(
                     content, voice, temporary, 'neutral', speed, lambda:None)
@@ -1787,7 +1796,7 @@ def paid_voice_preview_audio(token: UUID):
 @app.get('/api/characters/{character_id}/voice-preview')
 def voice_preview(character_id: int, emotion: VoicePreviewEmotion = 'neutral'):
     content, voice, rate, voice_settings, key = voice_preview_configuration(character_id, emotion)
-    if voice_settings.provider == 'runpod_voice': raise HTTPException(403, 'Use the separately quoted and approved paid voice preview; no provider request was made')
+    if voice_settings.provider in ('runpod_voice','openai_realtime'): raise HTTPException(403, 'Use the separately quoted and approved paid voice preview; no provider request was made')
     if voice_settings.provider == 'elevenlabs':
         raise HTTPException(403, 'Use the separately quoted and approved paid voice preview; no provider request was made')
     folder = ROOT / 'cache'; folder.mkdir(exist_ok=True)
