@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from 'react';
-import {recoveryTokenFromEvent,removeOwnedRecovery} from './paidVoiceTabRecovery';
+import {recoveryTokenFromEvent,removeOwnedRecovery} from './paidTabRecovery';
 import {timedRead} from './timedRead';
 import {withOptionalCreationLock} from './creationLock';
 
