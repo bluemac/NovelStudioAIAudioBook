@@ -250,3 +250,31 @@ def test_reviewed_abandoned_analysis_does_not_block_a_new_attempt(client,monkeyp
     path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
     body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
     assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==200
+
+
+def test_paid_director_saves_source_linked_suggestions_for_review(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request);payload=json.loads(request.content)
+        source=json.loads(payload['messages'][1]['content'])
+        scenes=[{'index':scene['index'],'description':'Opening','visual_prompt':'A gate',
+                 'segments':[{'index':segment['index']} for segment in scene['segments']],
+                 'facts':[{'category':'location','subject':'gate','content':'The gate opens',
+                           'excerpt':'The gate opens.'}]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':scenes})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    path=f"/api/chapters/{configured['id']}/paid-analysis"
+    def analyze():
+        quote=client.get(path+'/estimate').json()
+        body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+        return client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+    result=analyze();assert result.status_code==200,result.text
+    proposals=client.get(f"/api/chapters/{configured['id']}/continuity-proposals").json()
+    assert len(proposals)==1 and proposals[0]['status']=='pending'
+    assert proposals[0]['data']['excerpt']=='The gate opens.' and proposals[0]['data']['start_chapter']==1
+    assert client.get(f"/api/novels/{configured['novel_id']}/story-facts").json()==[]
+    # Reanalysis does not duplicate an identical suggestion or publish it as fact.
+    assert analyze().status_code==200
+    assert len(client.get(f"/api/chapters/{configured['id']}/continuity-proposals").json())==1
+    assert len(calls)==2

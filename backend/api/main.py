@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select, update, delete, or_, and_, case, func, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
 from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
@@ -747,6 +748,22 @@ def proposal_object(proposal):
     return {'id':proposal.id, 'chapter_id':proposal.chapter_id, 'status':proposal.status,
             'revision':proposal.revision, 'accepted_fact_id':proposal.accepted_fact_id, 'data':json.loads(proposal.data_json)}
 
+def save_director_proposals(db, chapter, candidates):
+    """Save exact-source Director suggestions for human review, never as facts."""
+    from ..agents.continuity.extraction import ProposedFact, Proposals
+    if not candidates:return
+    db.refresh(chapter)
+    for candidate in candidates[:25]:
+        try:
+            fact=ProposedFact(**candidate,start_chapter=chapter.number)
+            validate_sources(Proposals(facts=[fact]),chapter)
+        except (TypeError,ValueError):
+            continue
+        data=fact.model_dump_json();fingerprint=hashlib.sha256(data.encode()).hexdigest()
+        db.execute(sqlite_insert(ContinuityProposal).values(chapter_id=chapter.id,fingerprint=fingerprint,
+            data_json=data,status='pending',revision=0,created_at=datetime.now(timezone.utc).replace(tzinfo=None))
+            .on_conflict_do_nothing(index_elements=['chapter_id','fingerprint']))
+
 @app.get('/api/chapters/{chapter_id}/continuity-proposals')
 def list_continuity_proposals(chapter_id: int):
     with Session() as db:
@@ -1144,6 +1161,7 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         with Session() as db:
             chapter=require(db,Chapter,chapter_id)
             persist_plan_revision(db,chapter,plan,data.expected_revision)
+            if data.mode=='preserve': save_director_proposals(db,chapter,getattr(director,'generated_facts',[]))
             attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';attempt.reviewed_at=None
             db.execute(delete(DirectorBatchCache).where(DirectorBatchCache.chapter_id==chapter_id))
             db.commit()
@@ -1164,7 +1182,8 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
         try:
             with provider_slot('director'):
                 preferences = provider_selections(db)
-                plan = configured_director(preferences['director'], preferences['local_config']).analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
+                director=configured_director(preferences['director'], preferences['local_config'])
+                plan = director.analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
         except DirectorInputLimitError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
@@ -1174,6 +1193,8 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
             try: plan=abridge_plan(plan)
             except ValueError as exc: raise HTTPException(400, str(exc)) from exc
         persist_plan_revision(db, chapter, plan, chapter.plan_revision)
+        if mode=='preserve':
+            save_director_proposals(db,chapter,getattr(director,'generated_facts',[]));db.commit()
         return plan
 @app.put('/api/chapters/{chapter_id}/plan')
 def save_plan(chapter_id: int, plan: Plan):

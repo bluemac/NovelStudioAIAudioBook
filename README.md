@@ -189,6 +189,8 @@ chat server at `LOCAL_CHAT_URL`, with `LOCAL_CHAT_MODEL` and
 model only for indexed annotations; review all attribution and descriptions. If the model omits a segment or excerpt, the retained source is marked for review in the episode editor; confirming the review and saving clears the marker.
 Only one paid RunPod analysis per chapter can be in progress at a time. After an interrupted analysis, check its request and provider billing before approving a new attempt. If it remains in progress, review its exposure in Settings after 24 hours to permit another attempt. Validated completed batches from the same chapter revision and endpoint are reused, while the uncertain batch may be billed again; the estimate reserves the full analysis cost. Later intentional analyses use a new revision and do not reuse the previous completed plan.
 
+Indexed local and RunPod Directors may also propose up to 25 continuity facts during analysis, without a separate generation request. Suggestions must include a unique exact excerpt from the supplied scene and a grounded subject. Open **Story timeline**, select the chapter, and review or reject them; they enter chapter-indexed memory only after approval. Model suggestions can still be wrong.
+
 Abridged mode is a deterministic excerpt, not an AI summary.
 
 `VOICE_PROVIDER=local_http` uses a separately installed local service at

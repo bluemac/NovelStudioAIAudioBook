@@ -445,3 +445,60 @@ def test_dash_dialogue_is_reviewable_and_retains_source(monkeypatch):
     # Model claims alone cannot reclassify ordinary narration without a dash.
     segment=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'Mira ran to the gate.','fantasy').scenes[0].segments[0]
     assert segment.kind=='narration' and segment.speaker=='Narrator'
+
+
+def test_director_continuity_suggestions_require_unique_exact_grounded_evidence(monkeypatch):
+    source='Mira wore a blue cloak. A bell rang. A bell rang.'
+    def post(url,**kwargs):
+        return fake_response({'scenes':[{'index':0,'description':'A gate','visual_prompt':'A gate',
+            'segments':[{'index':0}], 'facts':[
+                {'category':'clothing','subject':'Mira','content':'blue cloak','excerpt':'Mira wore a blue cloak'},
+                {'category':'event','subject':'Mira','content':'imagined','excerpt':'A dragon appeared'},
+                {'category':'event','subject':'Mira','content':'bell','excerpt':'A bell rang'},
+                {'category':'character','subject':'Kora','content':'invented','excerpt':'Mira wore a blue cloak'},
+                {'category':'unsupported','subject':'Mira','content':'invalid category','excerpt':'Mira wore a blue cloak'},
+                {'category':'event','subject':'Mira','content':'missing excerpt'}]}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    director=OllamaDirector('http://localhost:11434','test',mode='indexed')
+    plan=director.analyze(1,source,'fantasy')
+    assert plan.scenes[0].segments[0].text==source
+    assert len(director.generated_facts)==1
+    fact=director.generated_facts[0]
+    assert fact['subject']=='Mira' and fact['content']=='blue cloak'
+    assert source[fact['source_start']:fact['source_end']]==fact['excerpt']
+
+
+def test_local_director_proposals_require_review_and_respect_chapter_timeline(client,monkeypatch):
+    from backend.api import main
+    source='Mira wore a blue cloak.'
+    def post(url,**kwargs):
+        scenes=json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes':[{'index':scene['index'],'description':'Scene','visual_prompt':'Cloak',
+            'segments':[{'index':segment['index']} for segment in scene['segments']],
+            'facts':[{'category':'clothing','subject':'Mira','content':'blue cloak','excerpt':source}]} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    monkeypatch.setattr(main,'configured_director',lambda *args,**kwargs:OllamaDirector('http://localhost:11434','test',mode='indexed'))
+    novel=client.post('/api/novels',json={'title':'Source-linked director suggestions'}).json()
+    early=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'Mira arrived.'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':3,'title':'Three','text':source}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code==200
+    proposals=client.get(f"/api/chapters/{chapter['id']}/continuity-proposals").json()
+    assert len(proposals)==1 and proposals[0]['status']=='pending'
+    fact=proposals[0]['data'];assert fact['start_chapter']==3 and fact['excerpt']==source
+    assert client.get(f"/api/novels/{novel['id']}/story-facts").json()==[]
+    accepted=client.post(f"/api/continuity-proposals/{proposals[0]['id']}/accept",json=fact)
+    assert accepted.status_code==200,accepted.text
+    assert client.get(f"/api/chapters/{early['id']}/story-context").json()==[]
+    assert any(item['content']=='blue cloak' for item in client.get(f"/api/chapters/{chapter['id']}/story-context").json())
+
+
+def test_director_cannot_attach_evidence_from_another_scene(monkeypatch):
+    source='Mira carried a lantern.\n\nMira wore a silver cloak.'
+    def post(url,**kwargs):
+        scenes=json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes':[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky',
+            'segments':[{'index':segment['index']} for segment in scene['segments']],
+            'facts':[{'category':'clothing','subject':'Mira','content':'silver cloak','excerpt':'Mira wore a silver cloak.'}] if scene['index']==0 else []} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    director=OllamaDirector('http://localhost:11434','test',mode='indexed');director.analyze(1,source,'fantasy')
+    assert director.generated_facts==[]

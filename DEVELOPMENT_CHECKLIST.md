@@ -7,7 +7,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 
 - [ ] A: Improve Director attribution and preservation; novel import and reviewed,
   chapter-indexed continuity. Local chat continuity extraction and its Settings
-  selection are implemented with synthetic tests. Indexed Director batching now covers every segment and every excerpt of long segments. Disagreeing speaker suggestions and omitted segment annotations carry editable review markers, and paid estimates include each request. Real model quality is unverified. Model-inferred speakers now
+  selection are implemented with synthetic tests. Indexed Directors can now save up to 25 source-linked suggestions per analysis for review in Story timeline, without a separate provider request; ambiguous excerpts and ungrounded subjects are discarded. Indexed Director batching now covers every segment and every excerpt of long segments. Disagreeing speaker suggestions and omitted segment annotations carry editable review markers, and paid estimates include each request. Real model quality is unverified. Model-inferred speakers now
   carry an editable review marker through timeline saves; old plans are not
   retroactively marked. Full-plan source checks allow omitted speech quote
   delimiters while retaining quoted narration; the editor comparison follows
@@ -95,6 +95,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 683 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
+Latest grouped regression: 687 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
