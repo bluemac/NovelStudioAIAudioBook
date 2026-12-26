@@ -110,6 +110,16 @@ def apply_document(plan: Plan, document: TimelineDocument) -> Plan:
         raise ValueError('Timeline scenes must match the saved plan; reload before editing')
     visuals = {item.scene_id:item for item in document.visual}
     moods = {item.scene_id:item for item in document.music}
+    original_speech = {item.id:item for scene in plan.scenes for item in scene.segments}
+    def speech_data(item):
+        data=item.model_dump(mode='json', exclude={'scene_id','order'})
+        prior=original_speech.get(item.id)
+        if prior:
+            # Older clients may not know these review fields. Omission must
+            # not silently confirm a segment, even when it moves to a new scene.
+            for field in ('speaker_needs_review','director_needs_review'):
+                if field not in item.model_fields_set: data[field]=getattr(prior,field)
+        return data
     scenes = []
     for entry in document.scenes:
         source = originals[entry.id].model_dump(mode='json')
@@ -121,7 +131,7 @@ def apply_document(plan: Plan, document: TimelineDocument) -> Plan:
                       camera=visual.camera, music_mood=moods[entry.id].mood)
         if 'overlap_to_next' in entry.model_fields_set: source['overlap_to_next'] = entry.overlap_to_next
         if 'sound_gain' in entry.model_fields_set: source['sound_gain'] = entry.sound_gain
-        source['segments'] = [item.model_dump(mode='json', exclude={'scene_id','order'}) for item in sorted(document.speech,key=lambda item:item.order) if item.scene_id == entry.id]
+        source['segments'] = [speech_data(item) for item in sorted(document.speech,key=lambda item:item.order) if item.scene_id == entry.id]
         source['sound_cues'] = [item.model_dump(mode='json', exclude={'scene_id','order'}) for item in sorted(document.sound,key=lambda item:item.order) if item.scene_id == entry.id]
         if entry.target_duration is not None:
             if any(item.get('start_offset') is not None and item['start_offset'] >= entry.target_duration for item in source['segments']):

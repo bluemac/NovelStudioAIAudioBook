@@ -63,6 +63,7 @@ class Segment(BaseModel):
     kind: Literal['narration', 'dialogue', 'thought']
     speaker: str = Field(min_length=1, max_length=200)
     speaker_needs_review: bool = False
+    director_needs_review: bool = False
     text: str = Field(min_length=1, max_length=200000)
     subtitle_text: str | None = Field(default=None, max_length=200000)
     emotion: str = Field(default='neutral', max_length=100)

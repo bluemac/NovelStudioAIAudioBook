@@ -298,6 +298,10 @@ class OllamaDirector:
                             target.speaker = proposed
                             target.speaker_needs_review = True
                     if previous is None or target.emotion == 'neutral': target.emotion = segment.emotion
+                # A syntactically valid scene can still omit individual
+                # excerpts. Keep the source and make the gap reviewable.
+                for missing in allowed[item.index] - seen_segments:
+                    scene.segments[missing].director_needs_review = True
                 # A name elsewhere in the chapter or memory is not enough to
                 # establish that a character is present in this particular scene.
                 scene_text = ' '.join(segment.text for segment in scene.segments)

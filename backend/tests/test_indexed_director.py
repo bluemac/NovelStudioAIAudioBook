@@ -2,6 +2,7 @@ import json
 import httpx
 import pytest
 from backend.providers.director import OllamaDirector, MAX_INDEXED_REQUEST_CHARS
+from backend.schemas import Plan
 
 
 def fake_response(payload):
@@ -408,3 +409,21 @@ def test_disagreeing_excerpt_speakers_require_review(monkeypatch):
     dialogue=next(segment for segment in plan.scenes[0].segments if segment.kind=='dialogue')
     assert dialogue.speaker_needs_review
     assert dialogue.speaker in ('Rowan','Mira')
+
+
+def test_omitted_segment_or_excerpt_is_retained_and_marked_for_review(monkeypatch):
+    calls=0
+    def post(url,**kwargs):
+        nonlocal calls
+        calls+=1
+        scenes=json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        return fake_response({'scenes':[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky',
+            'segments':[{'index':segment['index'],'emotion':'fear'} for segment in scene['segments']] if calls==1 else []}
+            for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    source='The sentinel watched. '*150
+    result=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy')
+    segment=result.scenes[0].segments[0]
+    assert calls>1 and segment.text==source.strip()
+    assert segment.director_needs_review is True and segment.emotion=='fear'
+    assert Plan.model_validate(result.model_dump()).scenes[0].segments[0].director_needs_review is True

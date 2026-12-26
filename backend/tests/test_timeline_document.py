@@ -189,3 +189,34 @@ def test_edited_subtitle_survives_timeline_save_without_changing_speech(client):
     reloaded = client.get(url).json()
     assert reloaded['speech'][0]['text'] == original_spoken
     assert reloaded['speech'][0]['subtitle_text'] == 'Run, quickly!'
+
+
+def test_director_omission_review_marker_survives_timeline_save(client):
+    _,chapter,_=setup_chapter(client)
+    url=f"/api/chapters/{chapter['id']}/timeline-v2"
+    timeline=client.get(url).json();timeline['speech'][0]['director_needs_review']=True
+    assert client.put(url,json=timeline).status_code==200
+    current=client.get(url).json();assert current['speech'][0]['director_needs_review'] is True
+    current['speech'][0]['director_needs_review']=False
+    assert client.put(url,json=current).status_code==200
+    assert client.get(url).json()['speech'][0]['director_needs_review'] is False
+
+
+@pytest.mark.parametrize('version',[2,3])
+def test_older_timeline_clients_cannot_silently_clear_review_markers(client,version):
+    _,chapter,_=setup_chapter(client)
+    url=f"/api/chapters/{chapter['id']}/timeline-v{version}"
+    timeline=client.get(url).json()
+    timeline['speech'][0]['director_needs_review']=True
+    timeline['speech'][0]['speaker_needs_review']=True
+    assert client.put(url,json=timeline).status_code==200
+    older=client.get(url).json()
+    del older['speech'][0]['director_needs_review'];del older['speech'][0]['speaker_needs_review']
+    assert client.put(url,json=older).status_code==200
+    speech=client.get(url).json()['speech'][0]
+    assert speech['director_needs_review'] is True and speech['speaker_needs_review'] is True
+    current=client.get(url).json()
+    current['speech'][0]['director_needs_review']=False;current['speech'][0]['speaker_needs_review']=False
+    assert client.put(url,json=current).status_code==200
+    speech=client.get(url).json()['speech'][0]
+    assert speech['director_needs_review'] is False and speech['speaker_needs_review'] is False

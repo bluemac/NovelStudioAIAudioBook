@@ -26,6 +26,11 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   nodes.find(node=>node.type==='button'&&node.props.children==='Confirm segment reviewed').props.onClick();
   assert.equal(changed.scenes[0].segments[0].speaker,'Rowan');
   assert.equal(changed.scenes[0].segments[0].speaker_needs_review,false);
+  plan.scenes[0].segments[0].director_needs_review=true;
+  const omittedTree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock'});
+  const omittedNodes=walk(omittedTree);assert.ok(omittedNodes.some(node=>node.props.role==='status'&&JSON.stringify(node.props.children).includes('omitted')));
+  omittedNodes.find(node=>node.type==='button'&&node.props.children==='Confirm omitted segment reviewed').props.onClick();
+  assert.equal(changed.scenes[0].segments[0].director_needs_review,false);assert.equal(changed.scenes[0].segments[0].text,'Run.');
   nodes.find(node=>node.props.id==='segment-subtitle-0-0').props.onChange({target:{value:'Run quickly.'}});
   assert.equal(changed.scenes[0].segments[0].subtitle_text,'Run quickly.');
   assert.equal(changed.scenes[0].segments[0].text,'Run.');

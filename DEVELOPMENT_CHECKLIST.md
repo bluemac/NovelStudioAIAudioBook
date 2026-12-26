@@ -7,7 +7,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 
 - [ ] A: Improve Director attribution and preservation; novel import and reviewed,
   chapter-indexed continuity. Local chat continuity extraction and its Settings
-  selection are implemented with synthetic tests. Indexed Director batching now covers every segment and every excerpt of long segments. Disagreeing speaker suggestions across excerpts require review, and paid estimates include each request. Real model quality is unverified. Model-inferred speakers now
+  selection are implemented with synthetic tests. Indexed Director batching now covers every segment and every excerpt of long segments. Disagreeing speaker suggestions and omitted segment annotations carry editable review markers, and paid estimates include each request. Real model quality is unverified. Model-inferred speakers now
   carry an editable review marker through timeline saves; old plans are not
   retroactively marked. Full-plan source checks allow omitted speech quote
   delimiters while retaining quoted narration; the editor comparison follows
@@ -94,7 +94,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 717 backend tests passed with 31 skipped; 96 frontend
-tests and the frontend production build passed. Docker Compose configuration
+Latest full integration run: 720 backend tests passed with 31 skipped; 96 frontend
+tests and the frontend production build passed. Subsequent timeline compatibility changes passed focused tests. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
