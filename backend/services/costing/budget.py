@@ -58,8 +58,12 @@ def monthly_reserved(db) -> int:
         and_(ProviderAttempt.confirmed_micros.is_not(None), ProviderAttempt.updated_at >= cutoff)))) or 0)
     # A user's review is not a receipt. It only removes reviewed prior-month
     # estimates from this month's application reservation total.
-    previews = int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros), 0)).where(
-        or_(PaidVoicePreviewAttempt.created_at>=cutoff,PaidVoicePreviewAttempt.reviewed_at.is_(None)))) or 0)
+    preview_exposure=case((PaidVoicePreviewAttempt.confirmed_micros>PaidVoicePreviewAttempt.estimate_micros,
+                           PaidVoicePreviewAttempt.confirmed_micros),else_=PaidVoicePreviewAttempt.estimate_micros)
+    previews = int(db.scalar(select(func.coalesce(func.sum(preview_exposure), 0)).where(or_(
+        PaidVoicePreviewAttempt.created_at>=cutoff,
+        and_(PaidVoicePreviewAttempt.confirmed_micros.is_(None),PaidVoicePreviewAttempt.reviewed_at.is_(None)),
+        and_(PaidVoicePreviewAttempt.confirmed_micros.is_not(None),PaidVoicePreviewAttempt.confirmed_at>=cutoff)))) or 0)
     directors = int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros), 0)).where(
         or_(PaidDirectorAttempt.created_at>=cutoff,PaidDirectorAttempt.reviewed_at.is_(None)))) or 0)
     sounds = int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros), 0)).where(

@@ -41,6 +41,8 @@ class PaidVoicePreviewAttempt(Base):
     request_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     recovery_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
     recovery_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    confirmed_micros: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 

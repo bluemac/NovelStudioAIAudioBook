@@ -16,11 +16,11 @@ test('a saved RunPod preview can retrieve its existing job',async()=>{
   }}]});
   const {Preview,render,reset}=createRequire(import.meta.url)(target),key='00000000-0000-4000-8000-000000000010';
   globalThis.localStorage={getItem:()=>key};let calls=[];
-  globalThis.fetch=async (url,options)=>{calls.push([url,options?.method||'GET']);const resumed=options?.method==='POST';return {ok:true,status:200,json:async()=>({token:key,character_id:1,status:resumed?'completed':'uncertain',estimate_micros:100,remote_id:'job-1',can_resume:!resumed,recovery_in_progress:false})}};
+  globalThis.fetch=async (url,options)=>{calls.push([url,options?.method||'GET']);const resumed=options?.method==='POST';return {ok:true,status:200,json:async()=>({token:key,character_id:1,status:resumed?'completed':'uncertain',estimate_micros:100,remote_id:'job-1',can_resume:!resumed,recovery_in_progress:false,confirmed_micros:resumed?250000:null})}};
   const props={characterId:1,provider:'runpod_voice'};const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   reset();let tree=walk(render(Preview,props));await tree.find(node=>node.type==='button'&&node.props.children==='Check request status').props.onClick();
   tree=walk(render(Preview,props));await tree.find(node=>node.type==='button'&&node.props.children==='Retrieve existing preview').props.onClick();
-  tree=walk(render(Preview,props));assert.ok(tree.some(node=>node.type==='audio'&&node.props.src===`/api/paid-voice-previews/${key}/audio`));
+  tree=walk(render(Preview,props));assert.ok(tree.some(node=>node.type==='p'&&JSON.stringify(node.props.children).includes('Provider-reported charge')));assert.ok(tree.some(node=>node.type==='audio'&&node.props.src===`/api/paid-voice-previews/${key}/audio`));
   assert.deepEqual(calls,[[`/api/paid-voice-previews/${key}`,'GET'],[`/api/paid-voice-previews/${key}/resume`,'POST']]);
  }finally{globalThis.fetch=oldFetch;globalThis.localStorage=oldStorage;rmSync(target,{force:true})}
 });

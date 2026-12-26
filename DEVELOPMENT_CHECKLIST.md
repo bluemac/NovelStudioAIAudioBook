@@ -46,7 +46,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   never automatically resubmitted. No real provider
   interoperability has been verified. RunPod MiniMax episode speech now has
   configurable voices and prices, supported emotion mapping, durable request
-  recovery and synthetic worker tests. Fresh RunPod previews support provider delivery controls and use a separate quote, confirmation, and durable remote ID. An uncertain or stale preview with a saved snapshot can retrieve the existing job under a recovery lease without a new submission; older previews without snapshots remain manual. Live retrieval and playback are unverified.
+  recovery and synthetic worker tests. Fresh RunPod previews support provider delivery controls and use a separate quote, confirmation, and durable remote ID. An uncertain or stale preview with a saved snapshot can retrieve the existing job under a recovery lease without a new submission; older previews without snapshots remain manual. Provider-reported preview costs are recorded separately from estimates when available. Live retrieval and playback are unverified.
   Local voice previews allow delivery selection with separate caches; actual provider
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
@@ -95,6 +95,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 679 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
+Latest grouped regression: 683 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

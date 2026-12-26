@@ -33,7 +33,7 @@ def test_legacy_database_upgrades_preserving_chapter_and_job(tmp_path):
         assert db.execute('SELECT voice_overrides_snapshot FROM jobs WHERE id = 1').fetchone() == (None,)
         assert db.execute('SELECT image_hashes_snapshot FROM jobs WHERE id = 1').fetchone() == (None,)
         assert db.execute('SELECT audio_hashes_snapshot FROM jobs WHERE id = 1').fetchone() == (None,)
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0078',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0079',)
 
 
 def test_existing_character_profile_gets_revision_without_losing_data(tmp_path):

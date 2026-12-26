@@ -1587,10 +1587,21 @@ def paid_preview_result(attempt):
     recovering=bool(attempt.recovery_until and attempt.recovery_until>now)
     stale_intent=attempt.status=='intent' and attempt.created_at<=now-timedelta(minutes=30)
     return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
-            'estimate_micros':attempt.estimate_micros, 'remote_id':attempt.remote_id,
+            'estimate_micros':attempt.estimate_micros, 'confirmed_micros':attempt.confirmed_micros, 'remote_id':attempt.remote_id,
             'can_resume':bool(attempt.remote_id and attempt.request_snapshot and not recovering and (attempt.status=='uncertain' or stale_intent)),
             'recovery_in_progress':recovering,
             'created_at':attempt.created_at.replace(tzinfo=timezone.utc).isoformat()}
+
+def record_preview_cost(token, metadata):
+    """Record only a valid provider-returned charge; estimates remain separate."""
+    if not isinstance(metadata,dict) or metadata.get('cost') is None:return
+    try: amount=dollars_to_micros(metadata['cost'])
+    except ValueError:return
+    with Session() as db:
+        db.execute(update(PaidVoicePreviewAttempt).where(PaidVoicePreviewAttempt.token==token,
+            PaidVoicePreviewAttempt.confirmed_micros.is_(None)).values(confirmed_micros=amount,
+            confirmed_at=datetime.now(timezone.utc).replace(tzinfo=None),reviewed_at=None))
+        db.commit()
 
 @app.get('/api/characters/{character_id}/paid-voice-previews')
 def recent_paid_voice_previews(character_id: int):
@@ -1656,7 +1667,7 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
                         attempt.remote_id = remote_id; db.commit()
                 RunpodVoiceProvider(settings.runpod_voice_map).synthesize(
                     content, voice, temporary, data.emotion, speed, lambda:None,
-                    authorize=lambda:True, on_submitted=submitted, on_response=lambda metadata:None)
+                    authorize=lambda:True, on_submitted=submitted, on_response=lambda metadata:record_preview_cost(token,metadata))
             else:
                 ElevenLabsVoiceProvider(settings.elevenlabs_model, settings.elevenlabs_voice_map, lambda:True).synthesize(
                     content, voice, temporary, 'neutral', speed, lambda:None)
@@ -1720,7 +1731,7 @@ def resume_paid_voice_preview(token: UUID):
             temporary.unlink()
             with provider_slot('voice',checkpoint):
                 RunpodVoiceProvider(snapshot.voice_map).synthesize(snapshot.content,snapshot.voice,temporary,snapshot.emotion,snapshot.speed,
-                    checkpoint,remote_id=remote_id,on_response=lambda metadata:None)
+                    checkpoint,remote_id=remote_id,on_response=lambda metadata:record_preview_cost(token,metadata))
             checkpoint()
             try: os.link(temporary,target)
             except FileExistsError: validate_existing(target)
@@ -1956,7 +1967,8 @@ def usage():
         # successive batches instead of permanently hiding older exposure.
         rows = list(db.scalars(select(UsageReservation).order_by(reservation_order,UsageReservation.id.asc()).limit(100)))
         attempts = list(db.scalars(select(ProviderAttempt).order_by(attempt_order,ProviderAttempt.id.asc()).limit(100)))
-        previews = list(db.scalars(select(PaidVoicePreviewAttempt).order_by(PaidVoicePreviewAttempt.reviewed_at.is_not(None),PaidVoicePreviewAttempt.created_at.asc()).limit(100)))
+        preview_order=case((and_(PaidVoicePreviewAttempt.reviewed_at.is_(None),PaidVoicePreviewAttempt.confirmed_micros.is_(None)),0),else_=1)
+        previews = list(db.scalars(select(PaidVoicePreviewAttempt).order_by(preview_order,PaidVoicePreviewAttempt.created_at.asc()).limit(100)))
         directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
         sounds = list(db.scalars(select(PaidSoundAttempt).order_by(PaidSoundAttempt.reviewed_at.is_not(None),PaidSoundAttempt.created_at.asc()).limit(100)))
         references = list(db.execute(select(PaidReferenceAttempt,ReferenceGenerationJob.status).join(ReferenceGenerationJob,ReferenceGenerationJob.id==PaidReferenceAttempt.job_id).order_by(PaidReferenceAttempt.reviewed_at.is_not(None),PaidReferenceAttempt.created_at.asc()).limit(100)))
@@ -1965,12 +1977,14 @@ def usage():
         start=month_start()
         known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.created_at>=start,ProviderAttempt.confirmed_micros.is_not(None))) or 0)
         lifetime_known=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.confirmed_micros),0)).where(ProviderAttempt.confirmed_micros.is_not(None))) or 0)
+        known+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.confirmed_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start,PaidVoicePreviewAttempt.confirmed_micros.is_not(None))) or 0)
+        lifetime_known+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.confirmed_micros),0)).where(PaidVoicePreviewAttempt.confirmed_micros.is_not(None))) or 0)
         # Unresolved exposure carries across month boundaries; count it as
         # outstanding even when the submission originated in a previous month.
         unknown=int(db.scalar(select(func.count()).select_from(ProviderAttempt).where(ProviderAttempt.confirmed_micros.is_(None))) or 0)
         linked=select(ProviderAttempt.legacy_reservation_id).where(ProviderAttempt.legacy_reservation_id.is_not(None))
         unknown+=int(db.scalar(select(func.count()).select_from(UsageReservation).where(UsageReservation.id.not_in(linked))) or 0)
-        unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidVoicePreviewAttempt).where(PaidVoicePreviewAttempt.confirmed_micros.is_(None))) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidDirectorAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidSoundAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidReferenceAttempt)) or 0)
@@ -1988,7 +2002,7 @@ def usage():
                               'estimate_micros':a.estimate_micros,'reserved_micros':a.reserved_micros,
                               'confirmed_micros':a.confirmed_micros,'evidence_kind':a.evidence_kind,'created_at':a.created_at}
                              for a in attempts],
-                'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in previews),
+                'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'confirmed_micros':a.confirmed_micros,'reviewed_at':a.reviewed_at} for a in previews),
                                         *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors),
                                         *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds),
                                         *({'kind':'reference','id':str(a.job_id),'status':status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a,status in references)]}
@@ -2020,6 +2034,7 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
             except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
             model={'voice_preview':PaidVoicePreviewAttempt,'director':PaidDirectorAttempt,'sound':PaidSoundAttempt}[kind]
             record=require(db,model,key)
+            if kind=='voice_preview' and record.confirmed_micros is not None: raise HTTPException(409,'This preview already has a provider-reported charge')
             if kind=='voice_preview' and record.recovery_until and record.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None):
                 raise HTTPException(409,'Wait until preview retrieval is inactive before reviewing its exposure')
             if record.status=='intent' and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):

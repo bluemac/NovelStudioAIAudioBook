@@ -317,3 +317,59 @@ def test_failed_retrieval_releases_lease_and_reuses_same_remote_job(client,monke
     assert state['status']=='uncertain' and state['can_resume'] is True and state['recovery_in_progress'] is False
     assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['status']=='completed'
     assert calls==[None,'retry-job','retry-job']
+
+
+def test_runpod_preview_records_provider_charge_separately_from_estimate(client,monkeypatch,configured):
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        on_submitted('charge-job');on_response({'cost':0.25});output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    before=client.get('/api/usage').json()
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    response=client.post(path,headers={'Idempotency-Key':key},json=body)
+    assert response.status_code==200,response.text
+    assert response.json()['confirmed_micros']==250000 and response.json()['estimate_micros']==quote['estimate_micros']
+    usage=client.get('/api/usage').json()
+    assert usage['lifetime_known_confirmed_micros']==before['lifetime_known_confirmed_micros']+250000
+    assert usage['monthly_unknown_charge_count']==before['monthly_unknown_charge_count']
+    assert usage['monthly_reserved_micros']>=before['monthly_reserved_micros']+250000
+    item=next(item for item in usage['standalone_attempts'] if item['kind']=='voice_preview' and item['id']==key)
+    assert item['confirmed_micros']==250000
+    assert client.post(f'/api/usage/exposure/voice_preview/{key}/review',json={'checked_provider':True}).status_code==409
+
+
+def test_runpod_preview_retains_charge_if_download_fails_and_retries(client,monkeypatch,configured):
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append(remote_id)
+        if remote_id is None:on_submitted('charge-job');on_response({'cost':0.12});raise TimeoutError('download failed')
+        on_response({'cost':0.12});output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.get(f'/api/paid-voice-previews/{key}').json()['confirmed_micros']==120000
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['confirmed_micros']==120000
+    assert calls==[None,'charge-job']
+
+
+def test_preview_charge_recorded_this_month_remains_reserved_for_an_older_attempt(client,configured):
+    from datetime import datetime,timezone
+    token=str(uuid4());before=client.get('/api/usage').json()['monthly_reserved_micros']
+    with Session() as db:
+        db.add(PaidVoicePreviewAttempt(token=token,character_id=configured['id'],estimate_token='a'*64,
+            estimate_micros=100000,status='completed',created_at=datetime(2000,1,1),confirmed_micros=250000,
+            confirmed_at=datetime.now(timezone.utc).replace(tzinfo=None)))
+        db.commit()
+    assert client.get('/api/usage').json()['monthly_reserved_micros']==before+250000
+    with Session() as db:
+        db.get(PaidVoicePreviewAttempt,token).confirmed_at=datetime(2000,1,2);db.commit()
+    assert client.get('/api/usage').json()['monthly_reserved_micros']==before
