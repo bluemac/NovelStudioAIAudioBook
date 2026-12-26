@@ -1196,14 +1196,18 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         raise HTTPException(502,'Analysis may be billable; check its recovery status and the saved plan before retrying.') from exc
 
 @app.post('/api/chapters/{chapter_id}/analyze')
-def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0)):
+def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0), only_if_unplanned: bool = False):
     with Session() as db:
         chapter = require(db, Chapter, chapter_id); novel = require(db, Novel, chapter.novel_id)
         if expected_revision is not None and chapter.plan_revision != expected_revision:
             raise HTTPException(409, 'The plan changed since it was opened; reload before analyzing')
+        if only_if_unplanned and chapter.plan:
+            raise HTTPException(409, 'This chapter already has a production plan; reload before analyzing')
+        preferences = provider_selections(db)
+        if only_if_unplanned and (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock')).lower() in ('runpod','openai','anthropic'):
+            raise HTTPException(403, 'Paid Directors require individual cost review and approval')
         try:
             with provider_slot('director'):
-                preferences = provider_selections(db)
                 director=configured_director(preferences['director'], preferences['local_config'])
                 plan = director.analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
         except DirectorInputLimitError as exc:
