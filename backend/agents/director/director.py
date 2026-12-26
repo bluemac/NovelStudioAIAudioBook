@@ -113,6 +113,32 @@ def split_long_segment(text: str) -> list[str]:
     return result
 
 
+def split_quoted_parts(text: str) -> list[str]:
+    """Split only matching quote pairs; keep malformed delimiters in source.
+
+    A mismatched closer is consumed as narration so it cannot be reused as an
+    opening quote for unrelated later text. A new curly opener can still start
+    an independently matched quotation. Token scanning remains linear.
+    """
+    tokens = list(re.finditer(r'[“”"]', text))
+    parts = []; source_start = 0; index = 0
+    while index < len(tokens):
+        opening = tokens[index]
+        if opening.group() == '”' or index + 1 >= len(tokens):
+            index += 1; continue
+        closing = tokens[index + 1]
+        expected = '”' if opening.group() == '“' else '"'
+        if closing.group() == expected and text[opening.end():closing.start()].strip():
+            parts.extend((text[source_start:opening.start()], text[opening.start():closing.end()]))
+            source_start = closing.end(); index += 2
+        elif closing.group() == '“':
+            index += 1
+        else:
+            index += 2
+    parts.append(text[source_start:])
+    return parts
+
+
 def analyze(chapter_id: int, text: str, style: str) -> Plan:
     paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
     if not paragraphs: paragraphs = [text.strip()]
@@ -123,15 +149,14 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
     scenes = []
     segment_count = 0
     for i, para in enumerate(paragraphs):
-        # Exclude both opening and closing delimiters inside a match. Without
-        # this, many unmatched curly opening quotes repeatedly rescan the rest
-        # of an untrusted chapter and can monopolize the API process.
-        parts = re.split(r'([“"][^“”"]+[”"])', para)
+        # Scan once so malformed or densely repeated quote marks cannot
+        # rewrite the source or cause repeated rescans of untrusted text.
+        parts = split_quoted_parts(para)
         segments = []
         for index, part in enumerate(parts):
             part = part.strip()
             if not part: continue
-            if part[0] in '“"' and part[-1] in '”"' and part[1:-1].strip():
+            if index % 2 == 1 and part[1:-1].strip():
                 before=parts[index - 1] if index else ''
                 after=parts[index + 1] if index + 1 < len(parts) else ''
                 thought=adjacent_thought(before,after)
@@ -144,6 +169,7 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
             if segment_count > MAX_OFFLINE_SEGMENTS:
                 raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
             segments.extend(Segment(kind=kind,speaker=speaker,text=chunk,
+                                    director_needs_review=kind=='narration' and bool(re.search(r'[“”"]',chunk)),
                                     pause_after=0 if n < len(chunks)-1 else 0.25)
                             for n,chunk in enumerate(chunks))
         names = list(dict.fromkeys(s.speaker for s in segments if s.speaker != 'Narrator'))

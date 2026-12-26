@@ -94,3 +94,47 @@ def test_offline_segment_limit_accepts_exact_boundary():
     from backend.agents.director.director import MAX_OFFLINE_SEGMENTS
     plan = analyze(1, ' '.join(['“a”'] * MAX_OFFLINE_SEGMENTS), 'fantasy')
     assert sum(len(scene.segments) for scene in plan.scenes) == MAX_OFFLINE_SEGMENTS
+
+
+@pytest.mark.parametrize('source', ['“A broken quote" Mira said.', '"A broken quote” Mira said.'])
+def test_mismatched_quote_delimiters_are_preserved_as_narration(source):
+    from backend.providers.director import preserves_full_source
+    plan=analyze(1,source,'fantasy')
+    assert preserves_full_source(source,plan)
+    assert [(segment.kind,segment.text) for scene in plan.scenes for segment in scene.segments] == [('narration',source)]
+    assert plan.scenes[0].segments[0].director_needs_review is True
+
+
+def test_mismatched_closers_do_not_become_openers_for_later_text():
+    from backend.providers.director import preserves_full_source
+    source='“Run" Mira said. "Stay” Rowan said.'
+    plan=analyze(1,source,'fantasy')
+    assert preserves_full_source(source,plan)
+    assert [(segment.kind,segment.text) for scene in plan.scenes for segment in scene.segments]==[('narration',source)]
+    assert plan.scenes[0].segments[0].director_needs_review is True
+
+
+def test_malformed_prefix_is_not_reclassified_as_a_valid_quotation():
+    from backend.providers.director import preserves_full_source
+    source='"b”"A"'
+    plan=analyze(1,source,'fantasy')
+    segments=plan.scenes[0].segments
+    assert [(segment.kind,segment.text) for segment in segments]==[('narration','"b”'),('dialogue','A')]
+    assert segments[0].director_needs_review and preserves_full_source(source,plan)
+
+
+def test_empty_quotation_remains_in_the_same_narration_segment():
+    from backend.providers.director import preserves_full_source
+    source='" ",'
+    plan=analyze(1,source,'fantasy')
+    assert [(segment.kind,segment.text) for segment in plan.scenes[0].segments]==[('narration',source)]
+    assert preserves_full_source(source,plan)
+
+
+def test_offline_analysis_preserves_punctuation_and_malformed_quotes():
+    import random
+    from backend.providers.director import preserves_full_source
+    rng=random.Random(91)
+    for _ in range(250):
+        source=''.join(rng.choice(['A','b',' ','\n','“','”','"','.',',','🕯️']) for _ in range(rng.randrange(1,150))).strip()
+        if source: assert preserves_full_source(source,analyze(1,source,'fantasy')),repr(source)
