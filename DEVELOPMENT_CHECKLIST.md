@@ -70,7 +70,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   Character Studio now supports RunPod reference-sheet candidates with quote confirmation, monthly reservations and durable remote-ID recovery. Offline tests cover uncertain submissions; live compatibility and resulting character consistency remain unverified.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
-  the SRT pipeline in offline tests. New jobs also prepare an M4A audio export;
+  the SRT pipeline in offline tests. Scene editing can split a segment at a word
+  boundary without losing source text, speaker, delivery, timing or trailing pause;
+  a custom subtitle must be reviewed and cleared before splitting. New jobs also prepare an M4A audio export;
   the interface checks whether each export exists. Real rendering and playback
   are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
