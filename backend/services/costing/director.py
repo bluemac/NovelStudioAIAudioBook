@@ -17,10 +17,11 @@ class DirectorPricing(BaseModel):
     output_micros_per_million_tokens: int = Field(gt=0,le=MAX_MICROS)
 
 
-def configured_runpod_director():
+def configured_runpod_director(local_config=None):
+    local_config=local_config or {}
     try: max_tokens=int(os.environ.get('RUNPOD_DIRECTOR_MAX_TOKENS',''))
     except ValueError as exc: raise ValueError('Set a valid Runpod Director output token limit') from exc
-    director=RunpodDirector(os.environ.get('RUNPOD_DIRECTOR_ENDPOINT_ID',''),os.environ.get('RUNPOD_DIRECTOR_MODEL',''),max_tokens)
+    director=RunpodDirector(local_config.get('runpod_director_endpoint_id') or os.environ.get('RUNPOD_DIRECTOR_ENDPOINT_ID',''),local_config.get('runpod_director_model') or os.environ.get('RUNPOD_DIRECTOR_MODEL',''),max_tokens)
     pricing=DirectorPricing(input_micros_per_million_tokens=dollars_to_micros(os.environ.get('RUNPOD_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS','0')),
         output_micros_per_million_tokens=dollars_to_micros(os.environ.get('RUNPOD_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS','0')))
     configured_monthly_limit()

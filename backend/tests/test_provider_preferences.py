@@ -131,3 +131,51 @@ def test_piper_mapping_from_settings_is_validated_and_snapshotted(client,monkeyp
         assert client.post(f"/api/jobs/{response.json()['id']}/cancel").status_code==200
     finally:
         assert client.put('/api/providers/preferences',json={}).status_code==200
+
+
+def test_runpod_nonsecret_settings_are_persistent_and_bound_to_quotes_and_jobs(client,monkeypatch):
+    import json
+    from uuid import uuid4
+    from backend.database.db import Session
+    from backend.models import Job
+    for key,value in {'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'fixture-secret-not-for-ui',
+        'MONTHLY_BUDGET_USD':'100','RUNPOD_IMAGE_MAX_COST_USD':'0.05',
+        'RUNPOD_DIRECTOR_MAX_TOKENS':'512','RUNPOD_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS':'1',
+        'RUNPOD_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS':'2'}.items():monkeypatch.setenv(key,value)
+    for key in ('RUNPOD_ENDPOINT_ID','RUNPOD_CHECKPOINT','RUNPOD_DIRECTOR_ENDPOINT_ID','RUNPOD_DIRECTOR_MODEL'):
+        monkeypatch.delenv(key,raising=False)
+    endpoint='/api/providers/preferences'
+    config={'runpod_image_endpoint_id':'image-one','runpod_image_checkpoint':'model-a.safetensors',
+            'runpod_image_model_revision':'v1','runpod_director_endpoint_id':'director-one','runpod_director_model':'model/a'}
+    settings={'director':'mock','voice':'system','image':'runpod','local_config':config}
+    try:
+        response=client.put(endpoint,json=settings);assert response.status_code==200,response.text
+        assert response.json()['local_config']['runpod_image_endpoint_id']=='image-one'
+        assert 'fixture-secret-not-for-ui' not in client.get(endpoint).text
+        secret='rpa_private_fixture'
+        rejected=client.put(endpoint,json={**settings,'local_config':{**config,'runpod_image_endpoint_id':secret}})
+        assert rejected.status_code==422 and secret not in rejected.text
+        embedded='Bearer rpa_private_fixture_123456'
+        rejected=client.put(endpoint,json={**settings,'local_config':{**config,'runpod_director_model':embedded}})
+        assert rejected.status_code==422 and embedded not in rejected.text
+        assert client.get(endpoint).json()['local_config']['runpod_image_endpoint_id']=='image-one'
+        novel=client.post('/api/novels',json={'title':'RunPod configured endpoints'}).json()
+        chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'A lantern glows.'}).json()
+        base=f"/api/chapters/{chapter['id']}";assert client.post(base+'/analyze').status_code==200
+        first=client.get(base+'/estimate').json()
+        created=client.post(base+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={'paid_confirmed':True,'max_cost':'1',
+            'approved_estimate_token':first['estimate_token'],'expected_plan_revision':first['plan_revision']})
+        assert created.status_code==202,created.text
+        with Session() as db: assert json.loads(db.get(Job,created.json()['id']).image_config)['runpod_endpoint_id']=='image-one'
+        config['runpod_image_endpoint_id']='image-two'
+        assert client.put(endpoint,json=settings).status_code==200
+        second=client.get(base+'/estimate').json();assert second['estimate_token']!=first['estimate_token']
+        with Session() as db: assert json.loads(db.get(Job,created.json()['id']).image_config)['runpod_endpoint_id']=='image-one'
+        assert client.post(f"/api/jobs/{created.json()['id']}/cancel").status_code==200
+        settings['director']='runpod';assert client.put(endpoint,json=settings).status_code==200
+        first_director=client.get(base+'/paid-analysis/estimate').json()
+        config['runpod_director_endpoint_id']='director-two';assert client.put(endpoint,json=settings).status_code==200
+        second_director=client.get(base+'/paid-analysis/estimate').json()
+        assert first_director['estimate_token']!=second_director['estimate_token']
+    finally:
+        assert client.put(endpoint,json={}).status_code==200

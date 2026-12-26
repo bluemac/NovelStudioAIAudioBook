@@ -75,9 +75,9 @@ def configured_image_settings(provider_override: str | None = None, local_config
                              openai_quality=os.environ.get('OPENAI_IMAGE_QUALITY', 'low'), price_micros=price)
     if provider == 'runpod':
         configured_monthly_limit()
-        return ImageSettings(provider=provider, runpod_endpoint_id=os.environ.get('RUNPOD_ENDPOINT_ID', ''),
-                             checkpoint=os.environ.get('RUNPOD_CHECKPOINT', ''),
-                             model_revision=os.environ.get('RUNPOD_MODEL_REVISION', ''),
+        return ImageSettings(provider=provider, runpod_endpoint_id=local_config.get('runpod_image_endpoint_id') or os.environ.get('RUNPOD_ENDPOINT_ID', ''),
+                             checkpoint=local_config.get('runpod_image_checkpoint') or os.environ.get('RUNPOD_CHECKPOINT', ''),
+                             model_revision=local_config.get('runpod_image_model_revision') or os.environ.get('RUNPOD_MODEL_REVISION', ''),
                              width=os.environ.get('RUNPOD_WIDTH', '1024'), height=os.environ.get('RUNPOD_HEIGHT', '576'),
                              steps=os.environ.get('RUNPOD_STEPS', '20'),
                              price_micros=dollars_to_micros(os.environ.get('RUNPOD_IMAGE_MAX_COST_USD', '0')))

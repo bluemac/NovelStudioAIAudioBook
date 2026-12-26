@@ -51,7 +51,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   delivery and playback have not been verified.
 - [ ] C: Complete configurable RunPod and other required remote provider workflows
   using documented contracts, offline simulations and explicit paid opt-in.
-  RunPod image jobs now accept approved reference snapshots up to 6 MiB through
+  Non-secret RunPod image and Director endpoint/model selections can be saved in Settings; credentials and budgets remain backend-only. RunPod image jobs now accept approved reference snapshots up to 6 MiB through
   the documented worker image input. Visual consistency and live compatibility
   remain unverified. A reviewable timeline shortcut applies references only to
   unambiguous single-character scenes, including chapter-known aliases, without changing existing selections.

@@ -73,9 +73,13 @@ test('provider settings preserve an edited draft after a conflict', async()=>{
   reset();render(Preferences,{onSaved:()=>{}});runEffects();await new Promise(resolve=>setImmediate(resolve));
   let tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='local-ollama_model').props.onChange({target:{value:'local-draft'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='continuity-provider').props.onChange({target:{value:'local_chat'}});
+  tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='remote-runpod_image_endpoint_id').props.onChange({target:{value:'endpoint-one'}});
+  tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='remote-runpod_director_model').props.onChange({target:{value:'model/one'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));await tree.find(item=>item.type==='button'&&item.props.children==='Save provider choices').props.onClick();
   tree=walk(render(Preferences,{onSaved:()=>{}}));
   assert.equal(submitted.expected_revision,4);assert.equal(submitted.revision,undefined);assert.equal(submitted.local_config.continuity_provider,'local_chat');
+  assert.equal(submitted.local_config.runpod_image_endpoint_id,'endpoint-one');assert.equal(submitted.local_config.runpod_director_model,'model/one');
+  assert.equal(tree.find(item=>item.props.id==='remote-runpod_image_endpoint_id').props.value,'endpoint-one');
   assert.equal(tree.find(item=>item.props.id==='local-ollama_model').props.value,'local-draft');
   assert.equal(tree.find(item=>item.type==='button'&&item.props.children==='Save provider choices').props.disabled,true);
   assert.ok(tree.some(item=>item.type==='button'&&item.props.children==='Discard draft and reload provider choices'));

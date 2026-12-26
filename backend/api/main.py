@@ -144,8 +144,8 @@ def get_provider_preferences():
 
 @app.put('/api/providers/preferences')
 def update_provider_preferences(data: ProviderPreferencesWrite):
-    # Only selections are persisted; endpoints, model files and secrets remain
-    # backend configuration. Validation never contacts a provider.
+    # Persist only non-secret selections and endpoint/model identifiers.
+    # Credentials and pricing remain backend-only; validation makes no provider calls.
     try:
         local = data.local_config.model_dump()
         if data.director: configured_director(data.director, local)
@@ -1062,7 +1062,7 @@ def paid_director_quote(db, chapter, mode):
     novel=require(db,Novel,chapter.novel_id)
     context=context_for_chapter(db,chapter)
     try:
-        director,pricing=configured_runpod_director()
+        director,pricing=configured_runpod_director(provider_selections(db)['local_config'])
         if mode == 'abridged':
             from ..providers.director import OfflineDirector
             abridge_plan(OfflineDirector().analyze(chapter.id,chapter.text,novel.style,context))

@@ -174,7 +174,7 @@ test('provider selection keeps credentials in backend configuration',async()=>{
   await build({entryPoints:[fileURLToPath(new URL('../src/ProviderPreferences.tsx',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',external:['react'],logLevel:'silent'});
   const Preferences=require(target).default;
   const html=renderToStaticMarkup(React.createElement(Preferences,{onSaved:()=>{}}));
-  assert.match(html,/credentials and paid-provider configuration remain in backend/i);
+  assert.match(html,/credentials, paid opt-in and prices remain in backend/i);
   assert.match(html,/Changes do not alter queued jobs/);
   assert.doesNotMatch(html,/type="password"/);
  } finally {rmSync(target,{force:true})}

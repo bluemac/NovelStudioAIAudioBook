@@ -218,6 +218,32 @@ class LocalProviderConfig(BaseModel):
     sound_local_model_revision: str | None = Field(default=None, max_length=100)
     piper_voice_map: dict[str, str] | None = Field(default=None, max_length=6)
     piper_engine_revision: str | None = Field(default=None, max_length=100)
+    runpod_image_endpoint_id: str | None = Field(default=None,max_length=128)
+    runpod_image_checkpoint: str | None = Field(default=None,max_length=200)
+    runpod_image_model_revision: str | None = Field(default=None,max_length=100)
+    runpod_director_endpoint_id: str | None = Field(default=None,max_length=128)
+    runpod_director_model: str | None = Field(default=None,max_length=200)
+
+    @field_validator('runpod_image_endpoint_id','runpod_director_endpoint_id')
+    @classmethod
+    def runpod_endpoint_id(cls,value):
+        import re
+        if value is None or not value.strip():return None
+        value=value.strip()
+        if value.lower().startswith(('rpa_','sk-')) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',value):
+            raise ValueError('Enter a RunPod endpoint ID, not an API credential')
+        return value
+
+    @field_validator('runpod_image_checkpoint','runpod_image_model_revision','runpod_director_model')
+    @classmethod
+    def runpod_model_value(cls,value):
+        import re
+        if value is None or not value.strip():return None
+        value=value.strip()
+        if (value.lower().startswith(('rpa_','sk-')) or re.search(r'(?:rpa_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,})',value,re.I)
+                or any(ord(char)<32 for char in value)):
+            raise ValueError('Enter a model identifier, not an API credential')
+        return value
 
     @field_validator('ollama_url', 'local_chat_url', 'voice_local_url', 'comfyui_url', 'video_local_url', 'lip_sync_local_url', 'sound_local_url')
     @classmethod
