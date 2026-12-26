@@ -17,8 +17,9 @@ function validCharacter(value:unknown):value is CharacterBasicsData {
 export default function CharacterBasics({character,voices,defaultProvider,onChanged}:{character:CharacterBasicsData;voices:string[];defaultProvider:string;onChanged:()=>Promise<void>}) {
  const [draft,setDraft]=useState(character),[rate,setRate]=useState(String(character.speaking_rate)),[busy,setBusy]=useState(false),[blocked,setBlocked]=useState(false),[error,setError]=useState('');
  const gate=useRef(new ActionGate());
- const rateValid=rate!==''&&Number.isFinite(Number(rate))&&Number(rate)>=.65&&Number(rate)<=1.5;
  const selectedProvider=draft.voice_provider||defaultProvider;
+ const minimumRate=selectedProvider==='elevenlabs'?.7:.65,maximumRate=selectedProvider==='elevenlabs'?1.2:1.5;
+ const rateValid=rate!==''&&Number.isFinite(Number(rate))&&Number(rate)>=minimumRate&&Number(rate)<=maximumRate;
  const directEleven=draft.voice_id.startsWith('elevenlabs:'),directRunpod=draft.voice_id.startsWith('runpod:'),directOpenai=draft.voice_id.startsWith('openai:');
  const direct=directEleven||directRunpod||directOpenai;
  const voiceValid=!direct||(directEleven&&selectedProvider==='elevenlabs'&&/^elevenlabs:[A-Za-z0-9_-]{1,88}$/.test(draft.voice_id))||(directRunpod&&selectedProvider==='runpod_voice'&&/^runpod:[A-Za-z0-9_-]{1,93}$/.test(draft.voice_id))||(directOpenai&&selectedProvider==='openai_realtime'&&/^openai:(alloy|ash|ballad|coral|echo|sage|shimmer|verse|marin|cedar)$/.test(draft.voice_id));
@@ -54,9 +55,9 @@ export default function CharacterBasics({character,voices,defaultProvider,onChan
   {['elevenlabs','runpod_voice'].includes(selectedProvider)&&<div><label htmlFor={`direct-voice-${character.id}`}>LICENSED {selectedProvider==='elevenlabs'?'ELEVENLABS':'RUNPOD'} VOICE ID (OPTIONAL)</label><input id={`direct-voice-${character.id}`} maxLength={selectedProvider==='elevenlabs'?88:93} value={(selectedProvider==='elevenlabs'&&directEleven)?draft.voice_id.slice('elevenlabs:'.length):(selectedProvider==='runpod_voice'&&directRunpod)?draft.voice_id.slice('runpod:'.length):''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value?(selectedProvider==='elevenlabs'?'elevenlabs:':'runpod:')+e.target.value:'en-us'})}/><p className="hint">Enter a licensed or original synthetic voice ID for this character, or leave it blank and select a shared slot.</p></div>}
   {selectedProvider==='openai_realtime'&&<div><label htmlFor={`openai-voice-${character.id}`}>OPENAI BUILT-IN VOICE (OPTIONAL)</label><select id={`openai-voice-${character.id}`} value={directOpenai?draft.voice_id.slice('openai:'.length):''} disabled={busy||conflict} onChange={e=>setDraft({...draft,voice_id:e.target.value?'openai:'+e.target.value:'en-us'})}><option value="">Use shared voice slot</option>{['alloy','ash','ballad','coral','echo','sage','shimmer','verse','marin','cedar'].map(voice=><option key={voice} value={voice}>{voice}</option>)}</select></div>}
   {!voiceValid&&<p role="alert">Select the matching provider and enter a valid voice ID, or choose a shared voice slot.</p>}
-  <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED (0.65–1.5×)</label><input id={`rate-${character.id}`} type="number" min="0.65" max="1.5" step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
-  {draft.voice_provider==='elevenlabs'&&<p className="hint">ElevenLabs episode speech requires a speed from 0.7 to 1.2.</p>}
-  {!rateValid&&<p role="alert">Choose a speaking speed between 0.65 and 1.5.</p>}
+  <label htmlFor={`rate-${character.id}`}>SPEAKING SPEED ({minimumRate}–{maximumRate}×)</label><input id={`rate-${character.id}`} type="number" min={minimumRate} max={maximumRate} step="0.05" value={rate} disabled={busy||conflict} onChange={e=>setRate(numericInputAllowed(e.target)?e.target.value:'')}/>
+  {selectedProvider==='elevenlabs'&&<p className="hint">ElevenLabs episode speech requires a speed from 0.7 to 1.2.</p>}
+  {!rateValid&&<p role="alert">Choose a speaking speed between {minimumRate} and {maximumRate} for this provider.</p>}
   <label htmlFor={`description-${character.id}`}>DESCRIPTION</label><textarea id={`description-${character.id}`} value={draft.description} disabled={busy} readOnly={conflict} onChange={e=>setDraft({...draft,description:e.target.value})}/>
   <button type="button" disabled={busy||conflict||!rateValid||!voiceValid||!validCharacter(draft)} onClick={save}>Save character</button>
   {conflict&&<p role="alert">This character may have changed elsewhere. Your draft is retained. <button type="button" disabled={busy} onClick={reload}>Discard draft and reload character</button></p>}

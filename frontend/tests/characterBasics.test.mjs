@@ -61,6 +61,9 @@ test('character editor keeps a stale draft until the user reloads',async()=>{
   assert.ok(tree.some(node=>node.props.role==='alert'&&String(node.props.children).includes('may have saved')));
   reset();character={...character,voice_provider:'elevenlabs',revision:2};
   const paidProps={character,voices:['en-us'],defaultProvider:'system',onChanged:async()=>{}};
+  tree=walk(render(Editor,paidProps));tree.find(node=>node.props.id==='rate-1').props.onChange({target:{value:'1.3',validity:{badInput:false}}});
+  tree=walk(render(Editor,paidProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
+  tree.find(node=>node.props.id==='rate-1').props.onChange({target:{value:'1.2',validity:{badInput:false}}});
   tree=walk(render(Editor,paidProps));tree.find(node=>node.props.id==='direct-voice-1').props.onChange({target:{value:'bad/id'}});
   tree=walk(render(Editor,paidProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save character').props.disabled,true);
   tree.find(node=>node.props.id==='direct-voice-1').props.onChange({target:{value:'licensed_123'}});
