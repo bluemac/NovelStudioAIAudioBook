@@ -278,3 +278,23 @@ def test_paid_director_saves_source_linked_suggestions_for_review(client,monkeyp
     assert analyze().status_code==200
     assert len(client.get(f"/api/chapters/{configured['id']}/continuity-proposals").json())==1
     assert len(calls)==2
+
+
+def test_paid_analysis_rejects_changed_source_and_does_not_repost(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    original_http=httpx.Client;original_analyze=runpod_director.RunpodDirector.analyze;calls=[]
+    def handler(request):
+        calls.append(request)
+        annotations={'scenes':[{'index':0,'description':'A gate','visual_prompt':'Fantasy gate','segments':[]}]}
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps(annotations)}}]})
+    def corrupt(self,*args,**kwargs):
+        plan=original_analyze(self,*args,**kwargs);plan.scenes[0].segments[0].text='Changed source.';return plan
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original_http(transport=httpx.MockTransport(handler),**kwargs))
+    monkeypatch.setattr(runpod_director.RunpodDirector,'analyze',corrupt)
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='uncertain'
+    assert len(calls)==1
+    saved=client.get(f"/api/chapters/{configured['id']}/plan-revisions").json()
+    assert saved['current_revision']==0 and saved['plan'] is None

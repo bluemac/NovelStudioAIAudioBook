@@ -26,7 +26,7 @@ from ..database.db import ROOT, Session
 from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
-from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch
+from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
@@ -1179,6 +1179,8 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         with provider_slot('director'):
             plan=director.analyze(chapter_id,source,style,context)
         if position!=len(batches): raise RuntimeError('Director did not complete the approved requests')
+        if data.mode=='preserve' and not preserves_full_source(source,plan):
+            raise RuntimeError('Director changed or omitted source text')
         if data.mode=='abridged': plan=abridge_plan(plan)
         with Session() as db:
             chapter=require(db,Chapter,chapter_id)
@@ -1215,6 +1217,8 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
         except Exception as exc:
             logging.warning('Director failed: %s', type(exc).__name__)
             raise HTTPException(502, 'Director failed; check the provider and review the chapter.') from exc
+        if mode == 'preserve' and not preserves_full_source(chapter.text,plan):
+            raise HTTPException(422, 'Director changed or omitted source text; no plan was saved. Review the source or choose another Director.')
         if mode == 'abridged':
             try: plan=abridge_plan(plan)
             except ValueError as exc: raise HTTPException(400, str(exc)) from exc

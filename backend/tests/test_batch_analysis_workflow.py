@@ -41,3 +41,18 @@ def test_ordered_unplanned_analysis_saves_reviewable_plans_and_shared_cast(clien
     assert all(chapter['status']=='review' and chapter['plan_revision']==1 for chapter in stored)
     people=client.get(f"/api/novels/{novel['id']}/characters").json()
     assert len(people)==1 and people[0]['name']=='Mira' and people[0]['voice_id']
+
+
+def test_analysis_rejects_a_provider_that_changes_source_before_saving(client,monkeypatch):
+    from backend.agents.director.director import analyze
+    from backend.api import main
+    novel=client.post('/api/novels',json={'title':'Preservation guard'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'Original words remain.'}).json()
+    class BadDirector:
+        def analyze(self,*args):return analyze(chapter['id'],'Different words were added.','fantasy')
+    monkeypatch.setattr(main,'configured_director',lambda *args:BadDirector())
+    result=client.post(f"/api/chapters/{chapter['id']}/analyze?only_if_unplanned=true&expected_revision=0")
+    assert result.status_code==422 and 'no plan was saved' in result.text
+    state=client.get(f"/api/chapters/{chapter['id']}/plan-revisions").json()
+    assert state['current_revision']==0 and state['plan'] is None
+    assert client.get(f"/api/novels/{novel['id']}/characters").json()==[]
