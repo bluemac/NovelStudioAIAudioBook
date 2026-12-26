@@ -11,7 +11,7 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   await build({entryPoints:[fileURLToPath(new URL('../src/SceneEditor.tsx',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(build){
    build.onResolve({filter:/^react$/},()=>({path:'react',namespace:'fake'}));
    build.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'fake'}));
-   build.onLoad({filter:/^react$/,namespace:'fake'},()=>({contents:'export default {}; export const useState=()=>{}; export const useEffect=()=>{}; export const useRef=()=>{};',loader:'js'}));
+   build.onLoad({filter:/^react$/,namespace:'fake'},()=>({contents:'export default {}; export const useState=(initial)=>[initial,()=>{}]; export const useEffect=()=>{}; export const useRef=()=>{};',loader:'js'}));
    build.onLoad({filter:/^jsx$/,namespace:'fake'},()=>({contents:'export const jsx=(type,props)=>({type,props});export const jsxs=jsx;export const Fragment="fragment";',loader:'js'}));
   }}]});
   const Editor=createRequire(import.meta.url)(target).default;

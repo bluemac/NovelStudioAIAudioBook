@@ -31,8 +31,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   ElevenLabs sound effects now have a quoted standalone library flow and
-  durable uncertain-request handling. The same library generator is available in the episode editor, where a new effect can be selected for a cue without discarding plan edits; direct per-cue replacement and live
-  provider and playback verification remain outstanding. Director sound notes
+  durable uncertain-request handling. The episode editor can prepare an ElevenLabs variation from a cue, review its cost, and explicitly apply the result to that cue while retaining its timing and volume. The paid request uses the existing recovery record; offline tests cover cue targeting. Live provider and playback verification remain outstanding. Director sound notes
   are editable in the scene editor, and users can add exact, unambiguous
   library matches at scene start for timing and volume review. Music mood is
   exposed as a planning note; users still assign an authorized track.
@@ -97,7 +96,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 712 backend tests passed with 31 skipped; 93 frontend
+Latest full integration run: 715 backend tests passed with 31 skipped; 93 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
