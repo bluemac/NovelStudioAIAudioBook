@@ -65,3 +65,22 @@ def test_context_prioritizes_reviewed_alias_only_after_alias_is_known(client):
     early=context(2);later=context(4)
     assert len(early)==12 and not any(item['content']=='Old injury' for item in early)
     assert len(later)==12 and later[0]['content']=='Old injury'
+
+
+def test_chapter_aliases_require_known_character_and_alias_dates(client):
+    from backend.models import StoryEntity
+    novel=client.post('/api/novels',json={'title':'Chapter alias visibility'}).json()
+    other=client.post('/api/novels',json={'title':'Other alias visibility'}).json()
+    early=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'Early','text':'The guide waits.'}).json()
+    later=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':3,'title':'Later','text':'The guide returns.'}).json()
+    with Session() as db:
+        character=Character(novel_id=novel['id'],name='Mira',voice_id='en-us',description='');db.add(character);db.flush()
+        db.add(StoryEntity(novel_id=novel['id'],category='character',name='Mira',normalized_name=normalize_name('Mira'),known_from=2,character_id=character.id))
+        db.add_all([CharacterAlias(novel_id=novel['id'],character_id=character.id,name='Guide',normalized=normalize_name('Guide'),known_from=1),
+                    CharacterAlias(novel_id=novel['id'],character_id=character.id,name='Future',normalized=normalize_name('Future'),known_from=4),
+                    CharacterAlias(novel_id=novel['id'],character_id=character.id,name='Undated',normalized=normalize_name('Undated'))])
+        outsider=Character(novel_id=other['id'],name='Other',voice_id='en-us',description='');db.add(outsider);db.flush()
+        db.add(StoryEntity(novel_id=other['id'],category='character',name='Other',normalized_name=normalize_name('Other'),known_from=1,character_id=outsider.id))
+        db.add(CharacterAlias(novel_id=other['id'],character_id=outsider.id,name='Stranger',normalized=normalize_name('Stranger'),known_from=1));db.commit()
+    assert client.get(f"/api/chapters/{early['id']}/available-character-aliases").json()==[]
+    assert client.get(f"/api/chapters/{later['id']}/available-character-aliases").json()==[{'name':'Mira','entity_known_from':2,'alias':'Guide','known_from':1}]

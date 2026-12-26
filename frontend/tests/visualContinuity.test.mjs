@@ -29,3 +29,14 @@ test('a partial word match is not mistaken for an existing complete fact',()=>{
  assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'Almira: scarlet cloak'}],facts,1),[{index:0,text:'Mira: scar'}]);
  assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'continuity: Mira: scar.'}],facts,1),[]);
 });
+
+test('chapter-known aliases resolve visual facts without exposing future or ambiguous identities',()=>{
+ const scenes=[{characters:['Wanderer'],visual_prompt:'Fantasy'}];
+ const facts=[{category:'appearance',subject:'Mira',content:'silver cloak',start_chapter:1,end_chapter:null}];
+ const alias={name:'Mira',alias:'Wanderer',known_from:2,entity_known_from:1};
+ assert.deepEqual(suggestVisualContinuity(scenes,facts,1,[alias]),[]);
+ assert.deepEqual(suggestVisualContinuity(scenes,facts,2,[alias]),[{index:0,text:'Mira: silver cloak'}]);
+ assert.deepEqual(suggestVisualContinuity(scenes,facts,2,[{...alias,entity_known_from:3}]),[]);
+ assert.deepEqual(suggestVisualContinuity(scenes,facts,2,[alias,{...alias,name:'Rowan'}]),[]);
+ assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'Fantasy'}],[{...facts[0],subject:'Wanderer'}],2,[alias]),[{index:0,text:'Wanderer: silver cloak'}]);
+});

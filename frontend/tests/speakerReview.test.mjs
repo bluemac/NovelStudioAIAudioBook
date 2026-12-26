@@ -44,5 +44,9 @@ test('AI speaker review is visible and confirmation edits the plan', async()=>{
   assert.equal(addFacts.props.disabled,false);addFacts.props.onClick();
   assert.ok(changed.scenes[0].visual_prompt.includes('Rowan: silver hair'));
   assert.ok(!changed.scenes[0].visual_prompt.includes('future scar'));
+  plan.scenes[0].characters=['Wanderer'];
+  const aliasTree=Editor({value:JSON.stringify(plan),onChange:value=>{changed=JSON.parse(value)},regenerate:[],onRegenerate:()=>{},regenerateSpeech:[],onRegenerateSpeech:()=>{},regenerateSounds:[],onRegenerateSounds:()=>{},sounds:[],images:[],references:[],imageProvider:'mock',chapterNumber:2,chapterAliases:[{name:'Rowan',alias:'Wanderer',known_from:2,entity_known_from:1}],facts:[{category:'appearance',subject:'Rowan',content:'silver hair',start_chapter:1,end_chapter:null}]});
+  const addAliasFacts=walk(aliasTree).find(node=>node.type==='button'&&node.props.children==='Add these facts to visual prompts');
+  assert.equal(addAliasFacts.props.disabled,false);addAliasFacts.props.onClick();assert.ok(changed.scenes[0].visual_prompt.includes('Rowan: silver hair'));
  } finally {rmSync(target,{force:true})}
 });

@@ -25,7 +25,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   has explicit timing or subtitle overrides. Exceptionally long unbroken words
   and overridden segments still need manual correction. The scene editor can
   review and apply chapter-valid visual facts for directly named characters;
-  aliases are not inferred and future facts are excluded.
+  chapter-known reviewed aliases are resolved without using future aliases or entities, and future facts are excluded.
 - [ ] B: Complete character voices, artwork, animation, optional lip sync, sound,
   music and useful asset regeneration; keep unavailable options honest.
   ElevenLabs sound effects now have a quoted standalone library flow and
@@ -94,7 +94,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 715 backend tests passed with 31 skipped; 93 frontend
+Latest full integration run: 717 backend tests passed with 31 skipped; 95 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

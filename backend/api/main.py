@@ -1350,6 +1350,20 @@ def retry_reference_job(job_id: int, idempotency_key: UUID | None = Header(defau
         job=db.get(ReferenceGenerationJob,job_id);db.refresh(job)
         return reference_job_object(job)
 
+@app.get('/api/chapters/{chapter_id}/available-character-aliases')
+def chapter_available_character_aliases(chapter_id: int):
+    """Only return reviewed identity links that are known by this chapter."""
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        rows=db.execute(select(StoryEntity.name,StoryEntity.known_from,CharacterAlias.name,CharacterAlias.known_from)
+            .join(CharacterAlias,CharacterAlias.character_id==StoryEntity.character_id)
+            .where(StoryEntity.novel_id==chapter.novel_id,CharacterAlias.novel_id==chapter.novel_id,
+                   StoryEntity.category=='character',StoryEntity.known_from<=chapter.number,
+                   CharacterAlias.known_from.is_not(None),CharacterAlias.known_from<=chapter.number)
+            .order_by(StoryEntity.id,CharacterAlias.id))
+        return [{'name':name,'entity_known_from':entity_start,'alias':alias,'known_from':alias_start}
+                for name,entity_start,alias,alias_start in rows]
+
 @app.get('/api/chapters/{chapter_id}/available-references')
 def chapter_available_references(chapter_id: int):
     with Session() as db:
