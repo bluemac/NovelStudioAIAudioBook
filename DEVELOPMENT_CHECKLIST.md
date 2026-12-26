@@ -54,7 +54,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   RunPod image jobs now accept approved reference snapshots up to 6 MiB through
   the documented worker image input. Visual consistency and live compatibility
   remain unverified. A reviewable timeline shortcut applies references only to
-  unambiguous single-character scenes without changing existing selections.
+  unambiguous single-character scenes, including chapter-known aliases, without changing existing selections.
   RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. Live compatibility and output quality remain
@@ -94,7 +94,7 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 717 backend tests passed with 31 skipped; 95 frontend
+Latest full integration run: 717 backend tests passed with 31 skipped; 96 frontend
 tests and the frontend production build passed. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

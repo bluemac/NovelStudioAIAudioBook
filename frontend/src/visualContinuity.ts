@@ -5,6 +5,16 @@ export type ChapterAlias={name:string;alias:string;known_from:number;entity_know
 const visualCategories=new Set(['appearance','clothing','injury','weapon']);
 const normalized=(value:string)=>value.normalize('NFKC').trim().replace(/\s+/gu,' ').toLocaleLowerCase();
 const word=/[\p{L}\p{N}_]/u;
+export function chapterAliasOwners(aliases:ChapterAlias[],chapterNumber:number):Map<string,Set<string>>{
+ const owners=new Map<string,Set<string>>();
+ if(!Array.isArray(aliases)||!Number.isSafeInteger(chapterNumber)||chapterNumber<1)return owners;
+ for(const link of aliases){
+  if(!link||typeof link.name!=='string'||typeof link.alias!=='string'||!Number.isSafeInteger(link.known_from)||!Number.isSafeInteger(link.entity_known_from)||link.known_from<1||link.entity_known_from<1||link.known_from>chapterNumber||link.entity_known_from>chapterNumber)continue;
+  const name=normalized(link.name),alias=normalized(link.alias);if(!name||!alias||name===alias)continue;
+  if(!owners.has(alias))owners.set(alias,new Set());owners.get(alias)!.add(name);
+ }
+ return owners;
+}
 function containsDetail(prompt:string,detail:string):boolean {
  let start=0;
  while(start<prompt.length){
@@ -18,13 +28,8 @@ function containsDetail(prompt:string,detail:string):boolean {
 export function suggestVisualContinuity(scenes:Scene[],facts:Fact[],chapterNumber:number,aliases:ChapterAlias[]=[]):{index:number;text:string}[]{
  if(!Array.isArray(scenes)||!Array.isArray(facts)||!Number.isSafeInteger(chapterNumber)||chapterNumber<1)return [];
  const bySubject=new Map<string,Fact[]>();
- const aliasOwners=new Map<string,Set<string>>(), aliasesByOwner=new Map<string,Set<string>>();
- for(const link of aliases){
-  if(!link||typeof link.name!=='string'||typeof link.alias!=='string'||!Number.isSafeInteger(link.known_from)||!Number.isSafeInteger(link.entity_known_from)||link.known_from<1||link.entity_known_from<1||link.known_from>chapterNumber||link.entity_known_from>chapterNumber)continue;
-  const name=normalized(link.name),alias=normalized(link.alias);if(!name||!alias||name===alias)continue;
-  if(!aliasOwners.has(alias))aliasOwners.set(alias,new Set());aliasOwners.get(alias)!.add(name);
-  if(!aliasesByOwner.has(name))aliasesByOwner.set(name,new Set());aliasesByOwner.get(name)!.add(alias);
- }
+ const aliasOwners=chapterAliasOwners(aliases,chapterNumber), aliasesByOwner=new Map<string,Set<string>>();
+ for(const [alias,owners] of aliasOwners)for(const name of owners){if(!aliasesByOwner.has(name))aliasesByOwner.set(name,new Set());aliasesByOwner.get(name)!.add(alias)}
  for(const fact of facts){
   if(!fact||!visualCategories.has(fact.category)||typeof fact.subject!=='string'||typeof fact.content!=='string'||!fact.content.trim()||!Number.isSafeInteger(fact.start_chapter)||fact.start_chapter>chapterNumber||fact.start_chapter<1||(fact.end_chapter!==null&&(!Number.isSafeInteger(fact.end_chapter)||fact.end_chapter<chapterNumber)))continue;
   const subject=normalized(fact.subject);if(!subject)continue;
