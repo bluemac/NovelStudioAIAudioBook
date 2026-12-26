@@ -438,3 +438,28 @@ def test_pdf_preview_rejects_invalid_skipped_page_metadata(monkeypatch, skipped)
         'sections': [{'title': 'Page 1', 'text': 'Text'}], 'skipped_pages': skipped})
     with pytest.raises(HTTPException, match='invalid page information'):
         imports.parse_pdf_preview(b'not used')
+
+
+def test_whole_text_novel_batches_persist_in_order_and_remain_analyzable(client):
+    from uuid import uuid4
+    novel=client.post('/api/novels',json={'title':'Original sample novel'}).json()
+    base=f"/api/novels/{novel['id']}"
+    source=''.join(f'Chapter {i}\n“Lantern {i},” Mira said.\n\n' for i in range(1,46))
+    preview=client.post(base+'/text-preview',files={'file':('novel.txt',source.encode(),'text/plain')})
+    assert preview.status_code==200,preview.text
+    sections=preview.json()['sections'];assert len(sections)==45
+    assert ''.join(section['text'] for section in sections)==source
+    created=[]
+    for start in range(0,len(sections),20):
+        chapters=[{'number':start+i+1,'title':item['title'],'text':item['text']} for i,item in enumerate(sections[start:start+20])]
+        key=str(uuid4());result=client.post(base+'/chapters/batch',json={'chapters':chapters},headers={'Idempotency-Key':key})
+        assert result.status_code==201,result.text
+        assert client.post(base+'/chapters/batch',json={'chapters':chapters},headers={'Idempotency-Key':key}).json()==result.json()
+        created.extend(result.json())
+    saved=client.get(base+'/chapters').json()
+    assert [chapter['number'] for chapter in saved]==list(range(1,46))
+    assert ''.join(chapter['text'] for chapter in saved)==source
+    for chapter in (created[0],created[-1]):
+        result=client.post(f"/api/chapters/{chapter['id']}/analyze")
+        assert result.status_code==200,result.text
+    assert [character['name'] for character in client.get(base+'/characters').json()]==['Mira']

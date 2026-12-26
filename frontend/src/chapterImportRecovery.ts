@@ -25,3 +25,8 @@ export async function reconcileChapterImport(load:()=>Promise<unknown>, publish:
  if(!expectedIds.every(id=>chapters.some(chapter=>chapter.id===id)))throw new Error('The imported chapters are not yet in the list');
  publish(chapters);clear();
 }
+
+/** Notify an open in-memory chapter preview after receipt recovery. */
+export function announceChapterRecovery(novelId:number,token:string,resourceIds:number[]|null) {
+ try{window.dispatchEvent(new CustomEvent('novelstudio-chapter-recovered',{detail:{novelId,token,resourceIds}}))}catch{}
+}

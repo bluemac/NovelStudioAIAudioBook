@@ -1,4 +1,4 @@
-import React,{useRef,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import {ActionGate,UncertainMutationError,actionFailureMessage,mutationErrorMessage} from './actionResult';
 import {validChapter} from './chapterImportRecovery';
 import {newCreationToken,submitPersistedCreation} from './pendingCreation';
@@ -17,6 +17,26 @@ function validPreview(value:unknown):value is Preview {
 export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged,onUncertain,onPreviewActiveChange}:{novelId:number;nextNumber:number;disabled:boolean;onChanged:()=>Promise<void>;onUncertain:()=>void;onPreviewActiveChange?:(active:boolean)=>void}){
  const [sections,setSections]=useState<Section[]>([]),[page,setPage]=useState(0),[minimumNextNumber,setMinimumNextNumber]=useState(1),[startOverride,setStartOverride]=useState(''),[startOverrideInvalid,setStartOverrideInvalid]=useState(false),[refreshRequired,setRefreshRequired]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[skippedPages,setSkippedPages]=useState<number[]>([]);
  const gate=useRef(new ActionGate()),nextSectionId=useRef(0),cursorBySection=useRef<Record<number,number>>({});
+ const pendingBatch=useRef<{token:string;ids:number[];nextNumber:number}|null>(null),sectionsRef=useRef<Section[]>(sections);
+ sectionsRef.current=sections;
+ useEffect(()=>{
+  const recovered=(event:Event)=>{
+   const detail=(event as CustomEvent).detail,pending=pendingBatch.current;
+   if(!pending||!detail||detail.novelId!==novelId||detail.token!==pending.token)return;
+   const ids:unknown=detail.resourceIds;
+   if(ids!==null&&(!Array.isArray(ids)||!ids.every((id:unknown)=>Number.isSafeInteger(id)&&Number(id)>0)))return;
+   if(Array.isArray(ids)&&ids.length>0){
+    if(ids.length!==pending.ids.length||new Set(ids).size!==ids.length)return;
+    const remove=new Set(pending.ids),remaining=sectionsRef.current.filter(item=>!remove.has(item.sourceIndex));
+    sectionsRef.current=remaining;setSections(remaining);setMinimumNextNumber(current=>Math.max(current,pending.nextNumber));
+    setStartOverride('');setStartOverrideInvalid(false);setPage(0);onPreviewActiveChange?.(remaining.length>0);
+    setMessage(`${ids.length} recovered sections were already imported and removed from the preview.`);
+   }else setMessage(ids===null?'Recovery could not verify the batch. Review the chapter list before selecting those sections again.':'The pending batch was cancelled; you may select its sections again.');
+   pendingBatch.current=null;
+  };
+  window.addEventListener('novelstudio-chapter-recovered',recovered);
+  return ()=>window.removeEventListener('novelstudio-chapter-recovered',recovered);
+ },[novelId,onPreviewActiveChange]);
  const chosen=sections.filter(section=>section.selected);
  const automaticStart=Math.max(nextNumber,minimumNextNumber);
  const startNumber=startOverride===''?automaticStart:Number(startOverride);
@@ -44,20 +64,40 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  }
  async function save(){
   if(!gate.current.begin())return;
-  if(disabled||refreshRequired||!validStart||chosen.length<1||chosen.length>20||startNumber<1||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)){gate.current.end();return}
-  setBusy(true);setMessage('');
-  const chapters=chosen.map((item,index)=>({title:item.title,number:startNumber+index,text:item.text}));
+  if(disabled||refreshRequired||!validStart||chosen.length<1||startNumber<1||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)){gate.current.end();return}
+  setBusy(true);setMessage('');let completed=0,uncertain=false,refreshFailed=false;
   try{
-   await submitPersistedCreation(window.localStorage,`chapter:${novelId}`,`chapter-batch:${novelId}`,newCreationToken(),async key=>{
-    const response=await fetch(`/api/novels/${novelId}/chapters/batch`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({chapters})});
-    const data:unknown=await response.json().catch(()=>null);
-    if(!response.ok){const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;const msg=mutationErrorMessage(response.status,detail);throw response.status>=500?new UncertainMutationError(msg):new Error(msg)}
-    if(!Array.isArray(data)||data.length!==chapters.length||!data.every(validChapter)||new Set(data.map(item=>item.id)).size!==data.length||data.some((item,index)=>(item as {novel_id?:unknown}).novel_id!==novelId||item.number!==chapters[index].number||item.title!==chapters[index].title||item.text!==chapters[index].text))throw new UncertainMutationError('The import may have completed, but its response was invalid. Refresh chapters before retrying.');
-    return data;
-   },()=>{setSections(current=>current.map(section=>({...section,selected:false})));onUncertain()});
-   onPreviewActiveChange?.(sections.length>chapters.length);setMinimumNextNumber(startNumber+chapters.length);setStartOverride('');setStartOverrideInvalid(false);setSections(current=>current.filter(section=>!section.selected));setPage(0);setMessage('Selected sections imported.');
-   try{await onChanged();setRefreshRequired(false)}catch{setRefreshRequired(true);setMessage('Sections were imported, but the chapter list could not refresh. Refresh before importing more.')}
-  }catch(error){setMessage(actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
+   // Each chunk has its own durable receipt. Previously confirmed chunks are
+   // removed immediately; an uncertain chunk is never submitted again here.
+   for(let offset=0;offset<chosen.length;offset+=20){
+    const batch=chosen.slice(offset,offset+20),ids=new Set(batch.map(item=>item.sourceIndex));
+    const chapters=batch.map((item,index)=>({title:item.title,number:startNumber+offset+index,text:item.text}));
+    setMessage(`Importing chapters ${offset+1}–${offset+batch.length} of ${chosen.length}…`);
+    const token=newCreationToken();
+    await submitPersistedCreation(window.localStorage,`chapter:${novelId}`,`chapter-batch:${novelId}`,token,async key=>{
+     const response=await fetch(`/api/novels/${novelId}/chapters/batch`,{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({chapters})});
+     const data:unknown=await response.json().catch(()=>null);
+     if(!response.ok){const detail=data&&typeof data==='object'&&'detail' in data?(data as {detail:unknown}).detail:null;const msg=mutationErrorMessage(response.status,detail);throw response.status>=500?new UncertainMutationError(msg):new Error(msg)}
+     if(!Array.isArray(data)||data.length!==chapters.length||!data.every(validChapter)||new Set(data.map(item=>item.id)).size!==data.length||data.some((item,index)=>(item as {novel_id?:unknown}).novel_id!==novelId||item.number!==chapters[index].number||item.title!==chapters[index].title||item.text!==chapters[index].text))throw new UncertainMutationError('The import may have completed, but its response was invalid. Refresh chapters before retrying.');
+     return data;
+    },()=>{uncertain=true;pendingBatch.current={token,ids:[...ids],nextNumber:startNumber+offset+batch.length};setSections(current=>current.map(section=>ids.has(section.sourceIndex)?{...section,selected:false}:section));onUncertain()});
+    completed+=batch.length;
+    setMinimumNextNumber(startNumber+completed);setStartOverride('');setStartOverrideInvalid(false);
+    setSections(current=>current.filter(section=>!ids.has(section.sourceIndex)));setPage(0);
+    onPreviewActiveChange?.(sections.length>completed);
+    try{await onChanged();setRefreshRequired(false)}catch{
+     refreshFailed=true;setRefreshRequired(true);
+     throw new Error(`${completed} sections imported, but the chapter list could not refresh. Refresh before importing more.`);
+    }
+   }
+   setMessage(`${completed} selected ${completed===1?'section':'sections'} imported.`);
+  }catch(error){
+   let detail=actionFailureMessage(error);
+   // A rejected batch may reflect chapter numbers created in another tab.
+   // Refresh before retrying, but never treat refresh as resolving an uncertain request.
+   if(!uncertain&&!refreshFailed){try{await onChanged()}catch{setRefreshRequired(true);detail+=' Could not refresh chapters; refresh before retrying.'}}
+   setMessage(completed&&!detail.includes('sections imported, but')?`${completed} sections imported. ${detail}`:detail);
+  }finally{gate.current.end();setBusy(false)}
  }
  function edit(id:number,patch:Partial<Section>){setSections(current=>current.map(item=>item.sourceIndex===id?{...item,...patch}:item))}
  function split(index:number){
@@ -84,9 +124,9 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  }
 
  return <details><summary>Review EPUB, TXT or PDF sections before import</summary>
-  <p>EPUB reading-order sections, TXT headings and PDF pages grouped after detected headings may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Select up to 20 per import. Import or discard the preview before leaving; it is held only in memory. Only use authorized, unencrypted text.</p>
+  <p>EPUB reading-order sections, TXT headings and PDF pages grouped after detected headings may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Import selected sections in batches of up to 20; completed batches remain saved if a later batch fails. Import or discard the preview before leaving; it is held only in memory. Only use authorized, unencrypted text.</p>
   <label htmlFor={`epub-preview-${novelId}`}>EPUB, UTF-8 TXT OR PDF FILE</label><input id={`epub-preview-${novelId}`} type="file" accept=".epub,.txt,.pdf" disabled={busy||disabled||refreshRequired||sections.length>0} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void preview(file)}}/>
-  {sections.length>0&&<button type="button" className="secondary" disabled={busy||disabled} onClick={()=>{onPreviewActiveChange?.(false);setSections([]);setSkippedPages([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setMessage('Preview discarded. You can choose another file.')}}>Discard preview and choose another file</button>}
+  {sections.length>0&&<button type="button" className="secondary" disabled={busy||disabled} onClick={()=>{onPreviewActiveChange?.(false);pendingBatch.current=null;setSections([]);setSkippedPages([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setMessage('Preview discarded. You can choose another file.')}}>Discard preview and choose another file</button>}
   {skippedPages.length>0&&<p role="alert">No text could be extracted from PDF {skippedPages.length===1?'page':'pages'} {skippedPages.slice(0,30).join(', ')}{skippedPages.length>30?` and ${skippedPages.length-30} more`: ''}. They may be blank or scanned; check the original before importing.</p>}
   {sections.slice(page*20,page*20+20).map((section,offset)=>{const index=page*20+offset;return <details key={section.sourceIndex}><summary>Section {index+1}: {section.title}</summary>
    <label className="effect-toggle"><input type="checkbox" checked={section.selected} disabled={busy||disabled} onChange={e=>edit(section.sourceIndex,{selected:e.target.checked})}/> Select for import</label>
@@ -96,8 +136,9 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
   </details>})}
   {sections.length>20&&<div className="actions"><button type="button" className="secondary" disabled={busy||page===0} onClick={()=>setPage(page-1)}>Previous sections</button><span>Page {page+1} of {Math.ceil(sections.length/20)}</span><button type="button" className="secondary" disabled={busy||(page+1)*20>=sections.length} onClick={()=>setPage(page+1)}>Next sections</button></div>}
   {sections.length>0&&<div className="actions"><button type="button" className="secondary" disabled={busy||disabled||refreshRequired||chosen.length>=20} onClick={()=>setSections(current=>{let remaining=20-current.filter(item=>item.selected).length;return current.map(item=>{if(item.selected||remaining<=0)return item;remaining--;return {...item,selected:true}})})}>Select next sections up to 20</button><button type="button" className="secondary" disabled={busy||disabled||refreshRequired||chosen.length===0} onClick={()=>setSections(current=>current.map(item=>({...item,selected:false})))}>Clear section selection</button></div>}
+  {sections.length>20&&<button type="button" className="secondary" disabled={busy||disabled||refreshRequired||chosen.length===sections.length} onClick={()=>setSections(current=>current.map(item=>({...item,selected:true})))}>Select all {sections.length} sections</button>}
   {refreshRequired&&<button type="button" className="secondary" disabled={busy} onClick={async()=>{if(!gate.current.begin())return;setBusy(true);try{await onChanged();setRefreshRequired(false);setMessage('Chapter list refreshed.')}catch{setMessage('Could not refresh chapters. Try again.')}finally{gate.current.end();setBusy(false)}}}>Refresh chapters before continuing</button>}
-  {sections.length>0&&<><label htmlFor={`epub-start-${novelId}`}>STARTING EPISODE NUMBER (OPTIONAL)</label><input id={`epub-start-${novelId}`} type="number" min={automaticStart} max={2147483647} value={startOverride} disabled={busy||disabled||refreshRequired} onChange={e=>{const valid=numericInputAllowed(e.currentTarget,true);setStartOverrideInvalid(!valid);if(valid)setStartOverride(e.currentTarget.value)}}/><p>Leave blank to start at episode {automaticStart}; a chosen number must be at least {automaticStart}.</p>{automaticStart>2147483647?<p role="alert">No episode numbers remain after the current highest number.</p>:!validStart&&<p role="alert">Enter a whole-number starting episode at or after {automaticStart}.</p>}{chosen.some(item=>characterCount(item.title)>200||characterCount(item.text)>200000)&&<p role="alert">A selected chapter exceeds the title or text character limit.</p>}<p>{chosen.length} selected; chapters will start at episode {validStart?startNumber:'—'} in the order shown. Unselected sections remain available after import.</p><button type="button" disabled={busy||disabled||refreshRequired||!validStart||chosen.length<1||chosen.length>20||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)} onClick={save}>Import selected sections</button></>}
+  {sections.length>0&&<><label htmlFor={`epub-start-${novelId}`}>STARTING EPISODE NUMBER (OPTIONAL)</label><input id={`epub-start-${novelId}`} type="number" min={automaticStart} max={2147483647} value={startOverride} disabled={busy||disabled||refreshRequired} onChange={e=>{const valid=numericInputAllowed(e.currentTarget,true);setStartOverrideInvalid(!valid);if(valid)setStartOverride(e.currentTarget.value)}}/><p>Leave blank to start at episode {automaticStart}; a chosen number must be at least {automaticStart}.</p>{automaticStart>2147483647?<p role="alert">No episode numbers remain after the current highest number.</p>:!validStart&&<p role="alert">Enter a whole-number starting episode at or after {automaticStart}.</p>}{chosen.some(item=>characterCount(item.title)>200||characterCount(item.text)>200000)&&<p role="alert">A selected chapter exceeds the title or text character limit.</p>}<p>{chosen.length} selected; chapters will start at episode {validStart?startNumber:'—'} in the order shown. Unselected sections remain available after import.</p><button type="button" disabled={busy||disabled||refreshRequired||!validStart||chosen.length<1||startNumber+chosen.length-1>2147483647||chosen.some(item=>!item.title.trim()||!item.text.trim()||characterCount(item.title)>200||characterCount(item.text)>200000)} onClick={save}>Import selected sections</button></>}
   {message&&<p role="status">{message}</p>}
  </details>;
 }

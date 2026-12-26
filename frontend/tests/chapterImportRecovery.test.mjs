@@ -9,7 +9,7 @@ test('chapter imports block uncertain retries until a validated chapter refresh'
  const target=fileURLToPath(new URL('./.chapter-import-test.cjs',import.meta.url));
  try {
   await build({stdin:{contents:"export * from './chapterImportRecovery'; export * from './actionResult';",resolveDir:fileURLToPath(new URL('../src',import.meta.url)),loader:'ts'},outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
-  const {guardChapterImport,reconcileChapterImport,validChapter,UncertainMutationError}=createRequire(import.meta.url)(target);
+  const {guardChapterImport,reconcileChapterImport,validChapter,announceChapterRecovery,UncertainMutationError}=createRequire(import.meta.url)(target);
   const chapter={id:1,number:1,title:'One',text:'Story',status:'imported',plan:null,plan_revision:0};
   let uncertain=0,cleared=0,shown=null;const mark=()=>{uncertain++};
   assert.deepEqual(await guardChapterImport(()=>Promise.resolve(chapter),mark,validChapter),chapter);
@@ -26,5 +26,6 @@ test('chapter imports block uncertain retries until a validated chapter refresh'
   assert.equal(cleared,0);assert.equal(shown,null);
   await reconcileChapterImport(()=>Promise.resolve([chapter]),publish,clear,[1]);
   assert.deepEqual(shown,[chapter]);assert.equal(cleared,1);
+  const oldWindow=globalThis.window;let event;try{globalThis.window={dispatchEvent:value=>{event=value}};announceChapterRecovery(7,'token',[1]);assert.equal(event.type,'novelstudio-chapter-recovered');assert.deepEqual(event.detail,{novelId:7,token:'token',resourceIds:[1]})}finally{globalThis.window=oldWindow}
  } finally {rmSync(target,{force:true})}
 });
