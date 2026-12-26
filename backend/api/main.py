@@ -390,6 +390,9 @@ def create_paid_sound(novel_id: int, data: PaidSoundCreate, idempotency_key: UUI
             if existing.novel_id != novel_id or existing.estimate_token != data.estimate_token:
                 raise HTTPException(409,'This recovery key belongs to another sound request')
             return paid_sound_result(existing)
+        active=db.scalar(select(PaidSoundAttempt.token).where(PaidSoundAttempt.novel_id==novel_id,
+            PaidSoundAttempt.status=='intent',PaidSoundAttempt.reviewed_at.is_(None)).limit(1))
+        if active: raise HTTPException(409,'Another sound request for this novel may still be running. Check its history and provider status before starting another.')
         if not paid_generation_enabled(): raise HTTPException(403,'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400,'Confirm the paid sound after reviewing its estimate')
         if not os.environ.get('ELEVENLABS_API_KEY'): raise HTTPException(400,'Configure the ElevenLabs credential on the backend')

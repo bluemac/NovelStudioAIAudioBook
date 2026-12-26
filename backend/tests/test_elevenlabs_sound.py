@@ -121,3 +121,46 @@ def test_paid_sound_monthly_budget_blocks_before_submission(client,monkeypatch,s
     quote=client.post(base+'/paid-estimate',json=data).json()
     body={**data,'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
     assert client.post(base+'/generate-paid',headers={'Idempotency-Key':str(uuid4())},json=body).status_code==400
+
+
+def test_concurrent_paid_sounds_are_blocked_across_clients(client,monkeypatch,sound_project):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
+    entered=threading.Event();release=threading.Event();calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request);entered.set();assert release.wait(5)
+        return httpx.Response(200,headers={'content-type':'audio/pcm'},content=b'\0\0'*20)
+    monkeypatch.setattr(httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    base=f'/api/novels/{sound_project}/sounds';data={'name':'Rain','prompt':'Rain','duration':2}
+    quote=client.post(base+'/paid-estimate',json=data).json()
+    body={**data,'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(client.post,base+'/generate-paid',headers={'Idempotency-Key':str(uuid4())},json=body)
+        try:
+            assert entered.wait(5)
+            second=client.post(base+'/generate-paid',headers={'Idempotency-Key':str(uuid4())},json=body)
+            assert second.status_code==409 and 'may still be running' in second.text
+        finally: release.set()
+        assert first.result(timeout=5).status_code==200
+    assert len(calls)==1
+
+
+def test_reviewed_abandoned_sound_does_not_block_new_request(client,monkeypatch,sound_project):
+    from datetime import datetime,timedelta,timezone
+    from uuid import uuid4
+    from backend.database.db import Session
+    from backend.models import PaidSoundAttempt
+    token=str(uuid4())
+    with Session() as db:
+        db.add(PaidSoundAttempt(token=token,novel_id=sound_project,estimate_token='a'*64,estimate_micros=100000,
+            status='intent',created_at=datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=25)))
+        db.commit()
+    assert client.post(f'/api/usage/exposure/sound/{token}/review',json={'checked_provider':True}).status_code==200
+    original=httpx.Client
+    monkeypatch.setattr(httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,headers={'content-type':'audio/pcm'},content=b'\0\0'*20)),**kwargs))
+    base=f'/api/novels/{sound_project}/sounds';data={'name':'Rain','prompt':'Rain','duration':2}
+    quote=client.post(base+'/paid-estimate',json=data).json()
+    body={**data,'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(base+'/generate-paid',headers={'Idempotency-Key':str(uuid4())},json=body).status_code==200

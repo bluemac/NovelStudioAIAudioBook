@@ -16,8 +16,8 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   saving. Suggestions
   can still be wrong and model quality remains unverified. Character profiles
   also retain editable relationship notes; chapter-specific relationship facts
-  remain separately indexed in the Story timeline. Indexed Directors can now
-  propose an attributed internal thought when a name is grounded, flag the
+  remain separately indexed in the Story timeline. Indexed Directors can flag
+  model-identified leading-dash dialogue for review and propose an attributed internal thought when a name is grounded, flag the
   inferred segment for review, and preserve ambiguous conflicting thought tags.
   Offline analysis splits long narration and quoted speech at word boundaries
   while preserving text, attribution, and quotation-aware fidelity checks;
@@ -85,7 +85,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   explicitly authorized for eligible scenes. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
   new provider activity clears that review. Cross-tab recovery and broader
-  recovery remain incomplete. The backend rejects simultaneous paid Director analyses of the same chapter; stale in-progress exposure can be reviewed after 24 hours. Where supported, Web Locks also reject simultaneous
+  recovery remain incomplete. The backend rejects simultaneous paid Director analyses of the same chapter and paid sound requests in the same novel; stale in-progress exposure can be reviewed after 24 hours. Where supported, Web Locks also reject simultaneous
   creation submissions and standalone paid analyses, previews, or sounds from another
   tab. Recovery actions and browsers without Web Locks still require care.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
@@ -95,6 +95,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 665 backend tests plus 59 migration and archive tests passed, with 31 skipped; 99 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
+Latest grouped regression: 665 backend tests plus 59 migration and archive tests passed, with 31 skipped; 100 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
