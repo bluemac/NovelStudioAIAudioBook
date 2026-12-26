@@ -42,7 +42,7 @@ export function suggestVisualContinuity(scenes:Scene[],facts:Fact[],chapterNumbe
   const included=new Set<string>();let prompt=scene.visual_prompt;let added=0;
   for(const name of names){
    const subjects=new Set([name]), owners=aliasOwners.get(name);
-   if(owners?.size===1)subjects.add([...owners][0]);
+   if(owners?.size===1){const owner=[...owners][0];subjects.add(owner);for(const alias of aliasesByOwner.get(owner)||[])if(aliasOwners.get(alias)?.size===1)subjects.add(alias)}
    for(const alias of aliasesByOwner.get(name)||[])if(aliasOwners.get(alias)?.size===1)subjects.add(alias);
    for(const subject of subjects)for(const fact of bySubject.get(subject)||[]){
    if(added>=10)break;

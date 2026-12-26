@@ -39,4 +39,7 @@ test('chapter-known aliases resolve visual facts without exposing future or ambi
  assert.deepEqual(suggestVisualContinuity(scenes,facts,2,[{...alias,entity_known_from:3}]),[]);
  assert.deepEqual(suggestVisualContinuity(scenes,facts,2,[alias,{...alias,name:'Rowan'}]),[]);
  assert.deepEqual(suggestVisualContinuity([{characters:['Mira'],visual_prompt:'Fantasy'}],[{...facts[0],subject:'Wanderer'}],2,[alias]),[{index:0,text:'Wanderer: silver cloak'}]);
+ const guide={...alias,alias:'Guide'};
+ assert.deepEqual(suggestVisualContinuity([{characters:['Guide'],visual_prompt:'Fantasy'}],[{...facts[0],subject:'Wanderer'}],2,[alias,guide]),[{index:0,text:'Wanderer: silver cloak'}]);
+ assert.deepEqual(suggestVisualContinuity([{characters:['Guide'],visual_prompt:'Fantasy'}],[{...facts[0],subject:'Wanderer'}],2,[{...alias,known_from:3},guide]),[]);
 });
