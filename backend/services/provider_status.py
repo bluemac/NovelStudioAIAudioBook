@@ -28,7 +28,7 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
         director = configured_director(preferences.get('director'), preferences.get('local_config'))
         from ..providers.runpod_director import RunpodDirector
         if isinstance(director, RunpodDirector):
-            label='OpenAI' if director.credential_env=='OPENAI_API_KEY' else 'RunPod'
+            label={'OPENAI_API_KEY':'OpenAI','ANTHROPIC_API_KEY':'Anthropic'}.get(director.credential_env,'RunPod')
             if not paid_generation_enabled(): checks['director']=result('disabled','Paid Director analysis is disabled in backend configuration.')
             elif not os.environ.get(director.credential_env): checks['director']=result('invalid configuration',f'Set the {label} credential in backend configuration.')
             else: checks['director']=result('configured',f'Paid {label} Director configured; connectivity and output quality are unverified.')

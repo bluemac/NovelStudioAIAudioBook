@@ -55,7 +55,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   the documented worker image input. Visual consistency and live compatibility
   remain unverified. A reviewable timeline shortcut applies references only to
   unambiguous single-character scenes, including chapter-known aliases, without changing existing selections.
-  OpenAI indexed Director analysis now uses the same explicit approval and recovery path with synthetic transport tests; live compatibility is unverified. RunPod indexed Director analysis has configurable cost
+  OpenAI and Anthropic indexed Director analysis now use the same explicit approval and recovery path with synthetic transport tests; live compatibility is unverified. RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. After explicit approval of a new attempt, validated completed batches from the same revision and endpoint are reused; uncertain calls are never replayed under the old key. Estimates conservatively reserve the full analysis. Live compatibility and output quality remain
   unverified. A RunPod Hailuo image-to-video transport has offline request,
@@ -95,6 +95,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 687 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
+Latest grouped regression: 699 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

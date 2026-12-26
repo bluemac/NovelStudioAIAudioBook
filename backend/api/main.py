@@ -64,7 +64,7 @@ from ..providers.video.lip_sync import configured_lip_sync
 from ..services.imports import read_chapter, read_epub_preview, read_text_preview, read_pdf_preview
 from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
 from ..services.costing.voice import paid_voice_quote_for_chapter
-from ..services.costing.director import configured_runpod_director, configured_openai_director, estimate_runpod_director
+from ..services.costing.director import configured_runpod_director, configured_openai_director, configured_anthropic_director, estimate_runpod_director
 from ..services.costing.video import estimate_hailuo
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
@@ -172,7 +172,7 @@ def image_capabilities():
     provider = (preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock')).lower()
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
-            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'openai':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
+            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'openai':'paid analysis; live compatibility unverified', 'anthropic':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
             'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'paid library effects; live compatibility unverified'},
@@ -1064,7 +1064,7 @@ def paid_director_quote(db, chapter, mode):
     try:
         preferences=provider_selections(db)
         selected=(preferences['director'] or os.environ.get('DIRECTOR_PROVIDER','mock')).lower()
-        director,pricing=(configured_openai_director() if selected=='openai' else configured_runpod_director(preferences['local_config']))
+        director,pricing=(configured_openai_director() if selected=='openai' else configured_anthropic_director() if selected=='anthropic' else configured_runpod_director(preferences['local_config']))
         if mode == 'abridged':
             from ..providers.director import OfflineDirector
             abridge_plan(OfflineDirector().analyze(chapter.id,chapter.text,novel.style,context))

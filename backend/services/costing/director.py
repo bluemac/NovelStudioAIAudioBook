@@ -38,6 +38,17 @@ def configured_openai_director():
     return director,pricing
 
 
+def configured_anthropic_director():
+    from ...providers.anthropic_director import AnthropicDirector
+    try: max_tokens=int(os.environ.get('ANTHROPIC_DIRECTOR_MAX_TOKENS',''))
+    except ValueError as exc: raise ValueError('Set a valid Anthropic Director output token limit') from exc
+    director=AnthropicDirector(os.environ.get('ANTHROPIC_DIRECTOR_MODEL',''),max_tokens)
+    pricing=DirectorPricing(input_micros_per_million_tokens=dollars_to_micros(os.environ.get('ANTHROPIC_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS','0')),
+        output_micros_per_million_tokens=dollars_to_micros(os.environ.get('ANTHROPIC_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS','0')))
+    configured_monthly_limit()
+    return director,pricing
+
+
 def estimate_runpod_director(chapter_id: int, text: str, style: str, context: list[dict], director: RunpodDirector, pricing: DirectorPricing):
     plan=OfflineDirector().analyze(chapter_id,text,style,context)
     batches=[];estimated=0;input_units=0
@@ -46,7 +57,7 @@ def estimate_runpod_director(chapter_id: int, text: str, style: str, context: li
         payload=director.request_payload(inputs,style,context)
         # UTF-8 byte count is a conservative proxy for many tokenizers, not a
         # guaranteed token bound. Provider billing and infrastructure vary.
-        units=len(json.dumps(payload['messages'],ensure_ascii=False,separators=(',',':')).encode('utf-8'))
+        units=len(json.dumps({'messages':payload['messages'],'system':payload.get('system','')},ensure_ascii=False,separators=(',',':')).encode('utf-8'))
         amount=(units*pricing.input_micros_per_million_tokens+999999)//1000000
         amount+=(director.max_tokens*pricing.output_micros_per_million_tokens+999999)//1000000
         estimated+=amount;input_units+=units
