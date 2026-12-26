@@ -71,7 +71,7 @@ test('provider settings preserve an edited draft after a conflict', async()=>{
   };
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   reset();render(Preferences,{onSaved:()=>{}});runEffects();await new Promise(resolve=>setImmediate(resolve));
-  let tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='local-ollama_model').props.onChange({target:{value:'local-draft'}});
+  let tree=walk(render(Preferences,{onSaved:()=>{}}));assert.ok(tree.some(item=>item.type==='option'&&item.props.value==='openai'));tree.find(item=>item.props.id==='local-ollama_model').props.onChange({target:{value:'local-draft'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='continuity-provider').props.onChange({target:{value:'local_chat'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='remote-runpod_image_endpoint_id').props.onChange({target:{value:'endpoint-one'}});
   tree=walk(render(Preferences,{onSaved:()=>{}}));tree.find(item=>item.props.id==='remote-runpod_director_model').props.onChange({target:{value:'model/one'}});

@@ -19,6 +19,7 @@ ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
 
 class RunpodDirector(OllamaDirector):
     """Annotate source-preserving indexed batches using a Runpod vLLM endpoint."""
+    credential_env='RUNPOD_API_KEY'
     def __init__(self, endpoint_id: str, model: str, max_tokens: int, authorize: Callable[[dict], bool] | None = None):
         if not isinstance(endpoint_id,str) or not ENDPOINT.fullmatch(endpoint_id):
             raise ValueError('Set a valid Runpod Director endpoint ID')

@@ -277,7 +277,7 @@ class LocalProviderConfig(BaseModel):
 class ProviderPreferencesWrite(BaseModel):
     model_config = ConfigDict(extra='forbid')
     expected_revision: int | None = Field(default=None, ge=0)
-    director: Literal['mock', 'ollama', 'local_chat', 'runpod'] | None = None
+    director: Literal['mock', 'ollama', 'local_chat', 'runpod', 'openai'] | None = None
     voice: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice'] | None = None
     image: Literal['mock', 'comfyui', 'openai', 'runpod'] | None = None
     video: Literal['none', 'local_http', 'comfyui_svd', 'runpod_hailuo'] | None = None

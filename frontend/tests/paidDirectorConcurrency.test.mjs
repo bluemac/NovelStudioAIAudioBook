@@ -25,5 +25,6 @@ test('a rejected concurrent analysis leaves no false pending request',async()=>{
   tree=walk(render(Director,props));await tree.find(node=>node.type==='button'&&node.props.children==='Approve and analyze').props.onClick();
   tree=walk(render(Director,props));assert.equal(storage.size,0);assert.ok(tree.some(node=>node.props.role==='alert'&&node.props.children===detail));
   assert.ok(tree.some(node=>node.type==='button'&&node.props.children==='Find recent analysis requests'));
+  reset();tree=walk(render(Director,{...props,provider:'openai'}));assert.ok(tree.some(node=>node.type==='p'&&JSON.stringify(node.props.children).includes('OpenAI')));
  }finally{globalThis.fetch=oldFetch;globalThis.localStorage=oldStorage;globalThis.window=oldWindow;rmSync(target,{force:true})}
 });

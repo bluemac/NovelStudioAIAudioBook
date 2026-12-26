@@ -432,6 +432,9 @@ def configured_director(provider_override: str | None = None, local_config: dict
         # analysis endpoint provides its reservation callback explicitly.
         from ..services.costing.director import configured_runpod_director
         return configured_runpod_director(local_config)[0]
+    if name == 'openai':
+        from ..services.costing.director import configured_openai_director
+        return configured_openai_director()[0]
     if name == 'local_chat':
         return LocalChatDirector(local_config.get('local_chat_url') or os.environ.get('LOCAL_CHAT_URL','http://localhost:1234'),local_config.get('local_chat_model') or os.environ.get('LOCAL_CHAT_MODEL',''),float(os.environ.get('LOCAL_CHAT_TIMEOUT_SECONDS','600')))
     if name == 'ollama':

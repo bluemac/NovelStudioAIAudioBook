@@ -64,7 +64,7 @@ from ..providers.video.lip_sync import configured_lip_sync
 from ..services.imports import read_chapter, read_epub_preview, read_text_preview, read_pdf_preview
 from ..services.costing.budget import dollars_to_micros, configured_monthly_limit, monthly_reserved, month_start, paid_generation_enabled
 from ..services.costing.voice import paid_voice_quote_for_chapter
-from ..services.costing.director import configured_runpod_director, estimate_runpod_director
+from ..services.costing.director import configured_runpod_director, configured_openai_director, estimate_runpod_director
 from ..services.costing.video import estimate_hailuo
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
@@ -172,7 +172,7 @@ def image_capabilities():
     provider = (preferences['image'] or os.environ.get('IMAGE_PROVIDER', 'mock')).lower()
     # Capability describes the implementation, not a live connectivity or quality check.
     return {'image_provider':provider,
-            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
+            'director':{'local_chat':'configured' if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER')) == 'local_chat' else 'optional', 'runpod':'paid analysis; live compatibility unverified', 'openai':'paid analysis; live compatibility unverified', 'other_paid_providers':'unavailable'},
             'voice':{'configured_provider':preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system'), 'local_http':'optional; external local service required', 'piper':'optional; separate executable and voice models required', 'openai':'unavailable', 'elevenlabs':'paid episodes and previews; live compatibility unverified','runpod_voice':'paid episodes and previews; live compatibility unverified'},
             'video':video_capabilities(preferences),
             'sound':{'procedural':'implemented', 'local_http':'optional; external local service required', 'elevenlabs':'paid library effects; live compatibility unverified'},
@@ -1062,13 +1062,15 @@ def paid_director_quote(db, chapter, mode):
     novel=require(db,Novel,chapter.novel_id)
     context=context_for_chapter(db,chapter)
     try:
-        director,pricing=configured_runpod_director(provider_selections(db)['local_config'])
+        preferences=provider_selections(db)
+        selected=(preferences['director'] or os.environ.get('DIRECTOR_PROVIDER','mock')).lower()
+        director,pricing=(configured_openai_director() if selected=='openai' else configured_runpod_director(preferences['local_config']))
         if mode == 'abridged':
             from ..providers.director import OfflineDirector
             abridge_plan(OfflineDirector().analyze(chapter.id,chapter.text,novel.style,context))
         quote,batches=estimate_runpod_director(chapter.id,chapter.text,novel.style,context,director,pricing)
     except ValueError as exc:
-        raise HTTPException(400, 'Check the RunPod Director configuration, rates, chapter length and selected analysis mode.') from exc
+        raise HTTPException(400, 'Check the selected paid Director configuration, rates, chapter length and analysis mode.') from exc
     quote['estimate_token']=hashlib.sha256(f"{quote['estimate_token']}:{chapter.plan_revision}:{mode}".encode()).hexdigest()
     quote['plan_revision']=chapter.plan_revision
     quote['monthly_reserved_micros']=monthly_reserved(db)
@@ -1113,10 +1115,10 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         if active: raise HTTPException(409,'Another analysis request for this chapter may still be running. Check its history and provider status before starting another.')
         if not paid_generation_enabled(): raise HTTPException(403,'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400,'Confirm paid analysis after reviewing its estimate')
-        if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400,'Configure the RunPod credential on the backend')
         chapter=require(db,Chapter,chapter_id)
         if chapter.plan_revision!=data.expected_revision: raise HTTPException(409,'The plan changed; review a new analysis estimate')
         quote,(director,batches,source,style,context)=paid_director_quote(db,chapter,data.mode)
+        if not os.environ.get(director.credential_env): raise HTTPException(400,'Configure the selected Director credential on the backend')
         if quote['estimate_token']!=data.estimate_token: raise HTTPException(409,'Analysis inputs changed; review a new estimate')
         if dollars_to_micros(data.max_cost)<quote['estimated_micros']: raise HTTPException(400,'Analysis limit is below the estimate')
         if quote['monthly_reserved_micros']+quote['estimated_micros']>quote['monthly_limit_micros']:
