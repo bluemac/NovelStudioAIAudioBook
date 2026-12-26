@@ -427,3 +427,21 @@ def test_omitted_segment_or_excerpt_is_retained_and_marked_for_review(monkeypatc
     assert calls>1 and segment.text==source.strip()
     assert segment.director_needs_review is True and segment.emotion=='fear'
     assert Plan.model_validate(result.model_dump()).scenes[0].segments[0].director_needs_review is True
+
+
+def test_dash_dialogue_is_reviewable_and_retains_source(monkeypatch):
+    def response(speaker):
+        return fake_response({'scenes':[{'index':0,'description':'Warning','visual_prompt':'A gate',
+            'segments':[{'index':0,'kind':'dialogue','speaker':speaker,'emotion':'fear'}]}]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:response('Mira'))
+    source='— Run to the gate, Mira shouted.'
+    plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy')
+    segment=plan.scenes[0].segments[0]
+    assert (segment.kind,segment.speaker,segment.text,segment.speaker_needs_review)==('dialogue','Mira',source,True)
+    # An invented speaker is never accepted, even when the model identifies speech.
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:response('Kora'))
+    segment=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy').scenes[0].segments[0]
+    assert segment.kind=='dialogue' and segment.speaker=='Narrator' and segment.speaker_needs_review
+    # Model claims alone cannot reclassify ordinary narration without a dash.
+    segment=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'Mira ran to the gate.','fantasy').scenes[0].segments[0]
+    assert segment.kind=='narration' and segment.speaker=='Narrator'
