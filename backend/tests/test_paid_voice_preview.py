@@ -136,3 +136,42 @@ def test_runpod_preview_keeps_remote_id_after_failure(client, monkeypatch, confi
     assert record['status']=='uncertain' and record['remote_id']=='synthetic-job'
     assert client.post(path,headers={'Idempotency-Key':key},json=body).json()['status']=='uncertain'
     assert len(calls)==1
+
+
+def test_only_one_paid_preview_can_be_in_flight_per_character(client,monkeypatch,configured):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.providers import elevenlabs_voice
+    entered=threading.Event();release=threading.Event();calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request);entered.set();assert release.wait(5)
+        return httpx.Response(200,headers={'content-type':'audio/pcm'},content=b'\0\0'*240)
+    monkeypatch.setattr(elevenlabs_voice.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(client.post,path,headers={'Idempotency-Key':str(uuid4())},json=body)
+        try:
+            assert entered.wait(5)
+            second=client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+            assert second.status_code==409 and 'may still be running' in second.text
+        finally: release.set()
+        assert first.result(timeout=5).status_code==200
+    assert len(calls)==1
+
+
+def test_reviewed_abandoned_preview_does_not_block_new_request(client,monkeypatch,configured):
+    from datetime import datetime,timedelta,timezone
+    from backend.providers import elevenlabs_voice
+    token=str(uuid4())
+    with Session() as db:
+        db.add(PaidVoicePreviewAttempt(token=token,character_id=configured['id'],estimate_token='a'*64,
+            estimate_micros=100,status='intent',created_at=datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=25)))
+        db.commit()
+    assert client.post(f'/api/usage/exposure/voice_preview/{token}/review',json={'checked_provider':True}).status_code==200
+    original=httpx.Client
+    monkeypatch.setattr(elevenlabs_voice.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,headers={'content-type':'audio/pcm'},content=b'\0\0'*240)),**kwargs))
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==200

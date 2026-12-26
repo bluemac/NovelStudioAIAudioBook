@@ -1606,6 +1606,9 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
             if existing.character_id != character_id or existing.estimate_token != data.estimate_token:
                 raise HTTPException(409, 'This recovery key belongs to a different preview')
             return paid_preview_result(existing)
+        active=db.scalar(select(PaidVoicePreviewAttempt.token).where(PaidVoicePreviewAttempt.character_id==character_id,
+            PaidVoicePreviewAttempt.status=='intent',PaidVoicePreviewAttempt.reviewed_at.is_(None)).limit(1))
+        if active: raise HTTPException(409,'Another preview request for this character may still be running. Check its history and provider status before starting another.')
         if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
         quote, (content, voice, speed, settings) = paid_preview_quote(db, character_id, data.emotion)
