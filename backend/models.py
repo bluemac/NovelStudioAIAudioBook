@@ -52,6 +52,13 @@ class PaidDirectorAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class DirectorBatchCache(Base):
+    __tablename__ = 'director_batch_cache'
+    chapter_id: Mapped[int] = mapped_column(ForeignKey('chapters.id'), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    annotations_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class PaidSoundAttempt(Base):
     __tablename__ = 'paid_sound_attempts'
     token: Mapped[str] = mapped_column(String(36), primary_key=True)

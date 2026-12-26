@@ -49,6 +49,18 @@ class SceneAnnotation(BaseModel):
 class IndexedAnnotations(BaseModel):
     scenes: list[SceneAnnotation] = Field(min_length=1, max_length=100)
 
+def validate_indexed_batch(inputs, annotations: IndexedAnnotations):
+    """Validate indexes against the exact request before a result is cached."""
+    allowed={scene['index']:{segment['index'] for segment in scene['segments']} for scene in inputs}
+    seen=set()
+    for scene in annotations.scenes:
+        if scene.index not in allowed or scene.index in seen: raise ValueError('Director returned an invalid or duplicate scene index')
+        seen.add(scene.index);segments=set()
+        for segment in scene.segments:
+            if segment.index not in allowed[scene.index] or segment.index in segments: raise ValueError('Director returned an invalid or duplicate segment index')
+            segments.add(segment.index)
+    if set(allowed)!=seen: raise ValueError('Director omitted one or more scenes')
+
 # Keep each model request bounded even when an imported chapter approaches the
 # 200,000-character limit. Source text in the resulting plan is never truncated.
 MAX_INDEXED_REQUEST_CHARS = 12000

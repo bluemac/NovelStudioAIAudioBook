@@ -133,3 +133,75 @@ def test_paid_analysis_does_not_overwrite_a_newer_plan(client,monkeypatch,config
     assert client.get(f'/api/paid-analyses/{key}').json()['status']=='uncertain'
     with Session() as db:
         saved=db.get(Chapter,chapter['id']);assert saved.plan_revision==1 and saved.plan=='{"scenes": []}'
+
+
+def test_reviewed_retry_reuses_completed_batches_without_reposting_them(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    from backend.models import Chapter,DirectorBatchCache
+    with Session() as db:
+        chapter=db.get(Chapter,configured['id']);chapter.text='\n\n'.join(f'Scene {i}: '+('A'*700) for i in range(30));db.commit()
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    assert quote['request_count']>1
+    calls=[];original=httpx.Client;fail_once=True
+    def handler(request):
+        nonlocal fail_once
+        payload=json.loads(request.content);calls.append(payload)
+        if len(calls)==2 and fail_once:
+            fail_once=False
+            raise httpx.ReadTimeout('fixture',request=request)
+        source=json.loads(payload['messages'][1]['content'])
+        items=[{'index':scene['index'],'description':'Scene','visual_prompt':'Fantasy scene',
+                'segments':[{'index':segment['index']} for segment in scene['segments']]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':items})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    first=str(uuid4());assert client.post(path,headers={'Idempotency-Key':first},json=body).status_code==502
+    with Session() as db: assert db.query(DirectorBatchCache).filter_by(chapter_id=configured['id']).count()==1
+    assert client.post(path,headers={'Idempotency-Key':first},json=body).json()['status']=='uncertain'
+    retry_quote=client.get(path+'/estimate').json();body['estimate_token']=retry_quote['estimate_token']
+    result=client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+    assert result.status_code==200,result.text
+    assert result.json()['status']=='completed'
+    assert len(calls)==quote['request_count']+1
+    assert calls.count(calls[0])==1 and calls.count(calls[1])==2
+    # A later intentional reanalysis is a new revision and must not silently reuse the completed plan's batches.
+    next_quote=client.get(path+'/estimate').json()
+    next_body={**body,'estimate_token':next_quote['estimate_token'],'expected_revision':next_quote['plan_revision']}
+    assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=next_body).status_code==200
+    assert len(calls)==quote['request_count']+1+next_quote['request_count']
+
+
+def test_invalid_director_batch_is_not_cached(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    from backend.models import DirectorBatchCache
+    original=httpx.Client
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':[{'index':999,'description':'Wrong','visual_prompt':'Wrong'}]})}}]})),**kwargs))
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==502
+    with Session() as db: assert db.query(DirectorBatchCache).filter_by(chapter_id=configured['id']).count()==0
+
+
+def test_recovery_cache_does_not_cross_runpod_endpoints(client,monkeypatch,configured):
+    from backend.providers import runpod_director
+    from backend.models import Chapter
+    with Session() as db:
+        chapter=db.get(Chapter,configured['id']);chapter.text='\n\n'.join(f'Scene {i}: '+('A'*700) for i in range(30));db.commit()
+    path=f"/api/chapters/{configured['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    calls=[];original=httpx.Client
+    def handler(request):
+        calls.append(request)
+        if len(calls)==2: raise httpx.ReadTimeout('fixture',request=request)
+        payload=json.loads(request.content);source=json.loads(payload['messages'][1]['content'])
+        items=[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky','segments':[]} for scene in source['scenes']]
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':items})}}]})
+    monkeypatch.setattr(runpod_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==502
+    monkeypatch.setenv('RUNPOD_DIRECTOR_ENDPOINT_ID','different-endpoint')
+    next_quote=client.get(path+'/estimate').json();body['estimate_token']=next_quote['estimate_token']
+    result=client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+    assert result.status_code==200,result.text
+    assert len(calls)==2+next_quote['request_count']
+    assert calls[0].url.path.startswith('/v2/fixture-id/') and calls[2].url.path.startswith('/v2/different-endpoint/')

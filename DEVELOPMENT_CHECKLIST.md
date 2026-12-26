@@ -57,7 +57,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   unambiguous single-character scenes, including chapter-known aliases, without changing existing selections.
   RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
-  including partial-batch failure. Live compatibility and output quality remain
+  including partial-batch failure. After explicit approval of a new attempt, validated completed batches from the same revision and endpoint are reused; uncertain calls are never replayed under the old key. Estimates conservatively reserve the full analysis. Live compatibility and output quality remain
   unverified. A RunPod Hailuo image-to-video transport has offline request,
   polling and download tests. Its fixed-duration clip allocator now enforces
   configured estimated cost and animated-second limits in offline tests. The
@@ -94,7 +94,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full integration run: 720 backend tests passed with 31 skipped; 96 frontend
-tests and the frontend production build passed. Subsequent timeline compatibility changes passed focused tests. Docker Compose configuration
+Latest grouped regression: 665 backend tests plus 59 migration and archive tests passed, with 31 skipped; 96 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

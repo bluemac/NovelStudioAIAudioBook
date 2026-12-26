@@ -22,10 +22,10 @@ from sqlalchemy import select, update, delete, or_, and_, case, func, text
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
-from ..providers.director import configured_director, abridge_plan
+from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
@@ -1109,6 +1109,27 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         position+=1
         return True
     director.authorize=authorize
+    original_annotate=director.annotate
+    approved_revision=data.expected_revision
+    def cached_annotate(inputs, selected_style, selected_context):
+        payload=director.request_payload(inputs,selected_style,selected_context)
+        digest=hashlib.sha256(json.dumps({'endpoint':director.endpoint_id,'revision':approved_revision,'payload':payload},sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()).hexdigest()
+        with Session() as db:
+            cached=db.get(DirectorBatchCache,(chapter_id,digest))
+            data=cached.annotations_json if cached else None
+        if data is not None:
+            annotations=IndexedAnnotations.model_validate_json(data)
+            validate_indexed_batch(inputs,annotations)
+            authorize(payload)
+            return annotations
+        annotations=original_annotate(inputs,selected_style,selected_context)
+        validate_indexed_batch(inputs,annotations)
+        with Session() as db:
+            db.add(DirectorBatchCache(chapter_id=chapter_id,request_hash=digest,annotations_json=annotations.model_dump_json()))
+            try: db.commit()
+            except IntegrityError: db.rollback()  # Another request stored this exact batch.
+        return annotations
+    director.annotate=cached_annotate
     try:
         with provider_slot('director'):
             plan=director.analyze(chapter_id,source,style,context)
@@ -1117,7 +1138,9 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         with Session() as db:
             chapter=require(db,Chapter,chapter_id)
             persist_plan_revision(db,chapter,plan,data.expected_revision)
-            attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';attempt.reviewed_at=None;db.commit()
+            attempt=db.get(PaidDirectorAttempt,token);attempt.status='completed';attempt.reviewed_at=None
+            db.execute(delete(DirectorBatchCache).where(DirectorBatchCache.chapter_id==chapter_id))
+            db.commit()
             return paid_director_result(attempt)
     except Exception as exc:
         logging.warning('Paid Director analysis failed: %s',type(exc).__name__)
