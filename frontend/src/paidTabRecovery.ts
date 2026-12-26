@@ -11,3 +11,8 @@ export function removeOwnedRecovery(storage:Pick<Storage,'getItem'|'removeItem'>
  if(current===token)storage.removeItem(key);
  if(storage.getItem(key)!==null)throw new Error('Could not clear the recovery record in browser storage.');
 }
+
+/** Notify other controls in this tab; native storage events reach only other tabs. */
+export function announceRecovery(key:string):void {
+ try{window.dispatchEvent(new CustomEvent('novelstudio-recovery',{detail:key}))}catch{}
+}

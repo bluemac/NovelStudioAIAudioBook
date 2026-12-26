@@ -39,7 +39,7 @@ test('another tab’s pending preview appears without submitting a request',asyn
  }finally{globalThis.window=oldWindow;globalThis.localStorage=oldStorage;rmSync(target,{force:true})}
 });
 
-test('another tab’s paid sound request appears for the same novel',async()=>{
+test('another control’s paid sound request appears for the same novel',async()=>{
  const {build}=await import('esbuild'),{createRequire}=await import('node:module'),{fileURLToPath}=await import('node:url'),{rmSync}=await import('node:fs');
  const target=fileURLToPath(new URL('./.paid-sound-tabs.cjs',import.meta.url));
  const oldWindow=globalThis.window,oldStorage=globalThis.localStorage;
@@ -55,7 +55,7 @@ test('another tab’s paid sound request appears for the same novel',async()=>{
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   const props={novelId:1,sounds:[],onCreated:async()=>{}};
   let tree=walk(render(Sound,props));assert.ok(tree.some(node=>node.type==='button'&&node.props.children==='Review sound cost'));
-  const key='novelstudio-paid-sound:1',token='11111111-1111-4111-8111-111111111111';data.set(key,token);listeners[0]({key,newValue:token});
+  const key='novelstudio-paid-sound:1',token='11111111-1111-4111-8111-111111111111';data.set(key,token);listeners[1]({detail:key});
   tree=walk(render(Sound,props));assert.ok(tree.some(node=>node.type==='button'&&node.props.children==='Check request status'));
   assert.equal(tree.some(node=>node.type==='button'&&node.props.children==='Review sound cost'),false);
  }finally{globalThis.window=oldWindow;globalThis.localStorage=oldStorage;rmSync(target,{force:true})}
