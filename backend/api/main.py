@@ -2423,7 +2423,10 @@ async def job_socket(ws: WebSocket, job_id: int):
     try:
         while True:
             with Session() as db:
-                job = db.get(Job, job_id); state = obj(job) if job else {'error':'Job not found'}
+                job = db.get(Job, job_id)
+                state = ({'id':job.id,'chapter_id':job.chapter_id,'status':job.status,'stage':job.stage,
+                          'progress':job.progress,'error':job.error,'scheduled_at':job.scheduled_at}
+                         if job else {'error':'Job not found'})
             data = json.dumps(state, default=str)
             if data != last: await ws.send_text(data); last = data
             if not job or state['status'] in ('completed','failed','cancelled','archived'): break

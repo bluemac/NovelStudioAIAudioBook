@@ -73,6 +73,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   the interface checks whether each export exists. Real rendering and playback
   are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
+  Progress sockets now send only status fields; the studio rejects malformed, unrelated, and late updates rather than showing incorrect job progress.
   Paid image jobs now require a default-off backend opt-in, current estimate and
   per-job confirmation. Keyed episode creation and browser recovery prevent
   resubmission of an uncertain paid request in the same browser. Reservation
@@ -94,6 +95,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 665 backend tests plus 59 migration and archive tests passed, with 31 skipped; 96 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
+Latest grouped regression: 665 backend tests plus 59 migration and archive tests passed, with 31 skipped; 99 frontend tests and the frontend production build passed. A subsequent endpoint-isolation recovery test passed in the focused paid Director suite. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
