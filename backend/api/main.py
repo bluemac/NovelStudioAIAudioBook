@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query, Header, WebSocket, WebSocketDisconnect, Request
 from fastapi.exceptions import RequestValidationError
@@ -1538,6 +1538,13 @@ class PaidPreviewCreate(BaseModel):
     paid_confirmed: bool = False
     emotion: Literal['neutral', 'anger', 'fear', 'sadness', 'excitement', 'surprise'] = 'neutral'
 
+class RunpodPreviewSnapshot(BaseModel):
+    content: str = Field(min_length=1,max_length=5000)
+    voice: str = Field(min_length=1,max_length=256)
+    speed: float = Field(ge=0.65,le=1.5,allow_inf_nan=False)
+    emotion: Literal['neutral','anger','fear','sadness','excitement','surprise']
+    voice_map: dict[str,str]
+
 def paid_preview_quote(db, character_id, emotion='neutral'):
     from ..providers.elevenlabs_voice import ElevenLabsSettings
     from ..providers.runpod_voice import RunpodVoiceSettings
@@ -1576,8 +1583,13 @@ def paid_voice_preview_estimate(character_id: int, emotion: Literal['neutral', '
         return paid_preview_quote(db, character_id, emotion)[0]
 
 def paid_preview_result(attempt):
+    now=datetime.now(timezone.utc).replace(tzinfo=None)
+    recovering=bool(attempt.recovery_until and attempt.recovery_until>now)
+    stale_intent=attempt.status=='intent' and attempt.created_at<=now-timedelta(minutes=30)
     return {'token':attempt.token, 'character_id':attempt.character_id, 'status':attempt.status,
             'estimate_micros':attempt.estimate_micros, 'remote_id':attempt.remote_id,
+            'can_resume':bool(attempt.remote_id and attempt.request_snapshot and not recovering and (attempt.status=='uncertain' or stale_intent)),
+            'recovery_in_progress':recovering,
             'created_at':attempt.created_at.replace(tzinfo=timezone.utc).isoformat()}
 
 @app.get('/api/characters/{character_id}/paid-voice-previews')
@@ -1606,8 +1618,9 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
             if existing.character_id != character_id or existing.estimate_token != data.estimate_token:
                 raise HTTPException(409, 'This recovery key belongs to a different preview')
             return paid_preview_result(existing)
+        now=datetime.now(timezone.utc).replace(tzinfo=None)
         active=db.scalar(select(PaidVoicePreviewAttempt.token).where(PaidVoicePreviewAttempt.character_id==character_id,
-            PaidVoicePreviewAttempt.status=='intent',PaidVoicePreviewAttempt.reviewed_at.is_(None)).limit(1))
+            PaidVoicePreviewAttempt.reviewed_at.is_(None),or_(PaidVoicePreviewAttempt.status=='intent',PaidVoicePreviewAttempt.recovery_until>now)).limit(1))
         if active: raise HTTPException(409,'Another preview request for this character may still be running. Check its history and provider status before starting another.')
         if not paid_generation_enabled(): raise HTTPException(403, 'Paid generation is disabled in backend configuration')
         if not data.paid_confirmed: raise HTTPException(400, 'Confirm the paid preview after reviewing its estimate')
@@ -1618,8 +1631,10 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
         if dollars_to_micros(data.max_cost) < quote['estimate_micros']: raise HTTPException(400, 'Preview limit is below the estimate')
         if quote['monthly_reserved_micros'] + quote['estimate_micros'] > quote['monthly_limit_micros']:
             raise HTTPException(400, 'Monthly reservation limit is too low for this preview')
+        snapshot=(RunpodPreviewSnapshot(content=content,voice=voice,speed=speed,emotion=data.emotion,
+                    voice_map=settings.runpod_voice_map).model_dump_json() if settings.provider=='runpod_voice' else None)
         attempt = PaidVoicePreviewAttempt(token=token, character_id=character_id, estimate_token=quote['estimate_token'],
-            estimate_micros=quote['estimate_micros'], status='intent')
+            estimate_micros=quote['estimate_micros'], status='intent',request_snapshot=snapshot)
         db.add(attempt); db.commit()
     folder = ROOT / 'cache'
     temporary = None
@@ -1649,14 +1664,80 @@ def create_paid_voice_preview(character_id: int, data: PaidPreviewCreate, idempo
         os.link(temporary, target)
         temporary.unlink(); temporary = None
         with Session() as db:
-            attempt=db.get(PaidVoicePreviewAttempt,token); attempt.status='completed'; attempt.reviewed_at=None; db.commit()
+            attempt=db.get(PaidVoicePreviewAttempt,token); attempt.status='completed'; attempt.reviewed_at=None
+            attempt.recovery_owner=None;attempt.recovery_until=None;db.commit()
             return paid_preview_result(attempt)
     except Exception as exc:
         logging.warning('Paid voice preview failed: %s',type(exc).__name__)
         with Session() as db:
             attempt=db.get(PaidVoicePreviewAttempt,token)
-            if attempt: attempt.status='uncertain'; attempt.reviewed_at=None; db.commit()
+            if attempt and attempt.status!='completed' and not (attempt.recovery_until and attempt.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None)):
+                attempt.status='uncertain'; attempt.reviewed_at=None; db.commit()
         raise HTTPException(502, 'Preview outcome may be billable; check its recovery status before retrying.') from exc
+    finally:
+        if temporary: temporary.unlink(missing_ok=True)
+
+@app.post('/api/paid-voice-previews/{token}/resume')
+def resume_paid_voice_preview(token: UUID):
+    """Retrieve an existing RunPod job without submitting a new generation."""
+    from ..providers.runpod_voice import RunpodVoiceProvider, validate_wav, MAX_BYTES
+    token=str(token);owner=str(uuid4());now=datetime.now(timezone.utc).replace(tzinfo=None)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        attempt=require(db,PaidVoicePreviewAttempt,token)
+        if attempt.status=='completed': return paid_preview_result(attempt)
+        stale_intent=attempt.status=='intent' and attempt.created_at<=now-timedelta(minutes=30)
+        if attempt.status!='uncertain' and not stale_intent: raise HTTPException(409,'The original preview request may still be running')
+        if attempt.recovery_until and attempt.recovery_until>now: raise HTTPException(409,'Preview retrieval is already in progress')
+        if not attempt.remote_id or not attempt.request_snapshot: raise HTTPException(409,'This preview has no recoverable RunPod job and request snapshot')
+        if not paid_generation_enabled() or not os.environ.get('RUNPOD_API_KEY'):
+            raise HTTPException(403,'Enable paid generation and configure the RunPod credential before retrieving this job')
+        try: snapshot=RunpodPreviewSnapshot.model_validate_json(attempt.request_snapshot)
+        except ValueError as exc: raise HTTPException(409,'The saved preview request cannot be validated') from exc
+        remote_id=attempt.remote_id
+        attempt.recovery_owner=owner;attempt.recovery_until=now+timedelta(minutes=30);attempt.reviewed_at=None
+        db.commit()
+    folder=ROOT/'cache';temporary=None
+    def checkpoint():
+        with Session() as db:
+            current=db.get(PaidVoicePreviewAttempt,token)
+            if not current or current.recovery_owner!=owner or not current.recovery_until or current.recovery_until<=datetime.now(timezone.utc).replace(tzinfo=None):
+                raise RuntimeError('Preview retrieval lease expired')
+    def validate_existing(path):
+        if path.is_symlink() or not path.is_file(): raise RuntimeError('Preview storage is unavailable')
+        with path.open('rb') as stream: content=stream.read(MAX_BYTES+1)
+        if len(content)>MAX_BYTES: raise RuntimeError('Preview audio is too large')
+        validate_wav(content)
+    try:
+        if folder.is_symlink(): raise RuntimeError('Preview storage is unavailable')
+        folder.mkdir(parents=True,exist_ok=True)
+        target=folder/('paid-preview-'+token+'.wav')
+        checkpoint()
+        if target.exists() or target.is_symlink(): validate_existing(target)
+        else:
+            with tempfile.NamedTemporaryFile(dir=folder,prefix='.paid-preview-resume-',suffix='.wav',delete=False) as handle:
+                temporary=Path(handle.name)
+            temporary.unlink()
+            with provider_slot('voice',checkpoint):
+                RunpodVoiceProvider(snapshot.voice_map).synthesize(snapshot.content,snapshot.voice,temporary,snapshot.emotion,snapshot.speed,
+                    checkpoint,remote_id=remote_id,on_response=lambda metadata:None)
+            checkpoint()
+            try: os.link(temporary,target)
+            except FileExistsError: validate_existing(target)
+        checkpoint()
+        with Session() as db:
+            changed=db.execute(update(PaidVoicePreviewAttempt).where(PaidVoicePreviewAttempt.token==token,
+                PaidVoicePreviewAttempt.recovery_owner==owner).values(status='completed',reviewed_at=None,recovery_owner=None,recovery_until=None))
+            if not changed.rowcount: db.rollback();raise RuntimeError('Preview retrieval state changed')
+            db.commit();attempt=db.get(PaidVoicePreviewAttempt,token);return paid_preview_result(attempt)
+    except Exception as exc:
+        logging.warning('RunPod preview retrieval failed: %s',type(exc).__name__)
+        with Session() as db:
+            db.execute(update(PaidVoicePreviewAttempt).where(PaidVoicePreviewAttempt.token==token,
+                PaidVoicePreviewAttempt.recovery_owner==owner,PaidVoicePreviewAttempt.status!='completed')
+                .values(status='uncertain',reviewed_at=None,recovery_owner=None,recovery_until=None))
+            db.commit()
+        raise HTTPException(502,'Preview retrieval failed. The existing RunPod job may still be billable; check its status before trying again.') from exc
     finally:
         if temporary: temporary.unlink(missing_ok=True)
 
@@ -1939,6 +2020,8 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
             except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
             model={'voice_preview':PaidVoicePreviewAttempt,'director':PaidDirectorAttempt,'sound':PaidSoundAttempt}[kind]
             record=require(db,model,key)
+            if kind=='voice_preview' and record.recovery_until and record.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None):
+                raise HTTPException(409,'Wait until preview retrieval is inactive before reviewing its exposure')
             if record.status=='intent' and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
                 raise HTTPException(409,'This request may still be running. Check again later before reviewing it.')
         if record.reviewed_at is None:

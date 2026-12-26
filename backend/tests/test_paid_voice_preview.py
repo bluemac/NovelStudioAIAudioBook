@@ -175,3 +175,145 @@ def test_reviewed_abandoned_preview_does_not_block_new_request(client,monkeypatc
     path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json()
     body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
     assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==200
+
+
+def test_runpod_preview_retrieves_existing_remote_job_without_new_submission(client,monkeypatch,configured):
+    from backend.providers import runpod_voice
+    from backend.models import Character
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append((text,voice,emotion,remote_id,dict(self.voice_map)))
+        if remote_id is None:
+            on_submitted('synthetic-job');raise TimeoutError('synthetic timeout')
+        assert remote_id=='synthetic-job';check();output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate?emotion=fear').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True,'emotion':'fear'}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    before=client.get(f'/api/paid-voice-previews/{key}').json()
+    assert before['status']=='uncertain' and before['can_resume'] is True and before['remote_id']=='synthetic-job'
+    assert 'request_snapshot' not in before and 'voice_map' not in before
+    # Changed voice assignments do not alter the saved request being retrieved.
+    with Session() as db:
+        character=db.get(Character,configured['id']);character.voice_id=media.VOICES[-1];db.commit()
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:'changed-voice' for name in media.VOICES}))
+    resumed=client.post(f'/api/paid-voice-previews/{key}/resume')
+    assert resumed.status_code==200,resumed.text
+    assert resumed.json()['status']=='completed' and resumed.json()['can_resume'] is False
+    assert len(calls)==2 and calls[0][3] is None and calls[1][3]=='synthetic-job'
+    assert calls[0][:3]==calls[1][:3] and calls[0][4]==calls[1][4]
+    assert client.get(f'/api/paid-voice-previews/{key}/audio').content==b'RIFF-test-preview'
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['status']=='completed'
+    assert len(calls)==2
+
+
+def test_unknown_or_legacy_preview_cannot_be_resubmitted_by_recovery(client,configured):
+    key=str(uuid4())
+    with Session() as db:
+        db.add(PaidVoicePreviewAttempt(token=key,character_id=configured['id'],estimate_token='a'*64,
+            estimate_micros=100,status='uncertain',remote_id='synthetic-job'))
+        db.commit()
+    assert client.get(f'/api/paid-voice-previews/{key}').json()['can_resume'] is False
+    response=client.post(f'/api/paid-voice-previews/{key}/resume')
+    assert response.status_code==409 and 'snapshot' in response.text
+
+
+def test_preview_retrieval_lease_blocks_concurrent_recovery_and_review(client,monkeypatch,configured):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    entered=threading.Event();release=threading.Event();calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append(remote_id)
+        if remote_id is None: on_submitted('existing-job');raise TimeoutError('synthetic timeout')
+        entered.set();assert release.wait(5);check();output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(client.post,f'/api/paid-voice-previews/{key}/resume')
+        try:
+            assert entered.wait(5)
+            status=client.get(f'/api/paid-voice-previews/{key}').json()
+            assert status['recovery_in_progress'] is True and status['can_resume'] is False
+            assert client.post(f'/api/paid-voice-previews/{key}/resume').status_code==409
+            assert client.post(f'/api/usage/exposure/voice_preview/{key}/review',json={'checked_provider':True}).status_code==409
+            assert client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body).status_code==409
+        finally:release.set()
+        assert first.result(timeout=5).status_code==200
+    assert calls==[None,'existing-job']
+
+
+def test_stale_runpod_preview_intent_can_retrieve_known_job(client,monkeypatch,configured):
+    from datetime import datetime,timedelta,timezone
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append(remote_id)
+        if remote_id is None:on_submitted('old-job');raise TimeoutError('simulated interruption')
+        output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    with Session() as db:
+        attempt=db.get(PaidVoicePreviewAttempt,key);attempt.status='intent'
+        attempt.created_at=datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(minutes=31);db.commit()
+    assert client.get(f'/api/paid-voice-previews/{key}').json()['can_resume'] is True
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['status']=='completed'
+    assert calls==[None,'old-job']
+
+
+def test_recovery_commits_previously_written_valid_preview_without_provider_call(client,monkeypatch,configured,tmp_path):
+    import io,wave
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append(remote_id)
+        if remote_id is None:on_submitted('old-job');raise TimeoutError('simulated interruption')
+        pytest.fail('A completed local preview must not be fetched again')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    buffer=io.BytesIO()
+    with wave.open(buffer,'wb') as wav:
+        wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000);wav.writeframes(b'\0\0'*240)
+    target=tmp_path/'cache'/f'paid-preview-{key}.wav';target.write_bytes(buffer.getvalue())
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['status']=='completed'
+    assert calls==[None] and client.get(f'/api/paid-voice-previews/{key}/audio').content==buffer.getvalue()
+
+
+def test_failed_retrieval_releases_lease_and_reuses_same_remote_job(client,monkeypatch,configured):
+    from backend.providers import runpod_voice
+    monkeypatch.setenv('VOICE_PROVIDER','runpod_voice');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setenv('RUNPOD_VOICE_COST_PER_1000_CHARACTERS_USD','0.20')
+    monkeypatch.setenv('RUNPOD_VOICE_MAP',json.dumps({name:f'voice-{i}' for i,name in enumerate(media.VOICES)}))
+    calls=[]
+    def synthesize(self,text,voice,output,emotion,speed,check,*,authorize=None,remote_id=None,on_submitted=None,on_response=None):
+        calls.append(remote_id)
+        if remote_id is None:on_submitted('retry-job');raise TimeoutError('submission completed, status lost')
+        if len(calls)==2:raise TimeoutError('temporary retrieval failure')
+        output.write_bytes(b'RIFF-test-preview')
+    monkeypatch.setattr(runpod_voice.RunpodVoiceProvider,'synthesize',synthesize)
+    path=f"/api/characters/{configured['id']}/paid-voice-preview";quote=client.get(path+'/estimate').json();key=str(uuid4())
+    body={'estimate_token':quote['estimate_token'],'max_cost':'1','paid_confirmed':True}
+    assert client.post(path,headers={'Idempotency-Key':key},json=body).status_code==502
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').status_code==502
+    state=client.get(f'/api/paid-voice-previews/{key}').json()
+    assert state['status']=='uncertain' and state['can_resume'] is True and state['recovery_in_progress'] is False
+    assert client.post(f'/api/paid-voice-previews/{key}/resume').json()['status']=='completed'
+    assert calls==[None,'retry-job','retry-job']
