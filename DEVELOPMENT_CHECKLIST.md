@@ -33,6 +33,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   are editable in the scene editor, and users can add exact, unambiguous
   library matches at scene start for timing and volume review. Music mood is
   exposed as a planning note; users still assign an authorized track.
+  OpenAI Realtime speech transport is implemented with offline socket fixtures and transcript matching, but is not yet wired into settings, pricing, durable attempts, episode generation, or previews and remains unavailable in the UI.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
