@@ -31,7 +31,7 @@ from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGM
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
 from ..providers.runpod_voice import DIRECT_PREFIX as RUNPOD_VOICE_PREFIX, resolve_voice_id as resolve_runpod_voice_id
-from ..providers.openai_realtime_speech import DIRECT_PREFIX as OPENAI_VOICE_PREFIX, resolve_voice_id as resolve_openai_voice_id
+from ..providers.openai_realtime_speech import DIRECT_PREFIX as OPENAI_VOICE_PREFIX, resolve_voice_id as resolve_openai_voice_id, VOICES as OPENAI_BUILTIN_VOICES
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
 from ..jobs.state import matches_plan
@@ -860,6 +860,15 @@ def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
     by_id = {c.id: c for c in characters}
     index = name_index(db, novel_id, chapter_number)
     all_names = name_index(db, novel_id)
+    # Use the complete built-in OpenAI voice set when that is the current
+    # default. Shared slots stay preferred for portability; direct IDs extend
+    # the cast without silently changing previously assigned voices.
+    preferences = provider_selections(db)
+    default_voice = (preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system')).lower()
+    openai_settings = None
+    if default_voice == 'openai_realtime':
+        try: openai_settings = configured_voice_settings(default_voice, preferences['local_config'])
+        except ValueError: pass  # Analysis must remain possible before paid settings are complete.
     def resolve(name):
         name = name.strip()
         if not name: return name
@@ -873,6 +882,16 @@ def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
         if normalized in all_names: raise HTTPException(409, 'This name is an alias with no applicable chapter; review its known-from chapter before using it')
         used = {c.voice_id for c in characters} | {'en-us'}
         voice = next((v for v in VOICES if v not in used), [v for v in VOICES if v != 'en-us'][len(characters) % (len(VOICES) - 1)])
+        if openai_settings:
+            mapping = openai_settings.openai_realtime_voice_map
+            assigned = {resolve_openai_voice_id('en-us', mapping)}
+            assigned.update(resolve_openai_voice_id(c.voice_id, mapping) for c in characters
+                            if (c.voice_provider or default_voice) == 'openai_realtime')
+            slot = next((v for v in VOICES if v != 'en-us' and v not in used
+                         and resolve_openai_voice_id(v, mapping) not in assigned), None)
+            direct = next((v for v in sorted(OPENAI_BUILTIN_VOICES) if v not in assigned), None)
+            if slot: voice = slot
+            elif direct: voice = OPENAI_VOICE_PREFIX + direct
         character = Character(novel_id=novel_id, name=name, voice_id=voice, description='')
         db.add(character); db.flush()
         characters.append(character); by_id[character.id] = character; index[normalized] = {character.id}
@@ -1215,8 +1234,25 @@ def character_suggestions(novel_id: int, name: str = Query(min_length=1, max_len
 def characters(novel_id: int):
     with Session() as db:
         require(db, Novel, novel_id)
-        rows = db.execute(select(Character, CharacterReference.image_asset_id).outerjoin(CharacterReference, CharacterReference.character_id == Character.id).where(Character.novel_id == novel_id))
-        return [{**obj(character), 'reference_image_id': image_id} for character, image_id in rows]
+        rows = list(db.execute(select(Character, CharacterReference.image_asset_id).outerjoin(CharacterReference, CharacterReference.character_id == Character.id).where(Character.novel_id == novel_id)))
+        preferences = provider_selections(db)
+        default_voice = (preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system')).lower()
+        mapping = None
+        if any((character.voice_provider or default_voice) == 'openai_realtime' for character, _ in rows):
+            try: mapping = configured_voice_settings('openai_realtime', preferences['local_config']).openai_realtime_voice_map
+            except ValueError: pass
+        result = []
+        for character, image_id in rows:
+            identity = None
+            narrator_match = None
+            if mapping and (character.voice_provider or default_voice) == 'openai_realtime':
+                resolved = resolve_openai_voice_id(character.voice_id, mapping)
+                if resolved:
+                    identity = 'openai_realtime:' + resolved
+                    narrator_match = default_voice == 'openai_realtime' and resolved == resolve_openai_voice_id('en-us', mapping)
+            result.append({**obj(character), 'reference_image_id': image_id,
+                           'effective_voice_identity': identity, 'matches_narrator_voice': narrator_match})
+        return result
 
 @app.get('/api/characters/{character_id}/profile')
 def character_profile(character_id: int):

@@ -54,7 +54,7 @@ function readMusicMetadata(value:string) {
  catch { return {creator:'',source_description:'',license_description:'',attribution:''}; }
 }
 type Chapter={id:number,number:number,title:string,text:string,status:string,plan:string|null,plan_revision:number};
-type Character={id:number,name:string,voice_id:string,voice_provider:string|null,description:string,speaking_rate:number,reference_image_id:number|null,revision:number};
+type Character={id:number,name:string,voice_id:string,voice_provider:string|null,description:string,speaking_rate:number,reference_image_id:number|null,revision:number,effective_voice_identity?:string|null,matches_narrator_voice?:boolean|null};
 type SoundAsset={id:number,name:string,source_type:string,generation_json:string|null,creator:string,source_description:string,license_description:string,attribution:string};
 type ImageAsset={id:number,name:string};
 type SceneReference={id:number;character_name:string;label:string;angle:string;image_asset_id:number};

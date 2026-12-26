@@ -33,7 +33,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   are editable in the scene editor, and users can add exact, unambiguous
   library matches at scene start for timing and volume review. Music mood is
   exposed as a planning note; users still assign an authorized track.
-  OpenAI Realtime speech is connected to settings, episode estimates and reservations, character assignments, paid previews, and worker generation. Synthetic socket, approval, per-character voice, successful worker and uncertain-submission tests pass; provider compatibility, spoken fidelity and playback remain unverified.
+  OpenAI Realtime speech is connected to settings, episode estimates and reservations, character assignments, paid previews, and worker generation. Automatic assignment now uses up to nine distinct OpenAI voices in addition to the narrator, respecting customized shared-slot maps and preserving existing character assignments across chapters; additional characters may share voices. Synthetic socket, approval, multi-chapter voice assignment, successful worker and uncertain-submission tests pass; provider compatibility, spoken fidelity and playback remain unverified.
   OpenAI documents shutdown of the legacy Speech API models on 2027-01-06;
   new OpenAI speech work needs the supported Realtime API or another provider
   (https://developers.openai.com/api/docs/guides/text-to-speech).
