@@ -71,8 +71,9 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 - [ ] D: Complete media pipeline and usable scene/timeline and export controls.
   Per-segment subtitle overrides are saved independently of speech and used by
   the SRT pipeline in offline tests. Scene editing can split a segment at a word
-  boundary without losing source text, speaker, delivery, timing or trailing pause;
-  a custom subtitle must be reviewed and cleared before splitting. New jobs also prepare an M4A audio export;
+  boundary without losing source text, speaker, delivery, the original start offset
+  or trailing pause. Generated speech durations may change. A custom subtitle
+  must be reviewed and cleared before splitting. New jobs also prepare an M4A audio export;
   the interface checks whether each export exists. Real rendering and playback
   are deferred.
 - [ ] E: Complete pragmatic budgets, paid confirmation, recovery and persistence.
