@@ -1,6 +1,12 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {recoveryTokenFromEvent,removeOwnedRecovery} from '../src/paidTabRecovery.ts';
+import {recoveryTokenFromEvent,removeOwnedRecovery,announceRecovery} from '../src/paidTabRecovery.ts';
+
+test('announces a saved recovery record to controls in the same tab',()=>{
+ const oldWindow=globalThis.window;let received;
+ try{globalThis.window={dispatchEvent:event=>{received=event}};announceRecovery('paid:1');assert.equal(received.type,'novelstudio-recovery');assert.equal(received.detail,'paid:1')}
+ finally{globalThis.window=oldWindow}
+});
 
 test('cross-tab preview recovery observes current records without clearing another request',()=>{
  const values=new Map(),storage={getItem:key=>values.get(key)??null,removeItem:key=>values.delete(key)};
