@@ -57,6 +57,9 @@ def test_openai_episode_requires_approval_and_snapshots_configuration(client,mon
     chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'“Hello,” Mira said.'}).json()
     path=f"/api/chapters/{chapter['id']}";assert client.post(path+'/analyze').status_code==200
     character=client.get(f"/api/novels/{novel['id']}/characters").json()[0]
+    direct=client.put(f"/api/characters/{character['id']}",json={'voice_provider':'openai_realtime','voice_id':'openai:marin','expected_revision':character['revision']})
+    assert direct.status_code==200,direct.text
+    assert client.put(f"/api/characters/{character['id']}",json={'voice_provider':'system','voice_id':'openai:marin','expected_revision':direct.json()['revision']}).status_code==400
     assert client.get(f"/api/characters/{character['id']}/voice-preview").status_code==403
     assert client.get('/api/providers/status').json()['voice']['status']=='configured'
     quote=client.get(path+'/estimate').json();assert quote['paid_required'] and quote['voice_segment_count']==2
@@ -67,6 +70,7 @@ def test_openai_episode_requires_approval_and_snapshots_configuration(client,mon
     with Session() as db:
         job=db.get(Job,accepted.json()['id']);assert json.loads(job.voice_config)['provider']=='openai_realtime'
         assert 'fixture' not in job.voice_config
+        assert json.loads(job.voices_snapshot)['Mira']=='openai:marin'
     assert client.post(f"/api/jobs/{accepted.json()['id']}/cancel").status_code==200
 
 
@@ -129,3 +133,10 @@ def test_openai_worker_does_not_resubmit_uncertain_speech(client,monkeypatch,tmp
     result=client.get(f'/api/jobs/{job}').json()
     assert result['status']=='failed' and 'automatic resubmission is disabled' in result['error']
     assert len(calls)==1
+
+
+def test_direct_openai_voice_ids_use_only_supported_voices():
+    from backend.providers.openai_realtime_speech import resolve_voice_id,DEFAULT_VOICE_MAP
+    assert resolve_voice_id('openai:marin',DEFAULT_VOICE_MAP)=='marin'
+    assert resolve_voice_id('openai:not-supported',DEFAULT_VOICE_MAP) is None
+    assert resolve_voice_id('en-us',DEFAULT_VOICE_MAP)=='alloy'

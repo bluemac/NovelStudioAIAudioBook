@@ -30,9 +30,9 @@ def paid_voice_quote(plan, voices: dict[str, str], rates: dict[str, float], defa
                 pricing = RunpodVoiceSettings(voice_map=settings.runpod_voice_map,
                     micros_per_1000_characters=settings.runpod_micros_per_1000_characters)
             else:
-                from ...providers.openai_realtime_speech import OpenAIRealtimeSettings
+                from ...providers.openai_realtime_speech import OpenAIRealtimeSettings, resolve_voice_id
                 pricing=OpenAIRealtimeSettings(voice_map=settings.openai_realtime_voice_map,max_cost_micros=settings.openai_realtime_max_cost_micros)
-                if voice not in pricing.voice_map or not 0.65<=speed<=1.5:raise ValueError('OpenAI voice mapping or speed is invalid')
+                if not resolve_voice_id(voice,pricing.voice_map) or not 0.65<=speed<=1.5:raise ValueError('OpenAI voice mapping or speed is invalid')
             amount = pricing.estimate_segment_micros(segment.text)
             total += amount
             if total > 1_000_000_000_000: raise ValueError('Voice estimate is too large')

@@ -31,6 +31,7 @@ from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGM
 from ..providers.voice import configured_voice_settings, effective_piper_revision, voice_provider
 from ..providers.elevenlabs_voice import DIRECT_PREFIX, resolve_voice_id
 from ..providers.runpod_voice import DIRECT_PREFIX as RUNPOD_VOICE_PREFIX, resolve_voice_id as resolve_runpod_voice_id
+from ..providers.openai_realtime_speech import DIRECT_PREFIX as OPENAI_VOICE_PREFIX, resolve_voice_id as resolve_openai_voice_id
 from ..agents.continuity.memory import context_for_chapter, possible_overlaps, pair_signature
 from ..agents.continuity.extraction import configured_extractor, validate_sources
 from ..jobs.state import matches_plan
@@ -1524,7 +1525,8 @@ def update_character(character_id: int, data: CharacterUpdate):
         provider=(provider or provider_selections(db)['voice'] or os.environ.get('VOICE_PROVIDER','system')).lower()
         direct_eleven=resolve_voice_id(data.voice_id,{}) if data.voice_id.startswith(DIRECT_PREFIX) else None
         direct_runpod=resolve_runpod_voice_id(data.voice_id,{}) if data.voice_id.startswith(RUNPOD_VOICE_PREFIX) else None
-        if data.voice_id not in VOICES and not ((provider=='elevenlabs' and direct_eleven) or (provider=='runpod_voice' and direct_runpod)):
+        direct_openai=resolve_openai_voice_id(data.voice_id,{}) if data.voice_id.startswith(OPENAI_VOICE_PREFIX) else None
+        if data.voice_id not in VOICES and not ((provider=='elevenlabs' and direct_eleven) or (provider=='runpod_voice' and direct_runpod) or (provider=='openai_realtime' and direct_openai)):
             raise HTTPException(400, 'Choose a shared voice slot or a valid voice ID for the selected provider')
         values={'description':data.description, 'voice_id':data.voice_id, 'revision':Character.revision+1}
         if data.speaking_rate is not None: values['speaking_rate']=data.speaking_rate
@@ -1549,6 +1551,8 @@ def voice_preview_configuration(character_id: int, emotion: VoicePreviewEmotion 
         raise HTTPException(400, 'This character uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
     if voice.startswith(RUNPOD_VOICE_PREFIX) and voice_settings.provider!='runpod_voice':
         raise HTTPException(400, 'This character uses a RunPod voice ID; select RunPod or choose a shared voice slot')
+    if voice.startswith(OPENAI_VOICE_PREFIX) and voice_settings.provider!='openai_realtime':
+        raise HTTPException(400, 'This character uses an OpenAI voice ID; select OpenAI or choose a shared voice slot')
     content = f'I am {name}. This is a preview of my voice.'
     key = hashlib.sha256(('voice-preview-v2:' + voice + ':' + str(rate) + ':' + content).encode()).hexdigest()
     if voice_settings.provider != 'system': key = hashlib.sha256((key + voice_settings.cache_json()).encode()).hexdigest()
@@ -1590,7 +1594,7 @@ def paid_preview_quote(db, character_id, emotion='neutral'):
         elif settings.provider == 'openai_realtime':
             from ..providers.openai_realtime_speech import OpenAIRealtimeSettings
             pricing=OpenAIRealtimeSettings(voice_map=settings.openai_realtime_voice_map,max_cost_micros=settings.openai_realtime_max_cost_micros)
-            if character.voice_id not in pricing.voice_map or not 0.65<=character.speaking_rate<=1.5: raise ValueError('Voice mapping or speed is invalid')
+            if not resolve_openai_voice_id(character.voice_id,pricing.voice_map) or not 0.65<=character.speaking_rate<=1.5: raise ValueError('Voice mapping or speed is invalid')
         else: raise ValueError('Select a supported paid voice provider')
         amount = pricing.estimate_segment_micros(content)
         monthly_limit = configured_monthly_limit()
@@ -2271,6 +2275,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
                 raise HTTPException(400, f'{c.name} uses an ElevenLabs voice ID; select ElevenLabs or choose a shared voice slot')
             if c.name in speakers and c.voice_id.startswith(RUNPOD_VOICE_PREFIX) and (c.voice_provider or voice_settings.provider) != 'runpod_voice':
                 raise HTTPException(400, f'{c.name} uses a RunPod voice ID; select RunPod or choose a shared voice slot')
+            if c.name in speakers and c.voice_id.startswith(OPENAI_VOICE_PREFIX) and (c.voice_provider or voice_settings.provider) != 'openai_realtime':
+                raise HTTPException(400, f'{c.name} uses an OpenAI voice ID; select OpenAI or choose a shared voice slot')
             if not c.voice_provider or c.name not in speakers or c.name == 'Narrator': continue
             if c.voice_provider not in provider_configs:
                 provider_configs[c.voice_provider] = configured_voice_settings(c.voice_provider, preferences['local_config']).model_dump(mode='json')

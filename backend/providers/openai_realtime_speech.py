@@ -20,6 +20,13 @@ VOICES=frozenset({'alloy','ash','ballad','coral','echo','sage','shimmer','verse'
 MAX_AUDIO_BYTES=25*1024*1024
 MAX_EVENT_BYTES=2*1024*1024
 DEFAULT_VOICE_MAP=dict(zip(media.VOICES,('alloy','ash','ballad','coral','echo','sage')))
+DIRECT_PREFIX='openai:'
+
+def resolve_voice_id(voice, voice_map):
+    if voice.startswith(DIRECT_PREFIX):
+        value=voice[len(DIRECT_PREFIX):]
+        return value if value in VOICES else None
+    return voice_map.get(voice)
 
 class OpenAIRealtimeSettings(BaseModel):
     voice_map: dict[str,str] = Field(default_factory=lambda:dict(DEFAULT_VOICE_MAP))
@@ -97,6 +104,6 @@ class OpenAIRealtimeVoiceProvider:
     def __init__(self,voice_map,authorize):
         self.voice_map=voice_map;self.authorize=authorize
     def synthesize(self,text,voice,output,emotion,speed,check_cancel):
-        mapped=self.voice_map.get(voice)
+        mapped=resolve_voice_id(voice,self.voice_map)
         if not mapped:raise ValueError('The voice slot has no OpenAI voice mapping')
         return OpenAIRealtimeSpeech().synthesize(text,mapped,output,check_cancel,authorize=self.authorize,speed=speed,emotion=emotion)
