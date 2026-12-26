@@ -204,7 +204,10 @@ def test_long_indexed_chapter_is_batched_and_source_is_preserved(monkeypatch):
     result = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, '\n\n'.join(paragraphs), 'fantasy')
     assert len(sent) > 1
     assert [scene.segments[0].text for scene in result.scenes] == paragraphs
-    assert [scene['index'] for batch in sent for scene in batch] == list(range(15))
+    assert sorted({scene['index'] for batch in sent for scene in batch}) == list(range(15))
+    for index,paragraph in enumerate(paragraphs):
+        excerpts=[segment['text'] for batch in sent for scene in batch if scene['index']==index for segment in scene['segments']]
+        assert ''.join(excerpts)==paragraph
 
 
 def test_model_cannot_annotate_another_batch(monkeypatch):
@@ -216,15 +219,18 @@ def test_model_cannot_annotate_another_batch(monkeypatch):
         OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, '\n\n'.join(['x' * 5000] * 5), 'fantasy')
 
 
-def test_oversized_scene_uses_bounded_sample_without_changing_text(monkeypatch):
+def test_oversized_scene_uses_bounded_excerpts_without_changing_text(monkeypatch):
     source = 'A' * 200000
+    excerpts=[]
     def post(url, **kwargs):
         scenes = json.loads(kwargs['json']['messages'][1]['content'])['scenes']
         assert len(scenes[0]['segments'][0]['text']) < len(source)
+        excerpts.extend(segment['text'] for scene in scenes for segment in scene['segments'])
         return fake_response({'scenes': [{'index': 0, 'description': 'Scene', 'visual_prompt': 'Sky'}]})
     monkeypatch.setattr('backend.providers.director.bounded_post', post)
     plan = OllamaDirector('http://localhost:11434', 'test', mode='indexed').analyze(1, source, 'fantasy')
     assert plan.scenes[0].segments[0].text == source
+    assert ''.join(excerpts)==source
 def test_indexed_batches_respect_response_scene_limit():
     from types import SimpleNamespace
     from backend.providers.director import indexed_batches
@@ -237,9 +243,10 @@ def test_indexed_batch_size_is_bounded_for_astral_unicode():
     from types import SimpleNamespace
     from backend.providers.director import indexed_batches, MAX_INDEXED_REQUEST_CHARS, MAX_INDEXED_SCENE_CHARS
     plan=SimpleNamespace(scenes=[SimpleNamespace(segments=[SimpleNamespace(kind='narration',text='🐉'*10000)])])
-    batch=next(indexed_batches(plan))
-    assert len(json.dumps(batch,ensure_ascii=True))<=MAX_INDEXED_REQUEST_CHARS
-    assert len(json.dumps(batch[0],ensure_ascii=True))<=MAX_INDEXED_SCENE_CHARS
+    batches=list(indexed_batches(plan))
+    assert all(len(json.dumps(batch,ensure_ascii=True))<=MAX_INDEXED_REQUEST_CHARS for batch in batches)
+    assert all(len(json.dumps(scene,ensure_ascii=True))<=MAX_INDEXED_SCENE_CHARS for batch in batches for scene in batch)
+    assert ''.join(segment['text'] for batch in batches for scene in batch for segment in scene['segments'])=='🐉'*10000
 
 
 def test_dialogue_dense_scene_sends_all_segments_across_bounded_batches(monkeypatch):
@@ -363,3 +370,41 @@ def test_indexed_model_cannot_override_conflicting_explicit_thought_tags(monkeyp
     plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,'Mira thought, “Run,” Kora thought.','fantasy')
     thought=next(item for item in plan.scenes[0].segments if item.kind=='thought')
     assert thought.speaker=='Narrator'
+
+
+def test_long_segment_all_excerpts_reach_director_without_rewriting(monkeypatch):
+    sent=[]
+    def post(url, **kwargs):
+        scenes=json.loads(kwargs['json']['messages'][1]['content'])['scenes']
+        assert len(json.dumps(scenes,ensure_ascii=True))<=MAX_INDEXED_REQUEST_CHARS
+        for scene in scenes:
+            assert len(json.dumps(scene,ensure_ascii=True))<=MAX_INDEXED_SCENE_CHARS
+            sent.extend(scene['segments'])
+        return fake_response({'scenes':[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky',
+            'segments':[{'index':segment['index'],'emotion':'fear'} for segment in scene['segments']]} for scene in scenes]})
+    from backend.providers.director import MAX_INDEXED_SCENE_CHARS
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    source=' '.join(['The dragon crossed the valley.']*100)+' Rowan watched the stars.'
+    plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy')
+    assert len(sent)>1 and all(item['index']==0 for item in sent)
+    assert ''.join(item['text'] for item in sent)==source
+    assert [item['part'] for item in sent]==list(range(1,len(sent)+1))
+    assert all(item['parts']==len(sent) for item in sent)
+    assert plan.scenes[0].segments[0].text==source
+    assert plan.scenes[0].segments[0].emotion=='fear'
+
+
+def test_disagreeing_excerpt_speakers_require_review(monkeypatch):
+    count=0
+    def post(url, **kwargs):
+        nonlocal count
+        scenes=json.loads(kwargs['json']['messages'][1]['content'])['scenes'];count+=1
+        return fake_response({'scenes':[{'index':scene['index'],'description':'Scene','visual_prompt':'Sky',
+            'segments':[{'index':segment['index'],'speaker':'Rowan' if count==1 else 'Mira','emotion':'neutral'}
+                        for segment in scene['segments']]} for scene in scenes]})
+    monkeypatch.setattr('backend.providers.director.bounded_post',post)
+    source='Rowan and Mira stood together. “'+('Listen carefully, '*150)+'”'
+    plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy')
+    dialogue=next(segment for segment in plan.scenes[0].segments if segment.kind=='dialogue')
+    assert dialogue.speaker_needs_review
+    assert dialogue.speaker in ('Rowan','Mira')

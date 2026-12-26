@@ -7,9 +7,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
 
 - [ ] A: Improve Director attribution and preservation; novel import and reviewed,
   chapter-indexed continuity. Local chat continuity extraction and its Settings
-  selection are implemented with synthetic tests. Indexed Director batching now
-  covers every segment in dialogue-dense scenes; long individual segments remain
-  sampled and real model quality is unverified. Model-inferred speakers now
+  selection are implemented with synthetic tests. Indexed Director batching now covers every segment and every excerpt of long segments. Disagreeing speaker suggestions across excerpts require review, and paid estimates include each request. Real model quality is unverified. Model-inferred speakers now
   carry an editable review marker through timeline saves; old plans are not
   retroactively marked. Full-plan source checks allow omitted speech quote
   delimiters while retaining quoted narration; the editor comparison follows

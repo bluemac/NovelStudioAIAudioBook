@@ -59,3 +59,6 @@ def test_runpod_director_quote_binds_source_and_prices_without_network(monkeypat
     long_a,_=estimate_runpod_director(1,'A'*1000+'x','fantasy',[],director,pricing)
     long_b,_=estimate_runpod_director(1,'A'*1000+'y','fantasy',[],director,pricing)
     assert long_a['estimate_token']!=long_b['estimate_token']
+    long_quote,long_batches=estimate_runpod_director(1,'A'*5000,'fantasy',[],director,pricing)
+    assert long_quote['request_count']==len(long_batches)==3
+    assert long_quote['estimated_micros']>first['estimated_micros']
