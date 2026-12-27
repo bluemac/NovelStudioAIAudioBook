@@ -5,6 +5,7 @@ import hashlib
 import tempfile
 import shutil
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -72,13 +73,24 @@ from ..services.recurring import router as recurring_router, validate_occurrence
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
 app.include_router(recurring_router)
 
+def allowed_browser_hosts():
+    hosts = {'localhost', '127.0.0.1', '::1'}
+    address = os.environ.get('NOVELSTUDIO_LAN_IP', '')
+    if address:
+        try:
+            ip = ipaddress.ip_address(address)
+            if ip.is_private and not ip.is_unspecified: hosts.add(str(ip))
+        except ValueError:
+            pass
+    return hosts
+
 def local_browser_origin(origin: str) -> bool:
     """Accept local browser origins without trusting arbitrary DNS names."""
     try:
         parsed = urlsplit(origin)
         if parsed.port is not None and not 1 <= parsed.port <= 65535:
             return False
-        return (parsed.scheme in ('http', 'https') and parsed.hostname in ('localhost', '127.0.0.1', '::1')
+        return (parsed.scheme in ('http', 'https') and parsed.hostname in allowed_browser_hosts()
                 and not parsed.username and not parsed.password and parsed.path == ''
                 and not parsed.query and not parsed.fragment)
     except ValueError:
@@ -93,7 +105,7 @@ def local_host_header(headers) -> bool:
         parsed = urlsplit('http://' + values[0])
         if parsed.port is not None and not 1 <= parsed.port <= 65535:
             return False
-        return (parsed.hostname in ('localhost', '127.0.0.1', '::1')
+        return (parsed.hostname in allowed_browser_hosts()
                 and parsed.path == '' and not parsed.query and not parsed.fragment)
     except ValueError:
         return False

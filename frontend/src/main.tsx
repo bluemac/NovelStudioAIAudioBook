@@ -1,3 +1,4 @@
+import './secureUuid';
 import CreateCharacter from './CreateCharacter';
 import EpisodeExports from './EpisodeExports';
 import ExistingVoicePreview from './ExistingVoicePreview';

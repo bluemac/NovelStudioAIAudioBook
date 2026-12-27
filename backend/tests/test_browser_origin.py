@@ -56,3 +56,13 @@ def test_loopback_hosts_are_accepted(client, host):
 def test_duplicate_host_headers_are_rejected():
     from starlette.datastructures import Headers
     assert not local_host_header(Headers(raw=[(b'host', b'localhost'), (b'host', b'evil.example')]))
+
+
+def test_explicit_private_lan_address_allows_only_that_address(monkeypatch):
+    from starlette.datastructures import Headers
+    monkeypatch.setenv('NOVELSTUDIO_LAN_IP','192.168.1.152')
+    assert local_browser_origin('http://192.168.1.152:5173')
+    assert local_host_header(Headers({'host':'192.168.1.152:5173'}))
+    assert not local_browser_origin('http://192.168.1.153:5173')
+    monkeypatch.setenv('NOVELSTUDIO_LAN_IP','example.com')
+    assert not local_browser_origin('http://example.com:5173')
