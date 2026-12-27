@@ -87,25 +87,23 @@ def get_cast_review(identifier:int):
             from ..models import Chapter
             from ..schemas import Plan
             from ..services.characters import name_index, normalize_name
-            from ..services.dialogue_clip_matching import find_dialogue_clips
+            from ..services.cast_suggestions import suggest_cast_groups
             data['result']=json.loads(job.cast_groups_json or '{}')
             data['assignments']=json.loads(job.cast_assignments_json or '{}')
-            dialogue=[]
+            script=[]
             for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==job.novel_id,Chapter.plan.is_not(None)).order_by(Chapter.number).limit(200)):
                 try:plan=Plan.model_validate_json(chapter.plan)
                 except ValueError:continue
                 index=name_index(db,job.novel_id,chapter.number)
                 for scene in plan.scenes:
                     for segment in scene.segments:
-                        if segment.kind!='dialogue' or segment.speaker_needs_review or segment.director_needs_review:continue
-                        ids=index.get(normalize_name(segment.speaker),set())
-                        if len(ids)==1:dialogue.append({'character_id':next(iter(ids)),'text':segment.text})
-            clips=find_dialogue_clips(json.loads(job.timings_json or '[]'),dialogue)
-            suggestions={}
-            for character_id,clip in clips.items():
-                matching=[group['id'] for group in data['result'].get('groups',[]) if any(segment['start']<clip['end'] and clip['start']<segment['end'] for segment in group['segments'])]
-                if len(matching)==1:suggestions.setdefault(str(matching[0]),[]).append(character_id)
-            data['suggestions']={group:ids[0] for group,ids in suggestions.items() if len(ids)==1}
+                        if segment.speaker_needs_review or segment.director_needs_review:continue
+                        if segment.kind=='narration' and normalize_name(segment.speaker)==normalize_name('Narrator'):
+                            script.append({'role':'narrator','text':segment.text})
+                        elif segment.kind=='dialogue':
+                            ids=index.get(normalize_name(segment.speaker),set())
+                            if len(ids)==1:script.append({'role':next(iter(ids)),'text':segment.text})
+            data['suggestions']=suggest_cast_groups(data['result'].get('groups',[]),script)
         return data
 
 from typing import Literal

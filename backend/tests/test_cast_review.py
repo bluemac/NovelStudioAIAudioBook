@@ -29,7 +29,7 @@ def test_cast_review_upload_group_assign_clip_and_delete(client,monkeypatch):
     monkeypatch.setattr(cast_grouping,'group_speech',lambda audio,timings:{'groups':[{'id':1,'segments':timings}],'ungrouped':[],'truncated':False})
     assert transcription.claim_transcription()==job['id'];transcription.execute_transcription(job['id'])
     review_url=f"/api/video-transcriptions/{job['id']}/cast-review"
-    review=client.get(review_url).json();assert review['status']=='completed' and review['result']['groups'][0]['id']==1 and review['suggestions']=={'1':character['id']}
+    review=client.get(review_url).json();assert review['status']=='completed' and review['result']['groups'][0]['id']==1 and review['suggestions']=={'1':character['id']} and review['assignments']=={}
     with Session() as db:
         saved=db.get(VideoTranscription,job['id']);assert saved.source_path is None;audio=ROOT/saved.cast_audio_path
     assert audio.is_file()
@@ -37,6 +37,10 @@ def test_cast_review_upload_group_assign_clip_and_delete(client,monkeypatch):
     assert client.put(assign,json={'character_id':outsider['id']}).status_code==400
     assert client.put(assign,json={'character_id':character['id']}).json()['character_id']==character['id']
     assert client.get(review_url).json()['assignments']=={'1':character['id']}
+    with Session() as db:
+        c=db.get(Chapter,chapter);plan=json.loads(c.plan);plan['scenes'][0]['segments'][0].update(kind='narration',speaker='Narrator');c.plan=json.dumps(plan);db.commit()
+    assert client.get(review_url).json()['suggestions']=={'1':'narrator'}
+    assert client.get(review_url).json()['assignments']=={'1':character['id']}  # Existing matches remain untouched.
     assert client.put(assign,json={'character_id':'narrator'}).json()['character_id']=='narrator'
     assert client.get(review_url).json()['assignments']=={'1':'narrator'}
     assert client.put(assign,json={'character_id':None}).status_code==200
