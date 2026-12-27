@@ -214,6 +214,7 @@ class LocalProviderConfig(BaseModel):
     ollama_url: str | None = Field(default=None, max_length=300)
     ollama_model: str | None = Field(default=None, max_length=200)
     vision_model: str | None = Field(default=None, max_length=200)
+    dialogue_model: str | None = Field(default=None, max_length=200)
     local_chat_url: str | None = Field(default=None, max_length=300)
     local_chat_model: str | None = Field(default=None, max_length=200)
     voice_local_url: str | None = Field(default=None, max_length=300)
@@ -270,7 +271,7 @@ class LocalProviderConfig(BaseModel):
         except ValueError as exc: raise ValueError('Local URL has an invalid port') from exc
         return value.rstrip('/')
 
-    @field_validator('ollama_model', 'vision_model', 'local_chat_model', 'voice_local_model_revision', 'comfyui_checkpoint', 'comfyui_model_revision', 'video_local_model_revision', 'video_comfy_checkpoint', 'lip_sync_model_revision', 'sound_local_model_revision', 'piper_engine_revision')
+    @field_validator('ollama_model', 'vision_model', 'dialogue_model', 'local_chat_model', 'voice_local_model_revision', 'comfyui_checkpoint', 'comfyui_model_revision', 'video_local_model_revision', 'video_comfy_checkpoint', 'lip_sync_model_revision', 'sound_local_model_revision', 'piper_engine_revision')
     @classmethod
     def clean_local_value(cls, value): return value.strip() or None if value is not None else None
 

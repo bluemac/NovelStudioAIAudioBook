@@ -1280,6 +1280,40 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
         if mode=='preserve':
             save_director_proposals(db,chapter,getattr(director,'generated_facts',[]));db.commit()
         return plan
+class AutomaticDialogueRequest(BaseModel):
+    expected_revision:int=Field(ge=0,le=9223372036854775806)
+    plan:Plan
+
+@app.post('/api/chapters/{chapter_id}/automatic-dialogue')
+def automatic_dialogue(chapter_id:int,data:AutomaticDialogueRequest):
+    from ..agents.director.dialogue_pass import collect_lines, local_annotations, apply_annotations
+    from ..services.reference_vision import VisionBusyError
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        if chapter.plan_revision!=data.expected_revision:raise HTTPException(409,'The plan changed; reload before directing dialogue.')
+        if any(scene.chapter_id!=chapter_id for scene in data.plan.scenes):raise HTTPException(400,'Scene chapter ID mismatch.')
+        require_manageable_plan(data.plan)
+        index=name_index(db,chapter.novel_id,chapter.number)
+        character_names={c.id:c.name for c in db.scalars(select(Character).where(Character.novel_id==chapter.novel_id))}
+        names={name:character_names[next(iter(ids))] for name,ids in index.items() if len(ids)==1 and next(iter(ids)) in character_names}
+        display_names=sorted(set(names.values()),key=str.casefold)[:100]
+        config=provider_selections(db)['local_config']
+    try:
+        lines,skipped=collect_lines(data.plan)
+        if not lines:raise ValueError('No eligible narration was found. Existing dialogue and subtitle overrides are preserved.')
+        annotations=local_annotations(lines,display_names,config)
+        plan,count=apply_annotations(data.plan,lines,annotations,names)
+        if not count:raise ValueError('The local model did not identify exact, attributable dialogue. No plan was saved; review the text or try a different local model.')
+    except VisionBusyError as exc:raise HTTPException(409,str(exc)) from exc
+    except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+    except Exception as exc:
+        logging.warning('Local dialogue analysis failed: %s',type(exc).__name__)
+        raise HTTPException(503,'Local dialogue analysis failed. Check Ollama and the installed dialogue model; no plan was saved.') from exc
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        version=persist_plan_revision(db,chapter,plan,data.expected_revision)
+    return {'chapter_id':chapter_id,'current_revision':version,'dialogue_segments':count,'skipped_narration_segments':skipped}
+
 @app.put('/api/chapters/{chapter_id}/plan')
 def save_plan(chapter_id: int, plan: Plan):
     with Session() as db:
