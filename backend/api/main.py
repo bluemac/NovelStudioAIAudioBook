@@ -1284,6 +1284,44 @@ def save_plan(chapter_id: int, plan: Plan):
         chapter = require(db, Chapter, chapter_id)
         persist_plan_revision(db, chapter, plan, chapter.plan_revision)
         return plan
+class CharacterCandidateRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=200000)
+
+class CharacterCandidateImport(BaseModel):
+    names: list[CharacterCreate] = Field(min_length=1, max_length=100)
+
+@app.post('/api/novels/{novel_id}/character-candidates')
+def character_candidates(novel_id: int, data: CharacterCandidateRequest):
+    from ..services.character_candidates import extract_candidates
+    with Session() as db:
+        require(db, Novel, novel_id)
+        existing = name_index(db, novel_id)
+        return [{**candidate, 'already_exists': normalize_name(candidate['name']) in existing}
+                for candidate in extract_candidates(data.text)]
+
+@app.post('/api/novels/{novel_id}/character-candidates/import')
+def import_character_candidates(novel_id: int, data: CharacterCandidateImport):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        require(db, Novel, novel_id)
+        characters = list(db.scalars(select(Character).where(Character.novel_id == novel_id)))
+        index = name_index(db, novel_id)
+        preferences = provider_selections(db)
+        default_voice = (preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system')).lower()
+        settings = None
+        if default_voice == 'openai_realtime':
+            try: settings = configured_voice_settings(default_voice, preferences['local_config'])
+            except ValueError: pass
+        added=[]; skipped=[]
+        for item in data.names:
+            name=item.name; normalized=normalize_name(name)
+            if normalized == normalize_name('Narrator') or normalized in index:
+                skipped.append(name); continue
+            character=create_character_with_voice(db, novel_id, name, characters, default_voice, settings)
+            characters.append(character); index[normalized]={character.id}; added.append({'id':character.id,'name':character.name})
+        db.commit()
+        return {'added':added,'skipped':skipped}
+
 @app.get('/api/novels/{novel_id}/character-suggestions')
 def character_suggestions(novel_id: int, name: str = Query(min_length=1, max_length=200)):
     with Session() as db:
