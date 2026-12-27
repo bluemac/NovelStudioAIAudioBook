@@ -1,0 +1,16 @@
+# Live verification — authorization required
+
+These checks were deliberately **not** performed during development. Use a short original sample, authorized media and voices, and a separately approved budget. External charges may exceed estimates. Stop and inspect the provider dashboard and billing if any submission is uncertain; do not create a replacement until its status is understood.
+
+1. **Clean Mac startup:** install Docker Desktop, copy `.env.example` only if `.env` does not exist, run `docker compose up --build`, open the app and API documentation, restart, and confirm a project survives. Verify worker and migrations on the intended Mac.
+2. **Project and text:** create a novel, import an authorized TXT, EPUB and PDF, review chapter boundaries, correct a chapter before analysis, and confirm saved changes after restart. Check scanned/blank PDF pages manually.
+3. **Director and continuity:** configure the intended local or approved paid Director. Analyze the sample in preserve mode; compare every word and speaker, correct the plan, review continuity suggestions, and check earlier chapters do not receive later facts. Confirm actual model quality and output on representative chapters.
+4. **Voices:** choose licensed or original synthetic voices for narrator and at least two characters, separately approve any paid previews, play previews, generate episode segments, and listen for voice consistency, delivery and exact spoken text.
+5. **Images and references:** configure the chosen image provider and, if using RunPod, an appropriate serverless ComfyUI endpoint/checkpoint. Approve the estimate; generate a character reference and several scenes, verify the reference is actually used where supported, and compare identities. Regenerate one scene and confirm other assets remain reusable.
+6. **Sound and music:** assign an authorized music track and effects; if desired, separately approve a generated sound effect. Play individual cues and the finished mix; inspect timing, ducking, levels and clipping.
+7. **Economy render:** explicitly authorize an actual render. Generate a short episode at a final resolution; play the MP4 through to the end, check measured synchronization, transitions, aspect ratio and subtitles, and export MP4, MP3, M4A and SRT. Verify files independently after restarting the application.
+8. **Animation and optional lip sync:** after a separate budget approval, generate one short configured animation clip and inspect output, provider billing, continuity and timing. Check the configured Runway output host if applicable. If a trusted lip-sync service is configured, test an eligible single-dialogue, single-clip scene with authorized assets.
+9. **Failure and recovery:** using a low-cost authorized test, interrupt a known remote task and check that recovery polls the recorded ID. For an unknown submission, verify the application does not automatically resubmit and reconcile provider billing before any new request.
+10. **Backup and restore:** with a disposable project and a separately chosen backup location, follow the README storage instructions and verify restored database and assets on the target host.
+
+Record the provider, model/version, date, host, observed result, actual bill and playback results. Simulated tests do not establish any of these results.

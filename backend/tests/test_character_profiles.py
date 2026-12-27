@@ -107,3 +107,21 @@ def test_relationship_notes_persist_and_legacy_profile_saves_do_not_erase_them(c
     assert reloaded['appearance'] == 'Dark hair' and reloaded['relationships'] == 'Sister of Rowan'
     cleared = client.put(url, json={'relationships':'','expected_revision':legacy.json()['revision']})
     assert cleared.status_code == 200 and cleared.json()['relationships'] == ''
+
+
+def test_manual_character_creation_assigns_voices_and_reuses_names_in_plans(client):
+    novel=client.post('/api/novels',json={'title':'Manual cast'}).json()
+    base=f"/api/novels/{novel['id']}"
+    first=client.post(base+'/characters',json={'name':'  Mira  '})
+    second=client.post(base+'/characters',json={'name':'Rowan'})
+    assert first.status_code==second.status_code==201
+    assert first.json()['name']=='Mira' and first.json()['voice_id']!=second.json()['voice_id']
+    assert client.post(base+'/characters',json={'name':'mira'}).status_code==409
+    assert client.post(base+'/characters',json={'name':'Narrator'}).status_code==409
+    assert client.post(base+'/characters',json={'name':' '}).status_code==422
+    assert client.post(f"/api/characters/{first.json()['id']}/aliases",json={'name':'Wanderer','known_from':1}).status_code==201
+    assert client.post(base+'/characters',json={'name':'Wanderer'}).status_code==409
+    chapter=client.post(base+'/chapters',json={'number':1,'title':'One','text':'“Hello,” Mira said.'}).json()
+    assert client.post(f"/api/chapters/{chapter['id']}/analyze").status_code==200
+    characters=client.get(base+'/characters').json()
+    assert len(characters)==2 and next(c for c in characters if c['name']=='Mira')['id']==first.json()['id']

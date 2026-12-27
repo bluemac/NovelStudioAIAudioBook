@@ -94,6 +94,21 @@ def adjacent_thought(before: str, after: str) -> str | None:
     if not names: return None
     return names[0] if len({name_key(name) for name in names})==1 else 'Narrator'
 
+
+def continuation_speaker(gap: str) -> str | None:
+    """Tentatively connect a tagged quote to a pronoun-led action and next quote.
+
+    This is a suggestion, never an explicit attribution: the pronoun may refer
+    to someone else. Restrict it to one sentence in the same paragraph and let
+    the editor require human review.
+    """
+    tag = _AFTER.match(gap)
+    speaker = attributed_name(tag)
+    if not tag or not speaker or '\n\n' in gap: return None
+    remainder = gap[tag.end():]
+    if not re.fullmatch(rf'\s*(?:{_ADVERB}\s*)?[.!?]\s*(?:He|She)\s+[^.!?\n]+[.!?]\s*', remainder): return None
+    return speaker
+
 def split_long_segment(text: str) -> list[str]:
     """Split at whitespace while retaining the original text exactly."""
     remaining=text; result=[]
@@ -162,13 +177,18 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
                 thought=adjacent_thought(before,after)
                 speaker=thought or adjacent_speaker(before,after)
                 kind,content=('thought' if thought else 'dialogue'),part[1:-1]
+                inferred = bool(kind == 'dialogue' and speaker == 'Narrator' and index >= 3
+                    and not conflicting_speaker_tags(before,after) and continuation_speaker(before))
+                if inferred: speaker = continuation_speaker(before)
             else:
                 kind,speaker,content='narration','Narrator',part
+                inferred = False
             chunks=split_long_segment(content)
             segment_count += len(chunks)
             if segment_count > MAX_OFFLINE_SEGMENTS:
                 raise DirectorInputLimitError('Chapter has too many speech and narration segments; split it into smaller chapters before analysis.')
             segments.extend(Segment(kind=kind,speaker=speaker,text=chunk,
+                                    speaker_needs_review=inferred,
                                     director_needs_review=kind=='narration' and bool(re.search(r'[“”"]',chunk)),
                                     pause_after=0 if n < len(chunks)-1 else 0.25)
                             for n,chunk in enumerate(chunks))

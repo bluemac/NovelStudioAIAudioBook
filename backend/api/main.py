@@ -24,7 +24,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
 from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
-from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
+from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterCreate, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
@@ -855,6 +855,24 @@ def reopen_continuity_proposal(proposal_id: int, expected_revision: int | None =
 def story_context(chapter_id: int):
     with Session() as db: return context_for_chapter(db, require(db, Chapter, chapter_id))
 
+def create_character_with_voice(db, novel_id, name, characters, default_voice, openai_settings):
+    used = {c.voice_id for c in characters} | {'en-us'}
+    voice = next((v for v in VOICES if v not in used), [v for v in VOICES if v != 'en-us'][len(characters) % (len(VOICES) - 1)])
+    if openai_settings:
+        mapping = openai_settings.openai_realtime_voice_map
+        assigned = {resolve_openai_voice_id('en-us', mapping)}
+        assigned.update(resolve_openai_voice_id(c.voice_id, mapping) for c in characters
+                        if (c.voice_provider or default_voice) == 'openai_realtime')
+        slot = next((v for v in VOICES if v != 'en-us' and v not in used
+                     and resolve_openai_voice_id(v, mapping) not in assigned), None)
+        direct = next((v for v in sorted(OPENAI_BUILTIN_VOICES) if v not in assigned), None)
+        if slot: voice = slot
+        elif direct: voice = OPENAI_VOICE_PREFIX + direct
+    character = Character(novel_id=novel_id, name=name, voice_id=voice, description='')
+    db.add(character); db.flush()
+    return character
+
+
 def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
     characters = list(db.scalars(select(Character).where(Character.novel_id == novel_id)))
     by_id = {c.id: c for c in characters}
@@ -880,20 +898,7 @@ def resolve_plan_characters(db, novel_id: int, plan: Plan, chapter_number: int):
         if len(matches) > 1: raise HTTPException(409, f'Ambiguous character name: {name}; resolve aliases first')
         if matches: return by_id[next(iter(matches))].name
         if normalized in all_names: raise HTTPException(409, 'This name is an alias with no applicable chapter; review its known-from chapter before using it')
-        used = {c.voice_id for c in characters} | {'en-us'}
-        voice = next((v for v in VOICES if v not in used), [v for v in VOICES if v != 'en-us'][len(characters) % (len(VOICES) - 1)])
-        if openai_settings:
-            mapping = openai_settings.openai_realtime_voice_map
-            assigned = {resolve_openai_voice_id('en-us', mapping)}
-            assigned.update(resolve_openai_voice_id(c.voice_id, mapping) for c in characters
-                            if (c.voice_provider or default_voice) == 'openai_realtime')
-            slot = next((v for v in VOICES if v != 'en-us' and v not in used
-                         and resolve_openai_voice_id(v, mapping) not in assigned), None)
-            direct = next((v for v in sorted(OPENAI_BUILTIN_VOICES) if v not in assigned), None)
-            if slot: voice = slot
-            elif direct: voice = OPENAI_VOICE_PREFIX + direct
-        character = Character(novel_id=novel_id, name=name, voice_id=voice, description='')
-        db.add(character); db.flush()
+        character = create_character_with_voice(db, novel_id, name, characters, default_voice, openai_settings)
         characters.append(character); by_id[character.id] = character; index[normalized] = {character.id}
         return character.name
     for scene in plan.scenes:
@@ -1289,6 +1294,25 @@ def characters(novel_id: int):
             result.append({**obj(character), 'reference_image_id': image_id,
                            'effective_voice_identity': identity, 'matches_narrator_voice': narrator_match})
         return result
+
+@app.post('/api/novels/{novel_id}/characters', status_code=201)
+def create_character(novel_id: int, data: CharacterCreate):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        require(db, Novel, novel_id)
+        if normalize_name(data.name) == normalize_name('Narrator') or normalize_name(data.name) in name_index(db, novel_id):
+            raise HTTPException(409, 'A character or alias already uses this name')
+        characters = list(db.scalars(select(Character).where(Character.novel_id == novel_id)))
+        preferences = provider_selections(db)
+        default_voice = (preferences['voice'] or os.environ.get('VOICE_PROVIDER', 'system')).lower()
+        settings = None
+        if default_voice == 'openai_realtime':
+            try: settings = configured_voice_settings(default_voice, preferences['local_config'])
+            except ValueError: pass
+        character = create_character_with_voice(db, novel_id, data.name, characters, default_voice, settings)
+        db.commit(); db.refresh(character)
+        return obj(character)
+
 
 @app.get('/api/characters/{character_id}/profile')
 def character_profile(character_id: int):

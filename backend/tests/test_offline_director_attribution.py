@@ -24,12 +24,24 @@ def test_conflicting_tags_are_not_guessed():
     assert dialogue('Mira said, “Run,” Rowan said.') == [('Run,', 'Narrator')]
 
 
-def test_original_sample_leaves_unattributed_continuation_for_review():
+def test_original_sample_suggests_rowan_for_continuation_with_review():
     from pathlib import Path
     sample=(Path(__file__).resolve().parents[2]/'sample'/'the-lantern-at-worlds-end.txt').read_text()
-    spoken=dialogue(sample)
-    assert ('You came anyway,','Rowan') in spoken
-    assert ('I thought the mountains would turn you back.','Narrator') in spoken
+    plan=analyze(1,sample,'fantasy')
+    spoken=[segment for scene in plan.scenes for segment in scene.segments if segment.kind=='dialogue']
+    assert any(segment.text=='You came anyway,' and segment.speaker=='Rowan' for segment in spoken)
+    later=next(segment for segment in spoken if segment.text=='I thought the mountains would turn you back.')
+    assert later.speaker=='Rowan' and later.speaker_needs_review
+
+
+@pytest.mark.parametrize('source',[
+    '“Go,” Mira said. The tower shook. “Wait!”',
+    '“Go,” Mira said. She paused. Rowan entered. “Wait!”',
+    '“Go,” Mira said.\n\nShe paused. “Wait!”',
+    '“Go,” Mira thought. She paused. “Wait!”',
+])
+def test_continuation_does_not_guess_without_a_matching_pattern(source):
+    assert dialogue(source)[-1][1]=='Narrator'
 
 
 def test_explicit_leading_delivery_adverb_preserves_speaker_without_guessing_emotion():
@@ -138,3 +150,16 @@ def test_offline_analysis_preserves_punctuation_and_malformed_quotes():
     for _ in range(250):
         source=''.join(rng.choice(['A','b',' ','\n','“','”','"','.',',','🕯️']) for _ in range(rng.randrange(1,150))).strip()
         if source: assert preserves_full_source(source,analyze(1,source,'fantasy')),repr(source)
+
+
+def test_inferred_continuation_review_persists_through_plan_save(client):
+    novel=client.post('/api/novels',json={'title':'Continuation review'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'“Come,” Rowan said. He opened the gate. “Follow.”'}).json()
+    path=f"/api/chapters/{chapter['id']}"
+    analyzed=client.post(path+'/analyze').json()
+    segment=next(s for scene in analyzed['scenes'] for s in scene['segments'] if s['text']=='Follow.')
+    assert segment['speaker']=='Rowan' and segment['speaker_needs_review'] is True
+    assert client.put(path+'/plan',json=analyzed).status_code==200
+    import json
+    saved=json.loads(client.get(path).json()['plan'])
+    assert next(s for scene in saved['scenes'] for s in scene['segments'] if s['text']=='Follow.')['speaker_needs_review'] is True

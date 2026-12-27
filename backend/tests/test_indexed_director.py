@@ -502,3 +502,13 @@ def test_director_cannot_attach_evidence_from_another_scene(monkeypatch):
     monkeypatch.setattr('backend.providers.director.bounded_post',post)
     director=OllamaDirector('http://localhost:11434','test',mode='indexed');director.analyze(1,source,'fantasy')
     assert director.generated_facts==[]
+
+
+def test_indexed_director_can_revise_a_review_flagged_continuation(monkeypatch):
+    payload={'scenes':[{'index':0,'description':'Scene','visual_prompt':'Sky',
+                        'segments':[{'index':2,'speaker':'Rowan'}]}]}
+    monkeypatch.setattr('backend.providers.director.bounded_post',lambda *args,**kwargs:fake_response(payload))
+    source='“Go,” Mira said. She pushed Rowan. “Wait!”'
+    plan=OllamaDirector('http://localhost:11434','test',mode='indexed').analyze(1,source,'fantasy')
+    continuation=plan.scenes[0].segments[2]
+    assert continuation.text=='Wait!' and continuation.speaker=='Rowan' and continuation.speaker_needs_review

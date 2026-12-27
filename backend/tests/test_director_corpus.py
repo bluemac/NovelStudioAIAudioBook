@@ -16,6 +16,8 @@ def test_offline_attribution_corpus(case):
     actual = [[segment.kind, segment.speaker, segment.text] for segment in segments
               if segment.kind in ('dialogue', 'thought')]
     assert actual == case['spoken']
+    spoken = [segment for segment in segments if segment.kind in ('dialogue','thought')]
+    assert all(spoken[index].speaker_needs_review for index in case.get('review_indices',[]))
     # The parser removes quote marks and normalizes spacing, but must preserve words.
     normalize = lambda value: ''.join(value.split()).replace('“', '').replace('”', '').replace('"', '')
     assert normalize(' '.join(segment.text for segment in segments)) == normalize(case['source'])

@@ -325,7 +325,7 @@ class OllamaDirector:
                         target.speaker_needs_review = True
                     # Preserve a source-adjacent attribution and do not assign character
                     # voices to narration. An ungrounded model-invented name is not evidence.
-                    if target.kind in ('dialogue','thought') and target.speaker == 'Narrator' and matching_text(proposed) != 'narrator' and not is_pronoun(proposed):
+                    if target.kind in ('dialogue','thought') and (target.speaker == 'Narrator' or target.speaker_needs_review) and matching_text(proposed) != 'narrator' and not is_pronoun(proposed):
                         before = scene.segments[segment.index - 1].text if segment.index else ''
                         after = scene.segments[segment.index + 1].text if segment.index + 1 < len(scene.segments) else ''
                         if conflicting_speaker_tags(before, after):

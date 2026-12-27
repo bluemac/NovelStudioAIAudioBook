@@ -343,6 +343,17 @@ class LocalSoundCreate(BaseModel):
         if not value: raise ValueError('Name and prompt cannot be blank')
         return value
 
+class CharacterCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+    @field_validator('name')
+    @classmethod
+    def clean_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value: raise ValueError('Character name cannot be blank')
+        return value
+
+
 class CharacterUpdate(BaseModel):
     expected_revision: int | None = Field(default=None, ge=0, le=9223372036854775807)
     description: str = ''
