@@ -29,6 +29,10 @@ test('pending operation identities survive reload and reject conflicting replace
   await assert.rejects(inspectPendingCreation(storage,'novel',()=>Promise.resolve({status:410,data:{}})),/invalid/);
   assert.equal((await inspectPendingCreation(storage,'novel',()=>Promise.resolve({status:410,data:{code:'receipt_unverifiable'}}))).unverifiable,true);
   assert.equal(readPendingCreations(storage).novel.token,key);
+  let released=0;
+  await assert.rejects(cancelPendingCreation(storage,'novel',()=>{released++;return Promise.resolve({})},other),/changed/);
+  await assert.rejects(resolveUnverifiedCreation(storage,'novel',()=>{released++;return Promise.resolve({})},other),/changed/);
+  assert.equal(released,0);assert.equal(readPendingCreations(storage).novel.token,key);
   await assert.rejects(inspectPendingCreation(storage,'novel',()=>Promise.resolve({status:200,data:{status:'committed',scope:'novel',resource_ids:[0]}})),/invalid/);
   assert.deepEqual((await inspectPendingCreation(storage,'novel',()=>Promise.resolve({status:200,data:{status:'committed',scope:'novel',resource_ids:[9]}}))).resourceIds,[9]);
   await assert.rejects(cancelPendingCreation(storage,'novel',()=>Promise.reject(new Error('has completed'))),/has completed/);

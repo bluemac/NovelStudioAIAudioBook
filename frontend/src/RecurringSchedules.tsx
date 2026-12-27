@@ -5,7 +5,8 @@ import {timedRead} from './timedRead';
 import {ActionGate,actionFailureMessage,runWorkspaceAction} from './actionResult';
 import {Series,validRecurringSeries} from './recurringData';
 import {UncertainMutationError} from './actionResult';
-import {readPendingCreations,clearPendingCreation,inspectPendingCreation,cancelPendingCreation,resolveUnverifiedCreation,newCreationToken,submitPersistedCreation} from './pendingCreation';
+import {readPendingCreations,clearPendingCreation,inspectPendingCreation,cancelPendingCreation,resolveUnverifiedCreation,newCreationToken,submitPersistedCreation,watchPendingCreations} from './pendingCreation';
+import {withOptionalCreationLock} from './creationLock';
 
 function pendingSeries():number[] {
  return Object.keys(readPendingCreations(window.localStorage)).filter(key=>key.startsWith('recurring:')).map(key=>Number(key.split(':')[1]));
@@ -23,6 +24,8 @@ export default function RecurringSchedules({jobs,onChanged}:{jobs:Job[];onChange
  const [series,setSeries]=useState<Series[]>([]),[template,setTemplate]=useState(''),[hours,setHours]=useState('24'),[count,setCount]=useState('3'),[error,setError]=useState(''),[loadError,setLoadError]=useState(''),[loaded,setLoaded]=useState(false),[busy,setBusy]=useState(false);
  const [pending,setPending]=useState<number[]>(()=>{try{return pendingSeries()}catch{return [-1]}}),[missing,setMissing]=useState<number[]>([]),[unverified,setUnverified]=useState<number[]>([]);
  const latest=useRef(new LatestRequest()),gate=useRef(new ActionGate());
+ const checkedTokens=useRef<Record<number,string>>({});
+ useEffect(()=>{const sync=()=>{setMissing([]);setUnverified([]);try{setPending(pendingSeries())}catch{setPending([-1])}};sync();return watchPendingCreations(window,sync)},[]);
  async function refresh(){const token=latest.current.start();try{const {response,data}=await timedRead('/api/recurring-series');if(!response.ok||!validRecurringSeries(data))throw new Error('Could not refresh recurring schedules');if(latest.current.isCurrent(token)){setSeries(data);setLoaded(true);setLoadError('')}}catch(e){if(latest.current.isCurrent(token)){setLoadError('Could not refresh recurring schedules; displayed status may be out of date.');throw e}}}
  useEffect(()=>{let active=true;let timer:ReturnType<typeof setTimeout>;async function poll(){try{await refresh()}catch{}if(active)timer=setTimeout(poll,3000)}poll();return()=>{active=false;clearTimeout(timer);latest.current.invalidate()}},[]);
  async function run(url:string,body?:object){if(!gate.current.begin())return;setError('');setBusy(true);try{const result=await runWorkspaceAction(async()=>{const r=await fetch(url,{method:'POST',...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});if(!r.ok){const data=await r.json().catch(()=>({}));throw new Error(typeof data.detail==='string'?data.detail:'Could not update recurring schedule')}},async()=>{await Promise.all([onChanged(),refresh()])});if(result.status==='action_failed'){setError(actionFailureMessage(result.error));try{await Promise.all([onChanged(),refresh()])}catch{setLoadError('Could not refresh recurring schedules; controls are disabled until refresh succeeds.')}}else if(result.status==='refresh_failed')setError('Schedule was updated, but the lists could not refresh. Check the schedule before repeating the action.')}finally{gate.current.end();setBusy(false)}}
@@ -41,18 +44,19 @@ export default function RecurringSchedules({jobs,onChanged}:{jobs:Job[];onChange
  }
  async function recover(templateId:number){
   if(!gate.current.begin())return;setBusy(true);setError('');const label=`recurring:${templateId}`;
-  try{
+  try{await withOptionalCreationLock('novelstudio.creation-recovery.v1',async()=>{
    const found=await inspectPendingCreation(window.localStorage,label,async token=>{const {response,data}=await timedRead(`/api/creation-receipts/${token}`);return {status:response.status,data}});
    if(!found)throw new Error('The pending operation changed; reload the page.');
+   checkedTokens.current[templateId]=found.pending.token;
    if(found.unverifiable){setUnverified(current=>[...new Set([...current,templateId])]);setMissing(current=>current.filter(id=>id!==templateId));throw new Error('The receipt cannot be verified. Review the series before releasing this operation.')}
    if(found.resourceIds===null){setMissing(current=>[...new Set([...current,templateId])]);throw new Error('The request may still complete; cancel it before retrying.')}
    if(found.resourceIds.length){const id=found.resourceIds[0],{response,data}=await timedRead(`/api/recurring-series/${id}`);if(!response.ok||!validRecurringSeries([data])||(data as Series).id!==id||(data as Series).template_job_id!==templateId)throw new Error('The created series could not be confirmed.');const saved=data as Series;latest.current.invalidate();setSeries(current=>[saved,...current.filter(item=>item.id!==id)]);}
    clearPendingCreation(window.localStorage,label,found.pending.token);setPending(current=>current.filter(id=>id!==templateId));setMissing(current=>current.filter(id=>id!==templateId));setUnverified(current=>current.filter(id=>id!==templateId));
-  }catch(e){setError(actionFailureMessage(e))}finally{gate.current.end();setBusy(false)}
+  })}catch(e){setError(actionFailureMessage(e))}finally{gate.current.end();setBusy(false)}
  }
  async function release(templateId:number,manual:boolean){
   if(!gate.current.begin())return;setBusy(true);setError('');const label=`recurring:${templateId}`;
-  try{const call=(token:string,scope:string)=>mutation(`/api/creation-receipts/${token}/${manual?'resolve-unverified':'abandon'}`,{scope,...(manual?{acknowledge_manual_review:true}:{})});if(manual)await resolveUnverifiedCreation(window.localStorage,label,call);else await cancelPendingCreation(window.localStorage,label,call);setPending(current=>current.filter(id=>id!==templateId));setMissing(current=>current.filter(id=>id!==templateId));setUnverified(current=>current.filter(id=>id!==templateId))}catch(e){setError(actionFailureMessage(e))}finally{gate.current.end();setBusy(false)}
+  try{await withOptionalCreationLock('novelstudio.creation-recovery.v1',async()=>{const expected=checkedTokens.current[templateId];if(!expected)throw new Error('Check the request again before releasing it.');const call=(token:string,scope:string)=>mutation(`/api/creation-receipts/${token}/${manual?'resolve-unverified':'abandon'}`,{scope,...(manual?{acknowledge_manual_review:true}:{})});if(manual)await resolveUnverifiedCreation(window.localStorage,label,call,expected);else await cancelPendingCreation(window.localStorage,label,call,expected);setPending(current=>current.filter(id=>id!==templateId));setMissing(current=>current.filter(id=>id!==templateId));setUnverified(current=>current.filter(id=>id!==templateId))})}catch(e){setError(actionFailureMessage(e))}finally{gate.current.end();setBusy(false)}
  }
  const eligible=jobs.filter(job=>job.status==='scheduled'&&job.scheduled_at);
  return <section><h3>Recurring production</h3><p>Repeat a future scheduled job using its saved production settings. Approval must last beyond the final occurrence; missed intervals are skipped. Local, zero-budget providers only. Pausing or cancelling a series affects future scheduled occurrences, not jobs already running or queued.</p>

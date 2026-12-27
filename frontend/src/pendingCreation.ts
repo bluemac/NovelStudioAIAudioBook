@@ -96,9 +96,10 @@ export async function inspectPendingCreation(
 }
 
 /** Reserve the key on the backend before allowing a new attempt. */
-export async function cancelPendingCreation(storage:StorageLike,label:string,abandon:(token:string,scope:string)=>Promise<unknown>) {
+export async function cancelPendingCreation(storage:StorageLike,label:string,abandon:(token:string,scope:string)=>Promise<unknown>,expectedToken?:string) {
  const pending=readPendingCreations(storage)[label];
  if(!pending)throw new Error('The pending operation changed; refresh the page');
+ if(expectedToken!==undefined&&pending.token!==expectedToken)throw new Error('The pending operation changed; check it again before cancelling');
  const result=await abandon(pending.token,pending.scope);
  if(!result||typeof result!=='object')throw new Error('Could not confirm cancellation; keep the operation pending');
  const receipt=result as Record<string,unknown>;
@@ -108,9 +109,10 @@ export async function cancelPendingCreation(storage:StorageLike,label:string,aba
 }
 
 /** Called only after the user has manually reviewed an unverifiable operation. */
-export async function resolveUnverifiedCreation(storage:StorageLike,label:string,resolve:(token:string,scope:string)=>Promise<unknown>) {
+export async function resolveUnverifiedCreation(storage:StorageLike,label:string,resolve:(token:string,scope:string)=>Promise<unknown>,expectedToken?:string) {
  const pending=readPendingCreations(storage)[label];
  if(!pending)throw new Error('The pending operation changed; refresh the page');
+ if(expectedToken!==undefined&&pending.token!==expectedToken)throw new Error('The pending operation changed; check it again before releasing');
  const result=await resolve(pending.token,pending.scope);
  if(!result||typeof result!=='object')throw new Error('Could not confirm resolution; keep the operation pending');
  const receipt=result as Record<string,unknown>;

@@ -88,7 +88,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   review; the batch is not atomic. A configured local lip-sync service can be
   explicitly authorized for eligible scenes. Users can now
   acknowledge reviewed prior-month exposure without claiming confirmed cost;
-  new provider activity clears that review. Paid voice previews, sound generation and Director analysis now notice current recovery records created by other controls in the same tab or in another tab and avoid intentionally dismissing a different record; this does not make storage operations atomic. Episode Studio now tracks shared pending-creation changes across tabs and uses the existing browser lock for its recovery actions; storage operations are still not atomic in browsers without Web Locks, and cross-tab recovery for other flows and broader
+  new provider activity clears that review. Paid voice previews, sound generation and Director analysis now notice current recovery records created by other controls in the same tab or in another tab and avoid intentionally dismissing a different record; this does not make storage operations atomic. Episode Studio, retry controls and recurring schedules now track shared pending-creation changes across tabs and use the existing browser lock for their recovery actions. Release actions in those controls bind to the exact reviewed token; storage operations are still not atomic in browsers without Web Locks, and cross-tab recovery for other flows and broader
   recovery remain incomplete. The backend rejects simultaneous paid Director analyses of the same chapter and paid sound requests in the same novel, and paid previews for the same character; stale in-progress exposure can be reviewed after 24 hours. Where supported, Web Locks also reject simultaneous
   creation submissions and standalone paid analyses, previews, or sounds from another
   tab. Recovery actions and browsers without Web Locks still require care.
@@ -99,6 +99,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full backend regression: 801 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest animation and provider regression passed 94 tests; the complete frontend suite passed 114 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
+Latest full backend regression: 801 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest animation and provider regression passed 94 tests; the complete frontend suite passed 115 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
