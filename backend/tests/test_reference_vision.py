@@ -21,6 +21,7 @@ def test_ollama_vision_request_and_schema_are_validated(tmp_path,monkeypatch):
     url,options=calls[0];assert url=='http://localhost:11434/api/chat' and options['trust_env'] is False
     payload=options['json'];assert payload['model']=='vision-test' and payload['stream'] is False
     assert payload['messages'][0]['images'] and payload['format']['type']=='object'
+    assert payload['keep_alive']==0 and payload['options']['num_thread']==2 and options['timeout']==90
 
 
 def test_reference_analysis_returns_suggestions_without_modifying_reference(client,monkeypatch):
@@ -45,3 +46,13 @@ def test_vision_rejects_cloud_model_and_untrusted_local_endpoint(tmp_path,monkey
         reference_vision.analyze_reference_image(path,{'vision_model':'example:cloud'})
     with pytest.raises(ValueError,match='local'):
         reference_vision.analyze_reference_image(path,{'ollama_url':'http://example.com'})
+
+
+def test_only_one_local_vision_analysis_runs_at_a_time(tmp_path,monkeypatch):
+    import pytest
+    path=tmp_path/'image.png';path.write_bytes(png_bytes())
+    monkeypatch.setattr(reference_vision,'bounded_post',lambda *args,**kwargs:pytest.fail('a second request must not reach Ollama'))
+    assert reference_vision._VISION_LOCK.acquire(blocking=False)
+    try:
+        with pytest.raises(reference_vision.VisionBusyError):reference_vision.analyze_reference_image(path,{})
+    finally:reference_vision._VISION_LOCK.release()
