@@ -31,5 +31,11 @@ test('chapter corrections preserve drafts on conflict and reload saved state exp
   tree=walk(render(Editor,props));assert.equal(tree.find(node=>node.props.id==='source-text-1').props.value,'Other source.');assert.equal(changed.at(-1),false);
   tree.find(node=>node.props.id==='source-text-1').props.onChange({target:{value:'  '}});tree=walk(render(Editor,props));
   assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save chapter source').props.disabled,true);
+  tree.find(node=>node.props.id==='source-text-1').props.onChange({target:{value:'Pending correction.'}});let calls=0;
+  globalThis.fetch=async()=>{calls++;throw new TypeError('connection lost')};tree=walk(render(Editor,props));
+  await tree.find(node=>node.type==='button'&&node.props.children==='Save chapter source').props.onClick();
+  tree=walk(render(Editor,props));assert.equal(calls,1);assert.equal(tree.find(node=>node.props.id==='source-text-1').props.value,'Pending correction.');
+  assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Save chapter source').props.disabled,true);
+  assert.ok(tree.some(node=>node.props.role==='status'&&String(node.props.children).includes('may have saved')));
  }finally{globalThis.fetch=oldFetch;rmSync(target,{force:true})}
 });
