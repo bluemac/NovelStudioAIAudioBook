@@ -108,9 +108,11 @@ def get_cast_review(identifier:int):
             data['suggestions']={group:ids[0] for group,ids in suggestions.items() if len(ids)==1}
         return data
 
+from typing import Literal
 from pydantic import BaseModel,Field
 class CastAssignment(BaseModel):
-    character_id:int|None=Field(default=None,gt=0)
+    character_id:int|Literal['narrator']|None=Field(default=None)
+
 
 @router.put('/api/video-transcriptions/{identifier}/cast-review/groups/{group_id}')
 def assign_cast_group(identifier:int,group_id:int,data:CastAssignment):
@@ -122,7 +124,8 @@ def assign_cast_group(identifier:int,group_id:int,data:CastAssignment):
         if job.status!='completed':raise HTTPException(409,'Wait for cast analysis to finish.')
         result=json.loads(job.cast_groups_json or '{}');groups=result.get('groups',[])
         if not any(group.get('id')==group_id for group in groups):raise HTTPException(404,'Voice group not found.')
-        if data.character_id is not None:
+        if data.character_id is not None and data.character_id!='narrator':
+            if data.character_id<=0:raise HTTPException(400,'Choose a valid character or narrator.')
             character=db.get(Character,data.character_id)
             if not character or character.novel_id!=job.novel_id:raise HTTPException(400,'Choose a character from this novel.')
         assignments=json.loads(job.cast_assignments_json or '{}')

@@ -37,6 +37,11 @@ def test_cast_review_upload_group_assign_clip_and_delete(client,monkeypatch):
     assert client.put(assign,json={'character_id':outsider['id']}).status_code==400
     assert client.put(assign,json={'character_id':character['id']}).json()['character_id']==character['id']
     assert client.get(review_url).json()['assignments']=={'1':character['id']}
+    assert client.put(assign,json={'character_id':'narrator'}).json()['character_id']=='narrator'
+    assert client.get(review_url).json()['assignments']=={'1':'narrator'}
+    assert client.put(assign,json={'character_id':None}).status_code==200
+    assert client.get(review_url).json()['assignments']=={}
+    assert client.put(assign,json={'character_id':0}).status_code==400
     clip=client.get(assign+'/clips/0');assert clip.status_code==200 and clip.content.startswith(b'RIFF')
     assert client.get(assign+'/clips/10').status_code==404
     assert client.delete(f"/api/video-transcriptions/{job['id']}").status_code==204 and not audio.exists()

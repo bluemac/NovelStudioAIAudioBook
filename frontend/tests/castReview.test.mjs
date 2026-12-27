@@ -26,3 +26,23 @@ test('cast upload requires authorization and displays grouped review',async()=>{
   tree=walk(render(Review,props));assert.equal(posts,1);assert.ok(tree.some(n=>typeof n.type==='function'&&n.type.name==='CastGroup'&&n.props.group.id===1));
  }finally{globalThis.fetch=oldFetch;rmSync(target,{force:true})}
 });
+
+test('a voice group can be saved as narrator without creating a character',async()=>{
+ const target=fileURLToPath(new URL('./.cast-narrator.cjs',import.meta.url)),oldFetch=globalThis.fetch;
+ try{
+  await build({stdin:{contents:"export {CastGroup} from './CastReview.tsx';export {render,reset} from 'react';",resolveDir:fileURLToPath(new URL('../src',import.meta.url)),loader:'js'},outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(b){
+   b.onResolve({filter:/^react$/},()=>({path:'react',namespace:'r'}));b.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'j'}));
+   b.onLoad({filter:/.*/,namespace:'j'},()=>({contents:"export const jsx=(type,props)=>({type,props});export const jsxs=jsx;export const Fragment='fragment';",loader:'js'}));
+   b.onLoad({filter:/.*/,namespace:'r'},()=>({contents:"let values=[],i=0;export function reset(){values=[]}export function render(c,p){i=0;return c(p)}export function useState(v){let n=i++;if(!(n in values))values[n]=typeof v==='function'?v():v;return [values[n],x=>{values[n]=typeof x==='function'?x(values[n]):x}]}export function useEffect(){}"}));
+  }}]});
+  const {CastGroup,render,reset}=createRequire(import.meta.url)(target);
+  const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
+  const group={id:1,segments:[{start:1,end:3,text:'Narration'}]};let body=null;
+  globalThis.fetch=async(_url,options)=>{body=JSON.parse(options.body);return {ok:true,json:async()=>({group_id:1,character_id:'narrator'})}};
+  const props={job:{id:8},group,assigned:null,suggested:null,characters:[{id:7,name:'Ari',revision:1,voice_provider:'system'}],onSaved:async()=>{},onChanged:async()=>{}};
+  reset();let tree=walk(render(CastGroup,props));assert.ok(tree.some(n=>n.type==='option'&&n.props.value==='narrator'));
+  tree.find(n=>n.props.id==='cast-character-8-1').props.onChange({target:{value:'narrator'}});tree=walk(render(CastGroup,props));await tree.find(n=>n.type==='button'&&n.props.children==='Save match').props.onClick();
+  assert.deepEqual(body,{character_id:'narrator'});
+  reset();tree=walk(render(CastGroup,{...props,assigned:'narrator'}));assert.equal(tree.find(n=>n.props.id==='cast-character-8-1').props.value,'narrator');
+ }finally{globalThis.fetch=oldFetch;rmSync(target,{force:true})}
+});
