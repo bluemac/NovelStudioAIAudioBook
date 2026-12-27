@@ -34,12 +34,12 @@ def context_for_chapter(db, chapter):
     # Reviewed entity links allow a fact recorded under one name to be found
     # when the source chapter uses another. Future and undated aliases must
     # never influence an earlier chapter's context.
-    mentioned_entities = set()
+    mentioned_names = {}
     entities = select(StoryEntity.id, StoryEntity.name).where(
         StoryEntity.novel_id == chapter.novel_id, StoryEntity.known_from <= chapter.number)
     for entity_id, name in db.execute(entities).yield_per(200):
         subject=matching_text(name)
-        if subject and _mentions_folded_subject(text,subject): mentioned_entities.add(entity_id)
+        if subject and _mentions_folded_subject(text,subject): mentioned_names.setdefault(subject,set()).add(entity_id)
     aliases = (select(StoryEntity.id, CharacterAlias.name)
         .join(CharacterAlias, CharacterAlias.character_id == StoryEntity.character_id)
         .where(StoryEntity.novel_id == chapter.novel_id, StoryEntity.known_from <= chapter.number,
@@ -47,7 +47,11 @@ def context_for_chapter(db, chapter):
                CharacterAlias.known_from <= chapter.number))
     for entity_id, name in db.execute(aliases).yield_per(200):
         subject=matching_text(name)
-        if subject and _mentions_folded_subject(text,subject): mentioned_entities.add(entity_id)
+        if subject and _mentions_folded_subject(text,subject): mentioned_names.setdefault(subject,set()).add(entity_id)
+    # A name shared by multiple chapter-known entities cannot identify any one
+    # of them. Keep their facts eligible as recent context, but do not promote
+    # them on the basis of that ambiguous name alone.
+    mentioned_entities = {next(iter(ids)) for ids in mentioned_names.values() if len(ids)==1}
     query = (select(StoryFact).where(StoryFact.novel_id == chapter.novel_id,
              StoryFact.start_chapter <= chapter.number,
              or_(StoryFact.end_chapter.is_(None), StoryFact.end_chapter >= chapter.number))

@@ -293,3 +293,24 @@ def test_reviewed_corrections_respect_chapter_ranges_and_novel_scope(client):
     assert response.status_code == 200
     assert contents(50) == ['Injured arm']
     assert contents(100) == contents(200) == ['Scarred arm']
+
+
+def test_ambiguous_entity_names_do_not_promote_linked_facts(client):
+    novel=client.post('/api/novels',json={'title':'Ambiguous continuity'}).json()['id']
+    base=f'/api/novels/{novel}'
+    chapter=client.post(base+'/chapters',json={'title':'One','number':1,'text':'Rook arrived.'}).json()
+    entity=client.post(base+'/story-entities',json={'category':'character','name':'Rook','known_from':1}).json()
+    fact=client.post(base+'/story-facts',json={'category':'ability','subject':'Hidden identity','content':'Can fly','start_chapter':1}).json()
+    assert client.post(f"/api/story-facts/{fact['id']}/entities",json={'entity_id':entity['id']}).status_code==201
+    for index in range(12):
+        assert client.post(base+'/story-facts',json={'category':'event','subject':'Other','content':f'Other event {index}','start_chapter':1}).status_code==201
+    url=f"/api/chapters/{chapter['id']}/story-context"
+    assert client.get(url).json()[0]['content']=='Can fly'
+    # A future entity with the same name must not affect earlier chapters.
+    assert client.post(base+'/story-entities',json={'category':'location','name':'Rook','known_from':3}).status_code==201
+    assert client.get(url).json()[0]['content']=='Can fly'
+    # A chapter-known second entity makes the name ambiguous; do not promote
+    # either entity's linked facts just because the shared name appears.
+    assert client.post(base+'/story-entities',json={'category':'object','name':'Rook','known_from':1}).status_code==201
+    context=client.get(url).json()
+    assert len(context)==12 and all(item['content']!='Can fly' for item in context)
