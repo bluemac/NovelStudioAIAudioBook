@@ -73,3 +73,29 @@ async def auto_select_system_voice(character_id:int, file:UploadFile=File(...), 
         if not changed.rowcount:db.rollback();raise HTTPException(409,'Character changed during comparison; reload and try again.')
         db.commit()
     return {'character_id':character_id,'voice_id':voice,'provider':'system','revision':expected_revision+1}
+
+@router.get('/api/characters/{character_id}/transcription-voice-suggestion')
+def transcription_voice_suggestion(character_id:int,transcription_id:int,chapter_id:int):
+    import json
+    from ..models import Chapter, VideoTranscription
+    from ..schemas import Plan
+    from ..services.characters import name_index, normalize_name
+    from ..services.dialogue_clip_matching import find_dialogue_clips
+    with Session() as db:
+        character=db.get(Character,character_id);job=db.get(VideoTranscription,transcription_id);chapter=db.get(Chapter,chapter_id)
+        if not character or not job or not chapter or job.novel_id!=character.novel_id or chapter.novel_id!=character.novel_id:raise HTTPException(404,'Character, transcript, or chapter not found in this novel.')
+        if job.status!='completed':raise HTTPException(409,'Wait for transcription to complete.')
+        if not job.timings_json:raise HTTPException(409,'This transcript has no timestamps. Transcribe the video again to enable clip suggestions.')
+        if not chapter.plan:raise HTTPException(409,'Analyze and review the chapter dialogue before finding character clips.')
+        try:timings=json.loads(job.timings_json);plan=Plan.model_validate_json(chapter.plan)
+        except (ValueError,TypeError):raise HTTPException(409,'The transcript timings or production plan are invalid.')
+        if not isinstance(timings,list):raise HTTPException(409,'The transcript timings are invalid.')
+        index=name_index(db,character.novel_id,chapter.number)
+        dialogue=[]
+        for scene in plan.scenes:
+            for segment in scene.segments:
+                if segment.kind!='dialogue' or segment.speaker_needs_review or segment.director_needs_review:continue
+                ids=index.get(normalize_name(segment.speaker),set())
+                if len(ids)==1:dialogue.append({'character_id':next(iter(ids)),'text':segment.text})
+        match=find_dialogue_clips(timings,dialogue).get(character_id)
+        return {'character_id':character_id,'transcription_id':job.id,'chapter_id':chapter.id,'filename':job.filename,'suggestion':match}

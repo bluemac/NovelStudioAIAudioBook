@@ -11,7 +11,7 @@ router=APIRouter()
 
 def public(job,include_text=False):
     data={'id':job.id,'novel_id':job.novel_id,'filename':job.filename,'status':job.status,
-          'error':job.error,'created_at':job.created_at.isoformat()}
+          'error':job.error,'created_at':job.created_at.isoformat(),'has_timings':bool(job.timings_json and job.timings_json!='[]')}
     if include_text:data['transcript']=job.transcript
     return data
 

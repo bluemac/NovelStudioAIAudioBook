@@ -65,6 +65,7 @@ class VideoTranscription(Base):
     source_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default='queued')
     transcript: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timings_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 

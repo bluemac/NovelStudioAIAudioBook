@@ -1,7 +1,8 @@
+import CharacterClipSuggestion from './CharacterClipSuggestion';
 import React,{useEffect,useRef,useState} from 'react';
 
 /** Locally audition an uploaded video and select one clip for a character. */
-export default function VideoVoiceSample({characterId,revision,disabled,onUse,onVoiceAssigned}:{characterId:number;revision:number;disabled:boolean;onUse:(file:File)=>void;onVoiceAssigned:()=>Promise<void>}){
+export default function VideoVoiceSample({novelId,chapters,characterId,revision,disabled,onUse,onVoiceAssigned}:{novelId:number;chapters:{id:number;title:string;plan:string|null}[];characterId:number;revision:number;disabled:boolean;onUse:(file:File)=>void;onVoiceAssigned:()=>Promise<void>}){
  const [video,setVideo]=useState<File|null>(null),[videoUrl,setVideoUrl]=useState(''),[sample,setSample]=useState<File|null>(null),[sampleUrl,setSampleUrl]=useState(''),[authorized,setAuthorized]=useState(false),[start,setStart]=useState('0'),[end,setEnd]=useState('10'),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('');
  const player=useRef<HTMLVideoElement>(null);
  useEffect(()=>{if(!video){setVideoUrl('');return}const url=URL.createObjectURL(video);setVideoUrl(url);return()=>URL.revokeObjectURL(url)},[video]);
@@ -28,6 +29,7 @@ export default function VideoVoiceSample({characterId,revision,disabled,onUse,on
  function mark(which:'start'|'end'){const time=player.current?.currentTime;if(time!==undefined&&Number.isFinite(time)){(which==='start'?setStart:setEnd)(time.toFixed(2));setSample(null)}}
  return <details><summary>Extract a voice sample from a video</summary>
   <p>Choose an authorized video, play it to find one speaker, then mark a clip up to 60 seconds. The audio is extracted locally. This does not separate speakers or remove music, so choose a clean stretch of one voice. Extracted samples are temporary unless you download them.</p>
+  <CharacterClipSuggestion novelId={novelId} characterId={characterId} chapters={chapters} disabled={busy||disabled} onSelect={match=>{setStart(match.start.toFixed(2));setEnd(match.end.toFixed(2));setSample(null);if(player.current)player.current.currentTime=match.start}}/>
   <label htmlFor={`voice-video-${characterId}`}>VIDEO FILE</label><input id={`voice-video-${characterId}`} type="file" accept=".mp4,.mov,.m4v,.mkv,.webm,video/mp4,video/quicktime,video/webm" disabled={busy||disabled} onChange={e=>{setVideo(e.currentTarget.files?.[0]||null);setSample(null);setError('');setAuthorized(false)}}/>
   {videoUrl&&<video ref={player} controls preload="metadata" src={videoUrl}/>}
   <div className="actions"><button type="button" className="secondary" disabled={!videoUrl||busy||disabled} onClick={()=>mark('start')}>Mark start at playback position</button><button type="button" className="secondary" disabled={!videoUrl||busy||disabled} onClick={()=>mark('end')}>Mark end at playback position</button></div>

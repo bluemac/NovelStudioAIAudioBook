@@ -1,5 +1,7 @@
 """Local, user-provided video speech transcription; no provider API calls."""
 import os
+import json
+import math
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,7 +19,7 @@ def claim_transcription():
         if not job:return None
         job.status='running';job.error=None;identifier=job.id;db.commit();return identifier
 
-def audio_to_text(source,output):
+def audio_to_text(source,output,*,timings=None):
     # Only audio is decoded. The temporary WAV belongs to the uploaded video and
     # is removed when this request completes; no music is added to output.
     args=[ffmpeg_binary(),'-nostdin','-v','error','-protocol_whitelist','file,pipe',
@@ -38,6 +40,10 @@ def audio_to_text(source,output):
             length+=len(value)+1
             if length>MAX_TRANSCRIPT_CHARS:raise ValueError('Transcript too long; use shorter videos.')
             parts.append(value)
+            if timings is not None:
+                start,end=float(segment.start),float(segment.end)
+                if math.isfinite(start) and math.isfinite(end) and 0<=start<end<=86400:
+                    timings.append({'start':start,'end':end,'text':value})
     if not parts:raise ValueError('No speech was detected in the video.')
     return '\n'.join(parts)
 
@@ -46,11 +52,11 @@ def execute_transcription(identifier):
         job=db.get(VideoTranscription,identifier)
         if not job or job.status!='running':return
         path=ROOT/(job.source_path or '')
-    transcript=None
+    transcript=None;timings=[]
     try:
         if path.is_symlink() or not path.resolve().is_relative_to((ROOT/'transcriptions').resolve()) or not path.is_file():raise ValueError('Uploaded video is unavailable.')
         with tempfile.TemporaryDirectory(prefix='novelstudio-transcript-') as directory:
-            transcript=audio_to_text(path,Path(directory)/'speech.wav')
+            transcript=audio_to_text(path,Path(directory)/'speech.wav',timings=timings)
         error=None
     except ImportError:
         error='Local transcription is not installed. Install faster-whisper and restart the worker.'
@@ -64,7 +70,7 @@ def execute_transcription(identifier):
         job=db.get(VideoTranscription,identifier)
         if not job or job.status!='running':return
         job.error=error;job.status='failed' if error else 'completed'
-        if not error:job.transcript=transcript;job.source_path=None
+        if not error:job.transcript=transcript;job.timings_json=json.dumps(timings,ensure_ascii=False);job.source_path=None
         db.commit()
     if not error:
         try:path.unlink(missing_ok=True)
