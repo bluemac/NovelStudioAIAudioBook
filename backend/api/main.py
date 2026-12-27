@@ -71,10 +71,12 @@ from ..services.costing.video import estimate_hailuo
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
 from .voice_cloning import router as voice_cloning_router
+from .video_references import router as video_references_router
 
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
 app.include_router(recurring_router)
 app.include_router(voice_cloning_router)
+app.include_router(video_references_router)
 
 def allowed_browser_hosts():
     hosts = {'localhost', '127.0.0.1', '::1'}
