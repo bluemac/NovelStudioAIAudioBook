@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {rmSync} from 'node:fs';
 
 test('lost episode retry response survives reload and is reconciled without resubmission',async()=>{
- const target=fileURLToPath(new URL('./.episode-retry-test.cjs',import.meta.url)),oldFetch=globalThis.fetch,oldWindow=globalThis.window;
+ const target=fileURLToPath(new URL('./.episode-retry-test.cjs',import.meta.url)),oldFetch=globalThis.fetch,oldWindow=globalThis.window,oldNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator');
  try{
   await build({stdin:{contents:"export {default as Retry} from './EpisodeRetryControls.tsx';export {render,reset} from 'react';",resolveDir:fileURLToPath(new URL('../src',import.meta.url)),loader:'js'},outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(build){
    build.onResolve({filter:/^react$/},()=>({path:'react',namespace:'fake-react'}));build.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'fake-jsx'}));
@@ -17,6 +17,10 @@ test('lost episode retry response survives reload and is reconciled without resu
   let posts=0,refreshes=0;const props={jobId:8,chapterId:3,retryable:true,disabled:false,maxImages:4,onChanged:async()=>{refreshes++}};
   const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
   globalThis.fetch=async()=>{posts++;throw new TypeError('connection lost')};
+  Object.defineProperty(globalThis,'navigator',{value:{locks:{request:async(_name,_options,callback)=>callback(null)}},configurable:true});
+  reset();let locked=walk(render(Retry,props));await locked.find(n=>n.type==='button'&&n.props.children==='Retry with existing limit').props.onClick();
+  assert.equal(posts,0);assert.equal(storage.size,0);
+  if(oldNavigator)Object.defineProperty(globalThis,'navigator',oldNavigator);else delete globalThis.navigator;
   reset();let tree=walk(render(Retry,{...props,limitValid:false}));
   assert.equal(tree.find(n=>n.type==='button'&&n.props.children==='Approve image attempt limit & retry').props.disabled,true);
   assert.equal(tree.find(n=>n.type==='button'&&n.props.children==='Retry with existing limit').props.disabled,false);
@@ -33,5 +37,5 @@ test('lost episode retry response survives reload and is reconciled without resu
   assert.equal(tree.some(n=>n.type==='button'&&n.props.children==='Retry with existing limit'),false);
   await tree.find(n=>n.type==='button'&&n.props.children==='Cancel pending retry').props.onClick();tree=walk(render(Retry,props));
   assert.ok(tree.some(n=>n.type==='button'&&n.props.children==='Retry with existing limit'));
- }finally{globalThis.fetch=oldFetch;globalThis.window=oldWindow;rmSync(target,{force:true})}
+ }finally{globalThis.fetch=oldFetch;globalThis.window=oldWindow;if(oldNavigator)Object.defineProperty(globalThis,'navigator',oldNavigator);else delete globalThis.navigator;rmSync(target,{force:true})}
 });
