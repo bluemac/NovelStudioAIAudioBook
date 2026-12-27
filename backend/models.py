@@ -46,6 +46,17 @@ class PaidVoicePreviewAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class VoiceCloneAttempt(Base):
+    __tablename__ = 'voice_clone_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    character_id: Mapped[int] = mapped_column(ForeignKey('characters.id'), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    voice_id: Mapped[str | None] = mapped_column(String(88), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class PaidDirectorAttempt(Base):
     __tablename__ = 'paid_director_attempts'
     token: Mapped[str] = mapped_column(String(36), primary_key=True)

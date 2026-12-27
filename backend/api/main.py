@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, VoiceCloneAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterCreate, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
@@ -70,8 +70,11 @@ from ..services.costing.director import configured_runpod_director, configured_o
 from ..services.costing.video import estimate_hailuo
 from ..services.recurring import router as recurring_router, validate_occurrence_snapshot
 
+from .voice_cloning import router as voice_cloning_router
+
 app = FastAPI(title='NovelStudio AI', version='0.1.0')
 app.include_router(recurring_router)
+app.include_router(voice_cloning_router)
 
 def allowed_browser_hosts():
     hosts = {'localhost', '127.0.0.1', '::1'}
@@ -2116,6 +2119,7 @@ def usage():
         directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
         sounds = list(db.scalars(select(PaidSoundAttempt).order_by(PaidSoundAttempt.reviewed_at.is_not(None),PaidSoundAttempt.created_at.asc()).limit(100)))
         references = list(db.execute(select(PaidReferenceAttempt,ReferenceGenerationJob.status).join(ReferenceGenerationJob,ReferenceGenerationJob.id==PaidReferenceAttempt.job_id).order_by(PaidReferenceAttempt.reviewed_at.is_not(None),PaidReferenceAttempt.created_at.asc()).limit(100)))
+        clones = list(db.scalars(select(VoiceCloneAttempt).order_by(VoiceCloneAttempt.reviewed_at.is_not(None),VoiceCloneAttempt.created_at.asc()).limit(100)))
         linked_rows = dict(db.execute(select(ProviderAttempt.legacy_reservation_id,ProviderAttempt.id).where(
             ProviderAttempt.legacy_reservation_id.in_([row.id for row in rows]))).all()) if rows else {}
         start=month_start()
@@ -2132,12 +2136,14 @@ def usage():
         unknown+=int(db.scalar(select(func.count()).select_from(PaidDirectorAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidSoundAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidReferenceAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(VoiceCloneAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidDirectorAttempt.estimate_micros),0)).where(PaidDirectorAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros),0)).where(PaidSoundAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidReferenceAttempt.estimate_micros),0)).where(PaidReferenceAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(VoiceCloneAttempt.estimate_micros),0)).where(VoiceCloneAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
@@ -2149,7 +2155,8 @@ def usage():
                 'standalone_attempts': [*({'kind':'voice_preview','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'confirmed_micros':a.confirmed_micros,'reviewed_at':a.reviewed_at} for a in previews),
                                         *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors),
                                         *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds),
-                                        *({'kind':'reference','id':str(a.job_id),'status':status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a,status in references)]}
+                                        *({'kind':'reference','id':str(a.job_id),'status':status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a,status in references),
+                                        *({'kind':'voice_clone','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in clones)]}
 
 class ExposureReview(BaseModel):
     checked_provider: Literal[True]
