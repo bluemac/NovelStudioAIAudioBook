@@ -19,6 +19,7 @@ os.environ.pop('OPENAI_API_KEY', None)
 os.environ.pop('ANTHROPIC_API_KEY', None)
 os.environ.pop('ELEVENLABS_API_KEY', None)
 os.environ.pop('RUNPOD_API_KEY', None)
+os.environ.pop('RUNWAYML_API_SECRET', None)
 os.environ.pop('SOUND_LOCAL_URL', None)
 os.environ.pop('SOUND_LOCAL_MODEL_REVISION', None)
 

@@ -25,6 +25,7 @@ from ..providers import media
 from ..providers.voice import VoiceSettings, effective_piper_revision, voice_provider
 from ..providers.image import ImageSettings, image_provider, comfy_seed
 from ..providers.video.local_http import LocalVideoSettings, LocalHTTPVideoProvider, probe_video
+from ..providers.video.runway_kling import RunwayOutputHostError
 from ..providers.video.lip_sync import LocalLipSyncSettings, LocalLipSyncProvider
 from ..providers.video.comfy_svd import ComfySVDSettings, ComfySVDProvider
 from ..schemas import Plan
@@ -46,7 +47,7 @@ from ..services.audio_mixing import music_mix_filter, multitrack_music_filter
 from ..services.provider_preferences import selections as provider_selections
 from ..services.encoding import video_encoder_args
 from ..services.recurring import advance_series, validate_occurrence_snapshot
-from ..services.costing.video import HailuoVideoSettings
+from ..services.costing.video import HailuoVideoSettings, RunwayKlingSettings
 from ..services.paid_video import generate_paid_video
 from ..services.paid_runpod_voice import generate_paid_runpod_voice, RunpodVoiceSubmissionUncertain
 from ..providers.runpod_voice import RunpodVoiceSettings
@@ -131,7 +132,7 @@ def provider_failure_boundary(category: str):
     """Do not persist arbitrary external service payloads in job history."""
     try:
         yield
-    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain, PaidReferenceSubmissionUncertain):
+    except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain, PaidReferenceSubmissionUncertain, RunwayOutputHostError):
         raise
     except Exception as exc:
         logging.warning('%s provider failed: %s', category, type(exc).__name__)
@@ -264,6 +265,7 @@ def produce_with_inputs(job_id, input_dir):
         video_data = animation_snapshot['settings'] if animation_snapshot else None
         video_settings = (ComfySVDSettings.model_validate(video_data) if video_data.get('provider') == 'comfyui_svd'
             else HailuoVideoSettings.model_validate(video_data) if video_data.get('provider') == 'runpod_hailuo'
+            else RunwayKlingSettings.model_validate(video_data) if video_data.get('provider') == 'runway_kling'
             else LocalVideoSettings.model_validate(video_data)) if video_data else None
         lip_config = animation_snapshot.get('lip_sync') if animation_snapshot else None
         lip_settings = LocalLipSyncSettings.model_validate(lip_config['settings']) if lip_config else None
@@ -275,7 +277,7 @@ def produce_with_inputs(job_id, input_dir):
             raise RuntimeError('An image regeneration selection is outside the saved plan')
     if settings.provider in ('openai', 'runpod') and not paid_generation_enabled():
         raise RuntimeError('Paid image generation is disabled; enable it explicitly in backend configuration')
-    if video_settings and video_settings.provider == 'runpod_hailuo' and not paid_generation_enabled():
+    if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling') and not paid_generation_enabled():
         raise RuntimeError('Paid video generation is disabled; no provider request was made')
     last_asset_check = 0.0
     def check_asset_cancel():
@@ -572,16 +574,16 @@ def produce_with_inputs(job_id, input_dir):
         animation_paths = []
         animation_status = 'economy'
         animation_partial = False
-        paid_animation = bool(video_settings and video_settings.provider == 'runpod_hailuo')
+        paid_animation = bool(video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'))
         if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
-            paid_video = video_settings.provider == 'runpod_hailuo'
+            paid_video = video_settings.provider in ('runpod_hailuo','runway_kling')
             if paid_video:
                 durations = animation.get('clips', [animation['allocated_seconds']])
                 if (not isinstance(durations,list) or not durations or len(durations)>20 or
                     any(isinstance(value,bool) or value not in (6,10) for value in durations) or
                     sum(durations)!=animation['allocated_seconds'] or
                     animation.get('continuation') not in (None,'previous_frame')):
-                    raise RuntimeError('The saved RunPod animation allocation is invalid')
+                    raise RuntimeError('The saved paid animation allocation is invalid')
                 durations = [int(value) for value in durations]
             else:
                 durations = [d]
@@ -616,7 +618,7 @@ def produce_with_inputs(job_id, input_dir):
                     try:
                         if clip_path.exists() or clip_path.is_symlink():
                             ensure_cache_integrity(clip_path, 'animation', check_asset_cancel)
-                            probe_video(clip_path, clip_duration)
+                            probe_video(clip_path, clip_duration, require_silent=True) if video_settings.provider=='runway_kling' else probe_video(clip_path, clip_duration)
                             marker.unlink(missing_ok=True)
                         else:
                             ensure_missing_cache_may_be_created(clip_path, 'animation')
@@ -631,8 +633,14 @@ def produce_with_inputs(job_id, input_dir):
                                     if paid_video:
                                         price=video_settings.price_6s_micros if clip_duration==6 else video_settings.price_10s_micros
                                         item='scene:'+str(scene.timeline_id)+(f':clip:{clip_index}' if clip_index else '')
-                                        generate_paid_video(job_id,item,digest,price,approved_estimate_token,
-                                            clip_image,scene.animation_prompt,clip_duration,temp_video,check)
+                                        if video_settings.provider=='runway_kling':
+                                            from ..providers.video.runway_kling import RunwayKlingProvider
+                                            generate_paid_video(job_id,item,digest,price,approved_estimate_token,
+                                                clip_image,scene.animation_prompt,clip_duration,temp_video,check,
+                                                provider=RunwayKlingProvider(video_settings),provider_name='runway_kling')
+                                        else:
+                                            generate_paid_video(job_id,item,digest,price,approved_estimate_token,
+                                                clip_image,scene.animation_prompt,clip_duration,temp_video,check)
                                     else:
                                         provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
                                         provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)
@@ -785,7 +793,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

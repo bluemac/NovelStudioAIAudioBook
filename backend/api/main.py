@@ -2009,11 +2009,11 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
         preferences = provider_selections(db)
         try: video_settings = configured_local_video(preferences['video'], preferences['local_config'])
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
-        if video_settings and video_settings.provider == 'runpod_hailuo' and data.mode != 'economy':
-            if data.price_per_second_micros: raise HTTPException(400, 'RunPod clip prices come from backend configuration')
+        if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling') and data.mode != 'economy':
+            if data.price_per_second_micros: raise HTTPException(400, 'Paid clip prices come from backend configuration')
             result=estimate_hailuo(plan,chapter.id,chapter.plan_revision,data.mode,data.max_seconds,data.max_cost_micros,video_settings)
-            result['generation_available']=paid_generation_enabled() and bool(os.environ.get('RUNPOD_API_KEY'))
-            result['note']='Configured RunPod clip estimates; provider charges and infrastructure can differ. Full mode can use up to 20 clips per scene, conditioning each on a frame near the end of the previous clip; continuity is not guaranteed. The final frame is held when speech runs longer.'
+            result['generation_available']=paid_generation_enabled() and bool(os.environ.get('RUNWAYML_API_SECRET' if video_settings.provider=='runway_kling' else 'RUNPOD_API_KEY'))
+            result['note']='Configured paid clip estimates; provider charges and infrastructure can differ. Full mode can use up to 20 clips per scene, conditioning each on a frame near the end of the previous clip; continuity is not guaranteed. The final frame is held when speech runs longer.'
         elif video_settings and data.mode != 'economy':
             result['estimate_token'] = hashlib.sha256((result['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
             result['generation_available'] = True
@@ -2043,7 +2043,7 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
             preferences=provider_selections(db)
             try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
             except ValueError as exc: raise HTTPException(400,'Invalid animation provider settings.') from exc
-            if video_settings and video_settings.provider=='runpod_hailuo':
+            if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'):
                 allocation=estimate_hailuo(plan,chapter.id,chapter.plan_revision,animation_mode,max_animated_seconds,max_animation_cost_micros,video_settings)
                 include_paid_video_estimate(result,allocation)
         planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
@@ -2200,8 +2200,8 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
         if not video_settings: raise HTTPException(403, 'Generative animation is unavailable; configure a local animation service or select Economy mode')
         if data.expected_plan_revision is None: raise HTTPException(400, 'An animation job requires a saved plan revision')
-        if video_settings.provider == 'runpod_hailuo':
-            if not os.environ.get('RUNPOD_API_KEY'): raise HTTPException(400, 'Configure the RunPod credential on the backend')
+        if video_settings.provider in ('runpod_hailuo','runway_kling'):
+            if not os.environ.get('RUNWAYML_API_SECRET' if video_settings.provider=='runway_kling' else 'RUNPOD_API_KEY'): raise HTTPException(400, 'Configure the selected video provider credential on the backend')
             if data.resolution == 'preview': raise HTTPException(400, 'Preview resolution does not use paid animation; select Economy or a final resolution')
             allocation=estimate_hailuo(Plan.model_validate_json(chapter.plan),chapter.id,chapter.plan_revision,data.animation_mode,
                 data.max_animated_seconds,data.max_animation_cost_micros,video_settings)
@@ -2254,9 +2254,9 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         raise HTTPException(400, 'Remove the parallax mask before regenerating its source illustration')
     if estimate['paid_required'] and regenerated:
         settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
-    elif regenerated and animation_snapshot and video_settings.provider == 'runpod_hailuo':
+    elif regenerated and animation_snapshot and video_settings.provider in ('runpod_hailuo','runway_kling'):
         settings, plan, estimate = estimate_for_chapter(db, chapter, preferences, regenerated)
-    if animation_snapshot and video_settings.provider == 'runpod_hailuo':
+    if animation_snapshot and video_settings.provider in ('runpod_hailuo','runway_kling'):
         include_paid_video_estimate(estimate,allocation)
     # Fresh variations have job-specific seeds and cannot be cached before the job exists.
     # For ordinary images, count only cache misses; the worker reserves each actual
@@ -2408,7 +2408,7 @@ def start_batch(novel_id: int, data: BatchJobCreate):
         if data.animation_mode != 'economy':
             try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
             except ValueError as exc: raise HTTPException(400,'Invalid animation provider settings.') from exc
-            if video_settings and video_settings.provider=='runpod_hailuo':
+            if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'):
                 raise HTTPException(403,'Batch paid generation is unavailable; approve each episode separately')
         pending = []
         try:

@@ -59,7 +59,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   OpenAI and Anthropic indexed Director analysis now use the same explicit approval and recovery path with synthetic transport tests; live compatibility is unverified. RunPod indexed Director analysis has configurable cost
   estimates, explicit approval, durable request recovery, and simulated tests
   including partial-batch failure. After explicit approval of a new attempt, validated completed batches from the same revision and endpoint are reused; uncertain calls are never replayed under the old key. Estimates conservatively reserve the full analysis. Live compatibility and output quality remain
-  unverified. A RunPod Hailuo image-to-video transport has offline request,
+  unverified. Runway Kling 3 Pro image-to-video is wired into paid allocation, episode approval, durable task recovery, worker execution and Settings; simulated transport and worker tests pass. It requests no audio and rejects returned audio streams. Its documented example output host is configurable, and real provider compatibility, output host and playback remain unverified. A RunPod Hailuo image-to-video transport has offline request,
   polling and download tests. Its fixed-duration clip allocator now enforces
   configured estimated cost and animated-second limits in offline tests. The
   episode UI and backend now require allocation and combined-cost approval. The
@@ -99,6 +99,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full backend regression before the source-edit changes: 782 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest complete frontend suite passed 112 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
+Latest full backend regression before the source-edit changes: 782 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest animation and provider regression passed 94 tests; the complete frontend suite passed 114 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.

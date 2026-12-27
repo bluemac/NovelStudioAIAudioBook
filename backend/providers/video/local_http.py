@@ -36,6 +36,9 @@ class LocalVideoSettings(BaseModel):
 def configured_local_video(provider_override=None, local_config=None):
     local_config=local_config or {}
     provider = provider_override or os.environ.get('VIDEO_PROVIDER', 'none')
+    if provider == 'runway_kling':
+        from ...services.costing.video import configured_runway_kling
+        return configured_runway_kling()
     if provider == 'runpod_hailuo':
         from ...services.costing.video import configured_hailuo_video
         return configured_hailuo_video()
@@ -57,7 +60,7 @@ def validate_image(path: Path) -> bytes:
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc: raise ValueError('Video source must be a valid PNG') from exc
     return data
 
-def probe_video(path: Path, expected: float):
+def probe_video(path: Path, expected: float, require_silent: bool = False):
     import json, math
     try:
         result = subprocess.run([os.environ.get('FFPROBE','ffprobe'), '-v','error','-protocol_whitelist','file,pipe', '-show_entries','format=duration:stream=codec_type,width,height', '-of','json',str(path)],capture_output=True,text=True,check=True,timeout=30)
@@ -65,6 +68,8 @@ def probe_video(path: Path, expected: float):
         streams = payload['streams']
         if not isinstance(streams, list) or not all(isinstance(stream, dict) for stream in streams):
             raise ValueError('Invalid video streams')
+        if require_silent and any(stream.get('codec_type')=='audio' for stream in streams):
+            raise ValueError('Generated animation must not contain an audio track')
         videos=[stream for stream in streams if stream.get('codec_type')=='video']
         if not math.isfinite(seconds) or (seconds > expected + 0.001 or seconds < expected - 0.15) or len(videos)!=1 or not 0 < videos[0].get('width',0) <= 4096 or not 0 < videos[0].get('height',0) <= 4096:
             raise ValueError('Video dimensions or duration do not match')

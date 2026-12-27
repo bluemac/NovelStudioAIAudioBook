@@ -1,3 +1,4 @@
+import {isPaidVideoProvider} from './paidVideo';
 import { numericInputAllowed } from './numericInput';
 import React, {useState} from 'react';
 import {timedRead} from './timedRead';
@@ -24,7 +25,7 @@ export default function AnimationPlanner({chapterId, revision, dirty, provider, 
   const [mode,setMode]=useState<'economy'|'cinematic'|'full'>('cinematic');
   const [seconds,setSeconds]=useState('30'), [budget,setBudget]=useState('0'), [price,setPrice]=useState('0');
   const [result,setResult]=useState<Result|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
-  const paid=provider==='runpod_hailuo';
+  const paid=isPaidVideoProvider(provider);
   const validNumber=(value:string,max:number)=>value.trim()!==''&&Number.isFinite(Number(value))&&Number(value)>=0&&Number(value)<=max;
   const inputsValid=validNumber(seconds,3600)&&validNumber(budget,1000000)&&validNumber(price,1000);
   async function calculate() {

@@ -112,5 +112,12 @@ test('batch review queues only the confirmed saved chapters and surfaces partial
   tree=walk(render(Batch,animated));await tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue')).props.onClick();
   assert.equal(animatedBodies[0].animation_mode,'full');assert.equal(animatedBodies[0].animation_estimate_token,'b'.repeat(64));assert.equal(animatedBodies[0].max_cost,'0.300000');
   assert.equal(animatedBodies[0].lip_sync,true);assert.equal(animatedBodies[0].lip_sync_authorized,true);
+  globalThis.window={localStorage:storage(),confirm:()=>true};animatedBodies.length=0;
+  const runway={...animated,videoProvider:'runway_kling'};reset();tree=walk(render(Batch,runway));
+  tree.find(item=>item.props.id==='paid-batch-animation').props.onChange({target:{value:'full'}});
+  tree=walk(render(Batch,runway));tree.find(item=>item.props.id==='paid-batch-video-budget').props.onChange({target:{value:'0.4'}});
+  tree=walk(render(Batch,runway));await tree.find(item=>item.type==='button'&&item.props.children==='Review selected episode costs').props.onClick();
+  tree=walk(render(Batch,runway));await tree.find(item=>item.type==='button'&&JSON.stringify(item.props.children).includes('Confirm and queue')).props.onClick();
+  assert.equal(animatedBodies[0].animation_mode,'full');assert.equal(animatedBodies[0].animation_estimate_token,'b'.repeat(64));
  }finally{globalThis.window=oldWindow;rmSync(uiTarget,{force:true})}
 });

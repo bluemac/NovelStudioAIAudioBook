@@ -1,4 +1,4 @@
-"""Conservative RunPod Hailuo animation allocation; no provider calls."""
+"""Conservative fixed-duration paid animation allocation; no provider calls."""
 import hashlib
 import json
 import os
@@ -21,7 +21,21 @@ def configured_hailuo_video():
         price_10s_micros=dollars_to_micros(os.environ.get('RUNPOD_VIDEO_10S_MAX_COST_USD','0')))
 
 
-def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,max_cost_micros:int,settings:HailuoVideoSettings):
+class RunwayKlingSettings(BaseModel):
+    provider: str = Field(default='runway_kling',pattern='^runway_kling$')
+    price_6s_micros: int = Field(gt=0,le=1_000_000_000_000)
+    price_10s_micros: int = Field(gt=0,le=1_000_000_000_000)
+    output_host: str = Field(default='dnznrvs05pmza.cloudfront.net',pattern=r'^[a-z0-9-]{1,63}\.cloudfront\.net$')
+
+
+def configured_runway_kling():
+    configured_monthly_limit()
+    return RunwayKlingSettings(price_6s_micros=dollars_to_micros(os.environ.get('RUNWAY_VIDEO_6S_MAX_COST_USD','0')),
+        price_10s_micros=dollars_to_micros(os.environ.get('RUNWAY_VIDEO_10S_MAX_COST_USD','0')),
+        output_host=os.environ.get('RUNWAY_OUTPUT_HOST') or 'dnznrvs05pmza.cloudfront.net')
+
+
+def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,max_cost_micros:int,settings:HailuoVideoSettings | RunwayKlingSettings):
     if mode not in ('economy','cinematic','full'):raise ValueError('Unsupported animation mode')
     if isinstance(max_seconds,bool) or not isinstance(max_seconds,(int,float)) or not 0<=max_seconds<=3600:raise ValueError('Invalid animation seconds limit')
     if isinstance(max_cost_micros,bool) or not isinstance(max_cost_micros,int) or not 0<=max_cost_micros<=1_000_000_000_000:raise ValueError('Invalid animation budget')

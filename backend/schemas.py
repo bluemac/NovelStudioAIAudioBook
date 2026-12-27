@@ -291,7 +291,7 @@ class ProviderPreferencesWrite(BaseModel):
     director: Literal['mock', 'ollama', 'local_chat', 'runpod', 'openai', 'anthropic'] | None = None
     voice: Literal['system', 'local_http', 'piper', 'elevenlabs', 'runpod_voice', 'openai_realtime'] | None = None
     image: Literal['mock', 'comfyui', 'openai', 'runpod'] | None = None
-    video: Literal['none', 'local_http', 'comfyui_svd', 'runpod_hailuo'] | None = None
+    video: Literal['none', 'local_http', 'comfyui_svd', 'runpod_hailuo', 'runway_kling'] | None = None
     lip_sync: Literal['none', 'local_http'] | None = None
     local_config: LocalProviderConfig = Field(default_factory=LocalProviderConfig)
 

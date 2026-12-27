@@ -73,6 +73,12 @@ test('estimate inputs stay fixed while loading and unsaved edits block approval'
     tree=walk(render(Planner,paidProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
     tree=walk(render(Planner,paidProps));tree.find(item=>item.type==='button'&&item.props.children==='Approve paid animation allocation').props.onClick();
     assert.equal(approved.budgetMicros,200000);assert.equal(approved.token,'b'.repeat(64));
+    reset();const runwayProps={...props,provider:'runway_kling'};tree=walk(render(Planner,runwayProps));
+    assert.equal(tree.some(item=>item.props.id==='animation-price'),false);
+    tree.find(item=>item.props.id==='animation-budget').props.onChange({target:{value:'0.2',validity:{badInput:false}}});
+    tree=walk(render(Planner,runwayProps));await tree.find(item=>item.type==='button'&&item.props.children==='Estimate saved plan').props.onClick();
+    tree=walk(render(Planner,runwayProps));tree.find(item=>item.type==='button'&&item.props.children==='Approve paid animation allocation').props.onClick();
+    assert.equal(approved.budgetMicros,200000);assert.equal(approved.token,'b'.repeat(64));
     reset();tree=walk(render(Planner,paidProps));
     tree.find(item=>item.props.id==='animation-mode').props.onChange({target:{value:'full'}});
     tree=walk(render(Planner,paidProps));tree.find(item=>item.props.id==='animation-budget').props.onChange({target:{value:'0.4',validity:{badInput:false}}});

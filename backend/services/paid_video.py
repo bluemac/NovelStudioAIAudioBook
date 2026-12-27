@@ -1,4 +1,4 @@
-"""Durable RunPod video attempt handling, separate from episode activation."""
+"""Durable paid video attempt handling, separate from episode activation."""
 from sqlalchemy import select
 
 from ..database.db import Session
@@ -9,10 +9,10 @@ from .costing.budget import dollars_to_micros
 
 
 def generate_paid_video(job_id, scene_key, request_hash, estimate_micros, approved_token, image, prompt,
-                        clip_seconds, output, check_cancel, provider=None):
+                        clip_seconds, output, check_cancel, provider=None, provider_name='runpod_hailuo'):
     """Reserve before submit, or poll a previously recorded remote ID only."""
     provider=provider or RunpodHailuoProvider()
-    args=dict(provider='runpod_hailuo',category='video',item_key=scene_key,request_hash=request_hash,
+    args=dict(provider=provider_name,category='video',item_key=scene_key,request_hash=request_hash,
               estimate_micros=estimate_micros,reserve_micros=estimate_micros,approved_estimate_token=approved_token)
     with Session() as db:
         existing=db.scalar(select(ProviderAttempt).where(ProviderAttempt.job_id==job_id,
