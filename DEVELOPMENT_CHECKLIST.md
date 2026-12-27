@@ -99,6 +99,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest full backend regression before the source-edit changes: 782 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest animation and provider regression passed 94 tests; the complete frontend suite passed 114 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
+Latest full backend regression: 801 passed and 31 skipped with FFmpeg and FFprobe disabled. The latest animation and provider regression passed 94 tests; the complete frontend suite passed 114 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
