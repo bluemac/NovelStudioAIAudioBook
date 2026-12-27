@@ -24,7 +24,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
 from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
-from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
+from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
 from ..agents.director.director import DirectorInputLimitError, MAX_OFFLINE_SEGMENTS
@@ -1196,6 +1196,34 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
             attempt=db.get(PaidDirectorAttempt,token)
             if attempt: attempt.status='uncertain';attempt.reviewed_at=None;db.commit()
         raise HTTPException(502,'Analysis may be billable; check its recovery status and the saved plan before retrying.') from exc
+
+@app.get('/api/chapters/{chapter_id}')
+def get_chapter(chapter_id: int):
+    with Session() as db: return obj(require(db, Chapter, chapter_id))
+
+
+@app.put('/api/chapters/{chapter_id}/source')
+def update_chapter_source(chapter_id: int, data: ChapterSourceUpdate):
+    """Correct imported source before any plan or production history exists."""
+    with Session() as db:
+        # Serialize the history check with analysis and job creation.
+        db.execute(text('BEGIN IMMEDIATE'))
+        chapter = require(db, Chapter, chapter_id)
+        has_history = (db.scalar(select(PlanRevision.id).where(PlanRevision.chapter_id == chapter_id).limit(1)) is not None
+            or db.scalar(select(Job.id).where(Job.chapter_id == chapter_id).limit(1)) is not None
+            or db.scalar(select(ContinuityProposal.id).where(ContinuityProposal.chapter_id == chapter_id).limit(1)) is not None)
+        if chapter.plan is not None or has_history:
+            raise HTTPException(409, 'Source can only be changed before chapter analysis or production history exists')
+        paid_active = db.scalar(select(PaidDirectorAttempt.token).where(PaidDirectorAttempt.chapter_id == chapter_id,
+            PaidDirectorAttempt.status == 'intent', PaidDirectorAttempt.reviewed_at.is_(None)).limit(1))
+        if paid_active: raise HTTPException(409, 'Wait for the paid analysis request to finish or resolve it before changing source')
+        changed = db.execute(update(Chapter).where(Chapter.id == chapter_id, Chapter.plan.is_(None),
+            Chapter.plan_revision == data.expected_revision).values(title=data.title, text=data.text,
+            plan_revision=Chapter.plan_revision + 1))
+        if not changed.rowcount:
+            db.rollback(); raise HTTPException(409, 'Chapter changed elsewhere; reload before saving')
+        db.commit(); db.refresh(chapter); return obj(chapter)
+
 
 @app.post('/api/chapters/{chapter_id}/analyze')
 def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0), only_if_unplanned: bool = False):

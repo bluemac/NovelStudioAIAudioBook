@@ -49,6 +49,17 @@ class ChapterCreate(BaseModel):
     def require_content(cls, value: str) -> str:
         if not value.strip(): raise ValueError('Chapter title and text cannot be blank')
         return value
+class ChapterSourceUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    text: str = Field(min_length=1, max_length=200000)
+    expected_revision: int = Field(ge=0, le=9223372036854775806)
+
+    @field_validator('title', 'text')
+    @classmethod
+    def require_content(cls, value: str) -> str:
+        if not value.strip(): raise ValueError('Chapter title and text cannot be blank')
+        return value
+
 class ChapterBatchCreate(BaseModel):
     chapters: list[ChapterCreate] = Field(min_length=1, max_length=20)
 
