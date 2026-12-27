@@ -1,0 +1,28 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {build} from 'esbuild';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {rmSync} from 'node:fs';
+
+test('cast upload requires authorization and displays grouped review',async()=>{
+ const target=fileURLToPath(new URL('./.cast-review.cjs',import.meta.url)),oldFetch=globalThis.fetch;
+ try{
+  await build({stdin:{contents:"export {default as Review} from './CastReview.tsx';export {render,reset} from 'react';",resolveDir:fileURLToPath(new URL('../src',import.meta.url)),loader:'js'},outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent',plugins:[{name:'fake-react',setup(b){
+   b.onResolve({filter:/^react$/},()=>({path:'react',namespace:'r'}));b.onResolve({filter:/^react\/jsx-runtime$/},()=>({path:'jsx',namespace:'j'}));
+   b.onLoad({filter:/.*/,namespace:'j'},()=>({contents:"export const jsx=(type,props)=>({type,props});export const jsxs=jsx;export const Fragment='fragment';",loader:'js'}));
+   b.onLoad({filter:/.*/,namespace:'r'},()=>({contents:"let values=[],i=0;export function reset(){values=[]}export function render(c,p){i=0;return c(p)}export function useState(v){let n=i++;if(!(n in values))values[n]=typeof v==='function'?v():v;return [values[n],x=>{values[n]=typeof x==='function'?x(values[n]):x}]}export function useEffect(){}"}));
+  }}]});
+  const {Review,render,reset}=createRequire(import.meta.url)(target);
+  const walk=node=>Array.isArray(node)?node.flatMap(walk):node&&typeof node==='object'&&node.props?[node,...walk(node.props.children)]:[];
+  const job={id:8,novel_id:2,filename:'episode.mp4',status:'completed',purpose:'cast',error:null};
+  const complete={...job,result:{groups:[{id:1,segments:[{start:1,end:3,text:'A sample'}]}],ungrouped:[],truncated:false},assignments:{},suggestions:{}};
+  let posts=0;globalThis.fetch=async(url,options)=>{if(options?.method==='POST'){posts++;assert.equal(options.body.get('cast_review'),'true');assert.equal(options.body.get('authorized'),'true');return {ok:true,json:async()=>job}}return {ok:true,json:async()=>url.endsWith('/cast-review')?complete:[job]}};
+  const props={novelId:2,characters:[{id:7,name:'Ari',revision:1,voice_provider:'system'}],disabled:false,onChanged:async()=>{}};
+  reset();let tree=walk(render(Review,props));tree.find(n=>n.props.id==='cast-video-2').props.onChange({target:{files:[new File(['video'],'episode.mp4')]}});
+  tree=walk(render(Review,props));assert.equal(tree.find(n=>n.type==='button'&&n.props.children==='Upload and analyze cast').props.disabled,true);assert.equal(posts,0);
+  tree.find(n=>n.type==='input'&&n.props.type==='checkbox').props.onChange({target:{checked:true}});tree=walk(render(Review,props));await tree.find(n=>n.type==='button'&&n.props.children==='Upload and analyze cast').props.onClick();
+  tree=walk(render(Review,props));await tree.find(n=>n.type==='button'&&n.props.children==='Review cast').props.onClick();
+  tree=walk(render(Review,props));assert.equal(posts,1);assert.ok(tree.some(n=>typeof n.type==='function'&&n.type.name==='CastGroup'&&n.props.group.id===1));
+ }finally{globalThis.fetch=oldFetch;rmSync(target,{force:true})}
+});

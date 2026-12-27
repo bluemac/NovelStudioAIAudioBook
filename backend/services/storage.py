@@ -5,7 +5,7 @@ from pathlib import Path
 
 def measure(root: Path) -> dict:
     categories={}
-    for name in ('novels','episodes','cache','reference-snapshots'):
+    for name in ('novels','episodes','cache','reference-snapshots','transcriptions','cast-audio'):
         path=root/name;total=0;files=0;unreadable=0
         if path.is_symlink():
             categories[name]={'bytes':0,'files':0,'unreadable':1};continue

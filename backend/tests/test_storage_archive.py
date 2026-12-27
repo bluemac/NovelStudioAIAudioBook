@@ -385,7 +385,7 @@ def test_restored_legacy_database_upgrades_without_changing_source(tmp_path):
     subprocess.run(command + ['upgrade', 'head'], cwd=root, env=restored_env, check=True, capture_output=True, text=True)
     with sqlite3.connect(restored_db) as db:
         assert db.execute('SELECT text FROM chapters WHERE id=1').fetchone() == ('Preserved text',)
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0082',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0083',)
         assert db.execute('SELECT count(*) FROM voice_clone_attempts').fetchone() == (0,)
     with sqlite3.connect(source_db) as db:
         assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0001',)

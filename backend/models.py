@@ -66,6 +66,10 @@ class VideoTranscription(Base):
     status: Mapped[str] = mapped_column(String(20), default='queued')
     transcript: Mapped[str | None] = mapped_column(Text, nullable=True)
     timings_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    purpose: Mapped[str] = mapped_column(String(20), default='transcript', server_default='transcript')
+    cast_audio_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cast_groups_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cast_assignments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 

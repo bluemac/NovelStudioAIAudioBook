@@ -28,6 +28,11 @@ def features(path: Path):
                 raise ValueError('Use a WAV sample between 1 and 60 seconds containing speech.')
             samples=np.frombuffer(wav.readframes(frames),dtype='<i2').astype(np.float32).reshape(-1,channels).mean(axis=1)/32768
     except (wave.Error,EOFError) as exc:raise ValueError('The sample must be a valid uncompressed WAV file.') from exc
+    return sample_features(samples,rate)
+
+
+def sample_features(samples,rate):
+    import numpy as np
     size=round(rate*.04);step=round(rate*.08);pitches=[];centroids=[]
     window=np.hanning(size)
     for start in range(0,len(samples)-size+1,step):

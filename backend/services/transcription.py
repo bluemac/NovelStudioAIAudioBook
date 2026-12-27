@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 from sqlalchemy import select, text
 from ..database.db import ROOT, Session
@@ -51,12 +52,24 @@ def execute_transcription(identifier):
     with Session() as db:
         job=db.get(VideoTranscription,identifier)
         if not job or job.status!='running':return
-        path=ROOT/(job.source_path or '')
-    transcript=None;timings=[]
+        path=ROOT/(job.source_path or '');purpose=job.purpose
+    transcript=None;timings=[];cast_path=None;cast_groups=None
     try:
         if path.is_symlink() or not path.resolve().is_relative_to((ROOT/'transcriptions').resolve()) or not path.is_file():raise ValueError('Uploaded video is unavailable.')
         with tempfile.TemporaryDirectory(prefix='novelstudio-transcript-') as directory:
-            transcript=audio_to_text(path,Path(directory)/'speech.wav',timings=timings)
+            audio=Path(directory)/'speech.wav'
+            transcript=audio_to_text(path,audio,timings=timings)
+            if purpose=='cast':
+                from .cast_grouping import group_speech
+                cast_groups=group_speech(audio,timings)
+                folder=ROOT/'cast-audio'
+                if folder.is_symlink() or not folder.resolve().is_relative_to(ROOT):raise ValueError('Cast audio storage is unavailable.')
+                folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+                cast_path=folder/(uuid.uuid4().hex+'.wav')
+                # Copy across filesystems, then publish only after a complete copy.
+                import shutil
+                with audio.open('rb') as source,cast_path.open('xb') as target:shutil.copyfileobj(source,target)
+                os.chmod(cast_path,0o600)
         error=None
     except ImportError:
         error='Local transcription is not installed. Install faster-whisper and restart the worker.'
@@ -68,10 +81,18 @@ def execute_transcription(identifier):
         error=str(exc) if type(exc) is ValueError else 'Transcription failed. Check the local model, network for the first download, and available storage.'
     with Session() as db:
         job=db.get(VideoTranscription,identifier)
-        if not job or job.status!='running':return
+        if not job or job.status!='running':
+            if cast_path:cast_path.unlink(missing_ok=True)
+            return
         job.error=error;job.status='failed' if error else 'completed'
-        if not error:job.transcript=transcript;job.timings_json=json.dumps(timings,ensure_ascii=False);job.source_path=None
+        if not error:
+            job.transcript=transcript;job.timings_json=json.dumps(timings,ensure_ascii=False);job.source_path=None
+            if cast_path:
+                job.cast_audio_path=str(cast_path.relative_to(ROOT));job.cast_groups_json=json.dumps(cast_groups,ensure_ascii=False);job.cast_assignments_json='{}'
         db.commit()
+    if error and cast_path:
+        try:cast_path.unlink(missing_ok=True)
+        except OSError:pass
     if not error:
         try:path.unlink(missing_ok=True)
         except OSError:pass
