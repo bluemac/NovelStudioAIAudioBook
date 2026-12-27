@@ -99,6 +99,6 @@ Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical
 strict-cap requirements are superseded by the user's latest directive.
 
-Latest grouped regression: 699 backend tests plus 59 migration and archive tests passed, with 31 skipped; 102 frontend tests and the frontend production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
+Latest full backend regression: 781 passed, 31 skipped, and one obsolete capability-contract assertion failed; the compatibility key was restored and the 21 focused provider tests then passed. The latest complete frontend suite passed 112 tests and the production build passed. Subsequent Director suggestion and endpoint-isolation tests passed in focused suites. Docker Compose configuration
 could not be checked because the `docker` command is not installed in this
 shell. No live provider or media render was run.
