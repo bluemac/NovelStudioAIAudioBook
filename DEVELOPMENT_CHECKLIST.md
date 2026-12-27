@@ -93,7 +93,7 @@ application budgets are estimates, not guaranteed external invoice ceilings.
   creation submissions and standalone paid analyses, previews, or sounds from another
   tab. Recovery actions and browsers without Web Locks still require care.
 - [ ] F: Complete Mac installation, usability, local security, documentation and
-  remaining offline regression checks. Clean-host acceptance remains deferred.
+  remaining offline regression checks. Settings now reports animation provider configuration without contacting it, and identifies OpenAI Realtime speech as available for configuration rather than unavailable. Historical audit and manual documents still need a final reconciliation. Clean-host acceptance remains deferred.
 
 Next: continue unfinished continuity, editing, provider coverage, recovery and
 local usability work without live calls or media rendering. Historical

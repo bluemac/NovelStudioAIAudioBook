@@ -106,6 +106,24 @@ def provider_status(preferences=None) -> dict[str, dict[str, str]]:
         else: checks['voice']=result('configured','Paid OpenAI Realtime speech configured; live compatibility and fidelity are unverified.')
     elif voice_settings:
         checks['voice'] = result('available' if voice else 'unavailable', f'Local speech engine: {voice}.' if voice else 'Install espeak-ng or macOS system speech.')
+    from ..providers.video.local_http import configured_local_video
+    video_name = preferences.get('video') or os.environ.get('VIDEO_PROVIDER', 'none')
+    if video_name == 'none':
+        checks['animation'] = result('disabled', 'Still-image camera effects are available; no animation provider is selected.')
+    elif video_name in ('runpod_hailuo', 'runway_kling') and not paid_generation_enabled():
+        checks['animation'] = result('disabled', 'Paid animation is disabled in backend configuration.')
+    else:
+        try:
+            video = configured_local_video(video_name, preferences.get('local_config'))
+            key = {'runpod_hailuo': 'RUNPOD_API_KEY', 'runway_kling': 'RUNWAYML_API_SECRET'}.get(video_name)
+            if not video:
+                checks['animation'] = result('invalid configuration', 'Select a supported animation provider.')
+            elif key and not os.environ.get(key):
+                checks['animation'] = result('invalid configuration', 'Set the animation provider credential in backend configuration.')
+            else:
+                checks['animation'] = result('configured', 'Animation provider configured; connectivity, model compatibility and playback are unverified.')
+        except (ValueError, TypeError):
+            checks['animation'] = result('invalid configuration', 'Check the animation endpoint, model, output host and pricing in backend configuration.')
     render_ready = all(shutil.which(os.environ.get(name, default)) for name, default in [('FFMPEG', 'ffmpeg'), ('FFPROBE', 'ffprobe')])
     checks['render'] = result('available' if render_ready else 'unavailable', 'FFmpeg and FFprobe executables found.' if render_ready else 'FFmpeg and FFprobe executables must both be available to the backend and worker.')
     if platform.system() != 'Darwin':

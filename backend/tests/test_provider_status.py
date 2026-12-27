@@ -66,8 +66,26 @@ def test_status_endpoint_reports_real_check(client, monkeypatch):
     monkeypatch.setenv('IMAGE_PROVIDER', 'mock')
     response = client.get('/api/providers/status')
     assert response.status_code == 200
-    assert set(response.json()) == {'director', 'image', 'voice', 'render', 'hardware encoder'}
+    assert set(response.json()) == {'director', 'image', 'voice', 'animation', 'render', 'hardware encoder'}
     assert response.json()['image']['status'] == 'available'
+
+
+def test_paid_animation_status_is_offline_and_never_exposes_credentials(monkeypatch):
+    monkeypatch.setenv('DIRECTOR_PROVIDER', 'mock'); monkeypatch.setenv('IMAGE_PROVIDER', 'mock')
+    monkeypatch.setenv('VIDEO_PROVIDER', 'runway_kling')
+    monkeypatch.setenv('RUNWAY_VIDEO_6S_MAX_COST_USD', '0.2')
+    monkeypatch.setenv('RUNWAY_VIDEO_10S_MAX_COST_USD', '0.4')
+    monkeypatch.setenv('MONTHLY_BUDGET_USD', '5')
+    monkeypatch.setenv('RUNWAYML_API_SECRET', 'private-fixture')
+    monkeypatch.setattr(httpx, 'Client', lambda *a, **k: (_ for _ in ()).throw(AssertionError('unexpected network')))
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'false')
+    assert provider_status()['animation']['status'] == 'disabled'
+    monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION', 'true')
+    status = provider_status()['animation']
+    assert status['status'] == 'configured' and 'unverified' in status['detail']
+    assert 'private-fixture' not in str(status)
+    monkeypatch.delenv('RUNWAYML_API_SECRET')
+    assert provider_status()['animation']['status'] == 'invalid configuration'
 
 
 def test_hardware_status_never_claims_encoder_was_verified(monkeypatch):
