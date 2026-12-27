@@ -110,3 +110,20 @@ test('a simultaneous cross-tab creation is rejected before dispatch when Web Loc
   assert.equal(calls,1);release();assert.equal(await first,'created');
  }finally{if(oldNavigator)Object.defineProperty(globalThis,'navigator',oldNavigator);else delete globalThis.navigator;rmSync(target,{force:true})}
 });
+
+test('shared pending creation changes notify this tab and other tabs',async()=>{
+ const target=fileURLToPath(new URL('./.pending-events.cjs',import.meta.url));
+ const oldWindow=globalThis.window;
+ try {
+  await build({entryPoints:[fileURLToPath(new URL('../src/pendingCreation.ts',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
+  const {watchPendingCreations,beginPendingCreation,clearPendingCreation,PENDING_CREATION_KEY}=createRequire(import.meta.url)(target);
+  const events=new EventTarget(),values=new Map(),storage={getItem:k=>values.get(k)??null,setItem:(k,v)=>values.set(k,v)};
+  globalThis.window=events;let changes=0;const unsubscribe=watchPendingCreations(events,()=>changes++);
+  const token='00000000-0000-4000-8000-000000000021';
+  beginPendingCreation(storage,'episode-job:3','episode-job:3',token);assert.equal(changes,1);
+  clearPendingCreation(storage,'episode-job:3',token);assert.equal(changes,2);
+  const unrelated=new Event('storage');Object.defineProperty(unrelated,'key',{value:'unrelated'});events.dispatchEvent(unrelated);assert.equal(changes,2);
+  const remote=new Event('storage');Object.defineProperty(remote,'key',{value:PENDING_CREATION_KEY});events.dispatchEvent(remote);assert.equal(changes,3);
+  unsubscribe();events.dispatchEvent(remote);assert.equal(changes,3);
+ }finally{globalThis.window=oldWindow;rmSync(target,{force:true})}
+});

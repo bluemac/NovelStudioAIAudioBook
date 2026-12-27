@@ -4,7 +4,8 @@ import {withOptionalCreationLock} from './creationLock';
 /** Only operation IDs and scopes are stored; chapter and project text stay out of browser storage. */
 export type PendingCreation={token:string;scope:string};
 export type StorageLike={getItem:(key:string)=>string|null;setItem:(key:string,value:string)=>void};
-const STORAGE_KEY='novelstudio.pending-creations.v1';
+export const PENDING_CREATION_KEY='novelstudio.pending-creations.v1';
+const STORAGE_KEY=PENDING_CREATION_KEY;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function newCreationToken():string {
@@ -41,6 +42,7 @@ export function beginPendingCreation(storage:StorageLike,label:string,scope:stri
  const raw=JSON.stringify(next);
  readPendingCreations({getItem:()=>raw,setItem:()=>{}});
  storage.setItem(STORAGE_KEY,raw);
+ notifyPendingCreations();
 }
 
 export function clearPendingCreation(storage:StorageLike,label:string,token:string) {
@@ -48,6 +50,19 @@ export function clearPendingCreation(storage:StorageLike,label:string,token:stri
  if(!pending[label]||pending[label].token!==token)throw new Error('The saved creation operation changed; refresh before continuing');
  delete pending[label];
  storage.setItem(STORAGE_KEY,JSON.stringify(pending));
+ notifyPendingCreations();
+}
+
+/** Native storage events reach other tabs; notify this tab separately. */
+function notifyPendingCreations() {
+ try {if(typeof window!=='undefined')window.dispatchEvent(new Event('novelstudio-pending-creations'))} catch {}
+}
+
+export function watchPendingCreations(target:Window,refresh:()=>void):()=>void {
+ const onStorage=(event:StorageEvent)=>{if(event.key===STORAGE_KEY||event.key===null)refresh()};
+ target.addEventListener('storage',onStorage);
+ target.addEventListener('novelstudio-pending-creations',refresh);
+ return ()=>{target.removeEventListener('storage',onStorage);target.removeEventListener('novelstudio-pending-creations',refresh)};
 }
 
 export async function inspectPendingCreation(
