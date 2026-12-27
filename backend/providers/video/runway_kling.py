@@ -55,6 +55,13 @@ class RunwayKlingProvider:
         if not isinstance(prompt,str) or not 0<len(prompt.strip())<=2000 or duration not in (6,10):raise ValueError('Runway animation requires a prompt and 6 or 10 seconds')
         if output.resolve()==image.resolve() or output.exists() or output.is_symlink():raise ValueError('Animation output is unavailable')
         if remote_id is not None and (not isinstance(remote_id,str) or not TASK_ID.fullmatch(remote_id)):raise ValueError('Invalid Runway task ID')
+        # A submitted task may need retrieval after Runway changes its CDN host.
+        # Only a known remote ID can use the current backend host override; the
+        # approved snapshot still determines submission identity and pricing.
+        output_host=self.settings.output_host
+        if remote_id is not None and os.environ.get('RUNWAY_OUTPUT_HOST'):
+            from ...services.costing.video import RunwayKlingSettings
+            output_host=RunwayKlingSettings.model_validate({**self.settings.model_dump(),'output_host':os.environ['RUNWAY_OUTPUT_HOST']}).output_host
         if remote_id is None and (not callable(authorize) or not callable(on_submitted)):raise RuntimeError('A reserved request and durable submission callback are required')
         if not callable(on_response):raise RuntimeError('A durable response callback is required')
         body=None
@@ -81,7 +88,7 @@ class RunwayKlingProvider:
                     if state=='SUCCEEDED':
                         completed=True;on_response({'cost':None})
                         outputs=status.get('output')
-                        if not isinstance(outputs,list) or len(outputs)!=1 or not safe_output_url(outputs[0],self.settings.output_host):raise RunwayOutputHostError()
+                        if not isinstance(outputs,list) or len(outputs)!=1 or not safe_output_url(outputs[0],output_host):raise RunwayOutputHostError()
                         with client.stream('GET',outputs[0],headers={'Accept-Encoding':'identity'}) as download:
                             download.raise_for_status();require_identity_encoding(download,'Runway video');content=bytearray()
                             for chunk in download.iter_bytes():

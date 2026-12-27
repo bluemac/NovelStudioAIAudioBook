@@ -66,6 +66,28 @@ def test_runway_rejects_audio_stream_without_running_ffprobe(monkeypatch,tmp_pat
         local_http.probe_video(tmp_path/'fixture.mp4',6,require_silent=True)
 
 
+def test_runway_resume_can_retrieve_from_new_configured_host_without_submission(monkeypatch,tmp_path):
+    from backend.providers.video import runway_kling as module
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True)
+    monkeypatch.setenv('RUNWAYML_API_SECRET','fixture')
+    monkeypatch.setenv('RUNWAY_OUTPUT_HOST','new-output.cloudfront.net')
+    monkeypatch.setattr(module,'probe_video',lambda *args,**kwargs:None)
+    original=httpx.Client; calls=[]
+    def handler(request):
+        calls.append(request)
+        if request.url.path.startswith('/v1/tasks/'):
+            return httpx.Response(200,json={'id':TASK,'status':'SUCCEEDED','output':['https://new-output.cloudfront.net/output.mp4']})
+        assert request.url.host=='new-output.cloudfront.net' and 'authorization' not in request.headers
+        return httpx.Response(200,content=b'\0\0\0\x18ftyp'+b'synthetic')
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    RunwayKlingProvider(settings()).generate(source(tmp_path/'source.png'),'motion',6,tmp_path/'out.mp4',lambda:None,remote_id=TASK,on_response=lambda _:None)
+    assert [request.method for request in calls]==['GET','GET']
+    monkeypatch.setenv('RUNWAY_OUTPUT_HOST','127.0.0.1')
+    with pytest.raises(ValueError):
+        RunwayKlingProvider(settings()).generate(tmp_path/'source.png','motion',6,tmp_path/'bad.mp4',lambda:None,remote_id=TASK,on_response=lambda _:None)
+    assert len(calls)==2
+
+
 def configure(monkeypatch):
     for key,value in {'VIDEO_PROVIDER':'runway_kling','MONTHLY_BUDGET_USD':'5',
         'RUNWAY_VIDEO_6S_MAX_COST_USD':'0.20','RUNWAY_VIDEO_10S_MAX_COST_USD':'0.40',
