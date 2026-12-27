@@ -20,7 +20,8 @@ from pydantic import ValidationError
 from sqlalchemy import select, update, case, text, exists
 from sqlalchemy.orm import aliased
 from ..database.db import ROOT, Session
-from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, PaidReferenceAttempt, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence
+from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, PaidReferenceAttempt, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence, VideoTranscription
+from ..services.transcription import claim_transcription, execute_transcription
 from ..providers import media
 from ..providers.voice import VoiceSettings, effective_piper_revision, voice_provider
 from ..providers.image import ImageSettings, image_provider, comfy_seed
@@ -1110,6 +1111,8 @@ def recover_interrupted_jobs():
         for reference_job in db.scalars(select(ReferenceGenerationJob).where(ReferenceGenerationJob.status.in_(['running','finalizing']))):
             reference_job.status = 'cancelled' if reference_job.cancel_requested else 'queued'
             reference_job.error = 'Cancelled by user' if reference_job.cancel_requested else None
+        for transcription in db.scalars(select(VideoTranscription).where(VideoTranscription.status=='running')):
+            transcription.status='queued';transcription.error=None
         db.commit()
 
 def promote_due_jobs(now=None):
@@ -1214,6 +1217,9 @@ def main():
                     reference_id=claim_reference()
                     if reference_id:
                         active.add(pool.submit(execute_reference,reference_id));continue
+                    transcription_id=claim_transcription()
+                    if transcription_id:
+                        active.add(pool.submit(execute_transcription,transcription_id));continue
                     break
                 if active: wait(active,timeout=1,return_when=FIRST_COMPLETED)
                 else: time.sleep(1)

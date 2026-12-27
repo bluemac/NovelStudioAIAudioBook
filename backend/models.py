@@ -57,6 +57,17 @@ class VoiceCloneAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class VideoTranscription(Base):
+    __tablename__ = 'video_transcriptions'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey('novels.id'), index=True)
+    filename: Mapped[str] = mapped_column(String(200))
+    source_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default='queued')
+    transcript: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class PaidDirectorAttempt(Base):
     __tablename__ = 'paid_director_attempts'
     token: Mapped[str] = mapped_column(String(36), primary_key=True)
