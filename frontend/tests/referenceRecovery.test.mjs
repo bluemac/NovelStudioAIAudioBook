@@ -66,6 +66,16 @@ test('reference cards block unguarded revisions and retain drafts on malformed s
   globalThis.fetch=async url=>({ok:true,status:200,json:async()=>url.includes('/creation-receipts/')?{status:'committed',scope:'reference-job:1',resource_ids:[88]}:url.includes('/reference-jobs/88')?{id:88,character_id:1,status:'completed',error:null,reference_id:null,cancel_requested:false}:[]});
   await tree.find(node=>node.type==='button'&&node.props.children==='Refresh references and jobs').props.onClick();
   tree=walk(render(ReferenceGallery,galleryProps));assert.equal(tree.find(node=>node.type==='button'&&node.props.children==='Generate reference-sheet candidate').props.disabled,false);
+  // A changed recovery key must never release the replacement request.
+  const savedKey='00000000-0000-4000-8000-000000000010',replacement='00000000-0000-4000-8000-000000000012';
+  storage.set('novelstudio.pending-creations.v1',JSON.stringify({'reference:1':{token:savedKey,scope:'reference-job:1'}}));
+  reset();tree=walk(render(ReferenceGallery,galleryProps));
+  globalThis.fetch=async url=>url.includes('/creation-receipts/')?{ok:false,status:404,json:async()=>({code:'receipt_not_found'})}:{ok:true,status:200,json:async()=>[]};
+  await tree.find(node=>node.type==='button'&&node.props.children==='Refresh references and jobs').props.onClick();
+  storage.set('novelstudio.pending-creations.v1',JSON.stringify({'reference:1':{token:replacement,scope:'reference-job:1'}}));
+  let released=0;globalThis.fetch=async(_url,options)=>{if(options?.method==='POST')released++;return {ok:true,status:200,json:async()=>[]}};
+  tree=walk(render(ReferenceGallery,galleryProps));await tree.find(node=>node.type==='button'&&node.props.children==='Cancel pending operation').props.onClick();
+  assert.equal(released,0);assert.ok(storage.get('novelstudio.pending-creations.v1').includes(replacement));
   // Older job pages remain available for a manual review, without duplicating recent jobs.
   storage.clear();storage.set('novelstudio.pending-creations.v1',JSON.stringify({'reference:1':{token:'00000000-0000-4000-8000-000000000010',scope:'reference-job:1'}}));
   const job=id=>({id,character_id:1,status:'completed',error:null,reference_id:null,cancel_requested:false});
