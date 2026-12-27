@@ -3,6 +3,7 @@ import {ActionGate,UncertainMutationError,actionFailureMessage,mutationErrorMess
 import {validChapter} from './chapterImportRecovery';
 import {newCreationToken,submitPersistedCreation} from './pendingCreation';
 import {numericInputAllowed} from './numericInput';
+import {decodeImportDraft,encodeImportDraft,MAX_DRAFT_BYTES} from './importDraft';
 
 type Section={sourceIndex:number;title:string;text:string;selected:boolean;joinBefore?:string;joinFrom?:number};
 type Preview={sections:{title:string;text:string}[];skipped_pages?:number[]};
@@ -41,6 +42,16 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  const automaticStart=Math.max(nextNumber,minimumNextNumber);
  const startNumber=startOverride===''?automaticStart:Number(startOverride);
  const validStart=!startOverrideInvalid&&Number.isSafeInteger(startNumber)&&startNumber>=automaticStart&&startNumber<=2147483647;
+ function exportDraft(){
+  try{const raw=encodeImportDraft(novelId,sections),url=URL.createObjectURL(new Blob([raw],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download=`novelstudio-import-draft-${novelId}.json`;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);setMessage('Draft downloaded. It contains your chapter text; keep the file private. Review imported chapters before restoring an older draft.')}
+  catch(error){setMessage(actionFailureMessage(error))}
+ }
+ async function restoreDraft(file:File){
+  if(disabled||refreshRequired||sections.length||!gate.current.begin())return;
+  setBusy(true);setMessage('');
+  try{if(file.size>MAX_DRAFT_BYTES)throw new Error('The import draft is too large.');const restored=decodeImportDraft(novelId,await file.text());nextSectionId.current=Math.max(...restored.map(section=>section.sourceIndex))+1;cursorBySection.current={};pendingBatch.current=null;setSections(restored);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setSkippedPages([]);onPreviewActiveChange?.(true);setMessage('Draft restored with all sections unselected. Compare it with the chapter list before selecting anything; an older draft may contain already imported sections.')}
+  catch(error){setMessage(actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
+ }
  async function preview(file:File){
   if(disabled||refreshRequired||sections.length>0||!gate.current.begin())return;onPreviewActiveChange?.(true);setBusy(true);setMessage('');setSections([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setRefreshRequired(false);setSkippedPages([]);
   try{
@@ -124,7 +135,9 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  }
 
  return <details><summary>Review EPUB, TXT or PDF sections before import</summary>
-  <p>EPUB reading-order sections, TXT headings and PDF pages grouped after detected headings may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Import selected sections in batches of up to 20; completed batches remain saved if a later batch fails. Import or discard the preview before leaving; it is held only in memory. Only use authorized, unencrypted text.</p>
+  <p>EPUB reading-order sections, TXT headings and PDF pages grouped after detected headings may split or combine chapters incorrectly. PDF extraction does not recognize scanned text. Review and edit each candidate; split at the text cursor, merge with the next section, or reorder candidates when needed. Import selected sections in batches of up to 20; completed batches remain saved if a later batch fails. The preview is held in memory; optionally download a private draft to resume later. Only use authorized, unencrypted text.</p>
+  <label htmlFor={`import-draft-${novelId}`}>RESTORE SAVED IMPORT DRAFT</label><input id={`import-draft-${novelId}`} type="file" accept=".json,application/json" disabled={busy||disabled||refreshRequired||sections.length>0} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void restoreDraft(file)}}/>
+  {sections.length>0&&<button type="button" className="secondary" disabled={busy||disabled} onClick={exportDraft}>Download import draft</button>}
   <label htmlFor={`epub-preview-${novelId}`}>EPUB, UTF-8 TXT OR PDF FILE</label><input id={`epub-preview-${novelId}`} type="file" accept=".epub,.txt,.pdf" disabled={busy||disabled||refreshRequired||sections.length>0} onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void preview(file)}}/>
   {sections.length>0&&<button type="button" className="secondary" disabled={busy||disabled} onClick={()=>{onPreviewActiveChange?.(false);pendingBatch.current=null;setSections([]);setSkippedPages([]);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setMessage('Preview discarded. You can choose another file.')}}>Discard preview and choose another file</button>}
   {skippedPages.length>0&&<p role="alert">No text could be extracted from PDF {skippedPages.length===1?'page':'pages'} {skippedPages.slice(0,30).join(', ')}{skippedPages.length>30?` and ${skippedPages.length-30} more`: ''}. They may be blank or scanned; check the original before importing.</p>}
