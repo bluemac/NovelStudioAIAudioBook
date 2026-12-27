@@ -76,11 +76,12 @@ test('whole-novel review imports batches in order and preserves unfinished work 
   assert.deepEqual(batches.slice(2).flat().map(c=>c.number),Array.from({length:25},(_,i)=>i+24));
   assert.equal(active.at(-1),false);
   // A restored draft stays local and never preselects sections for import.
-  reset();tree=walk(render(Import,props));const draft=JSON.stringify({version:1,novelId:7,sections:[{sourceIndex:4,title:'Revised title',text:'Revised passage',selected:true}]});
+  reset();tree=walk(render(Import,props));const draft=JSON.stringify({version:1,novelId:7,sections:[{sourceIndex:4,title:'Revised title',text:'Revised passage',selected:true}],skippedPages:[3]});
   tree.find(n=>n.props.id==='import-draft-7').props.onChange({currentTarget:{files:[new File([draft],'draft.json')],value:'x'}});
   await new Promise(resolve=>setImmediate(resolve));tree=walk(render(Import,props));
   assert.equal(tree.find(n=>n.props.id==='epub-title-7-0').props.value,'Revised title');
   assert.equal(tree.find(n=>n.type==='input'&&n.props.type==='checkbox').props.checked,false);
+  assert.ok(tree.some(n=>n.props.role==='alert'&&JSON.stringify(n.props.children).includes('3')));
   assert.ok(tree.some(n=>n.props.role==='status'&&String(n.props.children).includes('already imported')));
   assert.equal(active.at(-1),true);
  }finally{globalThis.fetch=oldFetch;globalThis.window=oldWindow;rmSync(target,{force:true})}

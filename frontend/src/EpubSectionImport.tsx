@@ -43,13 +43,13 @@ export default function EpubSectionImport({novelId,nextNumber,disabled,onChanged
  const startNumber=startOverride===''?automaticStart:Number(startOverride);
  const validStart=!startOverrideInvalid&&Number.isSafeInteger(startNumber)&&startNumber>=automaticStart&&startNumber<=2147483647;
  function exportDraft(){
-  try{const raw=encodeImportDraft(novelId,sections),url=URL.createObjectURL(new Blob([raw],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download=`novelstudio-import-draft-${novelId}.json`;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);setMessage('Draft downloaded. It contains your chapter text; keep the file private. Review imported chapters before restoring an older draft.')}
+  try{const raw=encodeImportDraft(novelId,sections,skippedPages),url=URL.createObjectURL(new Blob([raw],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download=`novelstudio-import-draft-${novelId}.json`;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);setMessage('Draft downloaded. It contains your chapter text; keep the file private. Review imported chapters before restoring an older draft.')}
   catch(error){setMessage(actionFailureMessage(error))}
  }
  async function restoreDraft(file:File){
   if(disabled||refreshRequired||sections.length||!gate.current.begin())return;
   setBusy(true);setMessage('');
-  try{if(file.size>MAX_DRAFT_BYTES)throw new Error('The import draft is too large.');const restored=decodeImportDraft(novelId,await file.text());nextSectionId.current=Math.max(...restored.map(section=>section.sourceIndex))+1;cursorBySection.current={};pendingBatch.current=null;setSections(restored);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setSkippedPages([]);onPreviewActiveChange?.(true);setMessage('Draft restored with all sections unselected. Compare it with the chapter list before selecting anything; an older draft may contain already imported sections.')}
+  try{if(file.size>MAX_DRAFT_BYTES)throw new Error('The import draft is too large.');const restored=decodeImportDraft(novelId,await file.text());nextSectionId.current=Math.max(...restored.sections.map(section=>section.sourceIndex))+1;cursorBySection.current={};pendingBatch.current=null;setSections(restored.sections);setPage(0);setStartOverride('');setStartOverrideInvalid(false);setSkippedPages(restored.skippedPages);onPreviewActiveChange?.(true);setMessage('Draft restored with all sections unselected. Compare it with the chapter list before selecting anything; an older draft may contain already imported sections. Older drafts may not contain PDF skipped-page warnings, so check the original PDF.')}
   catch(error){setMessage(actionFailureMessage(error))}finally{gate.current.end();setBusy(false)}
  }
  async function preview(file:File){
