@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
+from sqlalchemy import select, update
 from ..database.db import Session
 from ..models import Character
 from ..services.references.video_frames import MAX_VIDEO_BYTES, ffmpeg_binary, validate_video_header
@@ -44,3 +45,31 @@ async def video_voice_sample(character_id:int,file:UploadFile=File(...),authoriz
         container=validate_video_header(file.filename,header)
         data=await asyncio.to_thread(extract_clip,source,output,container,start,end-start)
         return Response(content=data,media_type='audio/wav',headers={'Cache-Control':'no-store','Content-Disposition':'attachment; filename="voice-sample.wav"'})
+
+@router.post('/api/characters/{character_id}/auto-select-system-voice')
+async def auto_select_system_voice(character_id:int, file:UploadFile=File(...), expected_revision:int=Form(...)):
+    """Compare speech characteristics with available, free local system voices."""
+    import os
+    from .main import provider_selections
+    from ..services.voice_matching import choose_system_voice
+    if expected_revision<0:raise HTTPException(400,'Invalid character revision.')
+    with Session() as db:
+        character=db.get(Character,character_id)
+        if not character:raise HTTPException(404,'Character not found.')
+        if character.revision!=expected_revision:raise HTTPException(409,'Character changed; reload before selecting a voice.')
+        provider=(character.voice_provider or provider_selections(db)['voice'] or os.environ.get('VOICE_PROVIDER','system')).lower()
+        if provider!='system':raise HTTPException(400,'Choose the System speech provider before using local automatic selection.')
+        used={row.voice_id for row in db.scalars(select(Character).where(Character.novel_id==character.novel_id,Character.id!=character_id)) if (row.voice_provider or provider)=='system'}
+    data=await file.read(15*1024*1024+1)
+    if len(data)>15*1024*1024 or not data.startswith(b'RIFF') or data[8:12]!=b'WAVE':
+        raise HTTPException(400,'Use an extracted WAV sample smaller than 15 MB.')
+    with tempfile.TemporaryDirectory(prefix='novelstudio-voice-compare-') as directory:
+        path=Path(directory)/'sample.wav';path.write_bytes(data)
+        try:voice=await asyncio.to_thread(choose_system_voice,path,used)
+        except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+        except Exception as exc:raise HTTPException(503,'Could not compare local voices. Check system speech and FFmpeg configuration.') from exc
+    with Session() as db:
+        changed=db.execute(update(Character).where(Character.id==character_id,Character.revision==expected_revision).values(voice_id=voice,voice_provider='system',revision=Character.revision+1))
+        if not changed.rowcount:db.rollback();raise HTTPException(409,'Character changed during comparison; reload and try again.')
+        db.commit()
+    return {'character_id':character_id,'voice_id':voice,'provider':'system','revision':expected_revision+1}

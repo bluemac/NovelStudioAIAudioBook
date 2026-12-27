@@ -58,7 +58,8 @@ def speech(text: str, voice: str, output: Path, emotion: str = 'neutral', speed:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', suffix='.txt', delete=False) as text_file:
                 text_path = Path(text_file.name); text_file.write(text)
             _speech_process(['say', '-v', mac_voices.get(voice, 'Samantha'), '-r', str(rate), '-o', str(tmp), '-f', str(text_path)], None, check_cancel)
-            _speech_process([os.environ.get('FFMPEG', 'ffmpeg'), '-y', '-i', str(tmp), str(output)], None, check_cancel)
+            from ..services.references.video_frames import ffmpeg_binary
+            _speech_process([ffmpeg_binary(), '-y', '-i', str(tmp), str(output)], None, check_cancel)
         except BaseException:
             output.unlink(missing_ok=True); raise
         finally:
