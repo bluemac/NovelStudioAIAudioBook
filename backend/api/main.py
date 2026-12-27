@@ -1617,6 +1617,24 @@ def add_character_reference_item(character_id: int, data: ReferenceItemWrite):
     with Session() as db:
         return save_reference_item(db, require(db, Character, character_id), data)
 
+@app.post('/api/characters/{character_id}/references/{item_id}/analyze-image')
+def analyze_character_reference_image(character_id:int,item_id:int):
+    from ..services.reference_vision import analyze_reference_image
+    with Session() as db:
+        character=require(db,Character,character_id);item=require(db,CharacterReferenceItem,item_id)
+        if item.character_id!=character_id:raise HTTPException(404,'Reference not found for this character')
+        image=require(db,ImageAsset,item.image_asset_id)
+        if image.novel_id!=character.novel_id:raise HTTPException(404,'Illustration not found in this novel')
+        path=(ROOT/image.path).resolve()
+        if not path.is_relative_to(ROOT) or not path.is_file():raise HTTPException(404,'Illustration file not found')
+        config=provider_selections(db)['local_config']
+    try:analysis=analyze_reference_image(path,config)
+    except ValueError as exc:raise HTTPException(422,str(exc)) from exc
+    except Exception as exc:
+        logging.warning('Local reference image analysis failed: %s',type(exc).__name__)
+        raise HTTPException(503,'Local image analysis failed. Start Ollama and install or select a vision model in Settings.') from exc
+    return {'character_id':character_id,'reference_id':item_id,'image_asset_id':image.id,**analysis.model_dump()}
+
 @app.put('/api/characters/{character_id}/references/{item_id}')
 def update_character_reference_item(character_id: int, item_id: int, data: ReferenceItemWrite):
     with Session() as db:
