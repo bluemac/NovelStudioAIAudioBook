@@ -66,3 +66,13 @@ def test_explicit_private_lan_address_allows_only_that_address(monkeypatch):
     assert not local_browser_origin('http://192.168.1.153:5173')
     monkeypatch.setenv('NOVELSTUDIO_LAN_IP','example.com')
     assert not local_browser_origin('http://example.com:5173')
+
+
+def test_explicit_tailscale_host_is_scoped(monkeypatch):
+    from starlette.datastructures import Headers
+    monkeypatch.setenv('NOVELSTUDIO_TAILSCALE_HOST','studio.tailabc.ts.net')
+    assert local_browser_origin('https://studio.tailabc.ts.net:8443')
+    assert local_host_header(Headers({'host':'studio.tailabc.ts.net:8443'}))
+    assert not local_browser_origin('https://other.tailabc.ts.net:8443')
+    monkeypatch.setenv('NOVELSTUDIO_TAILSCALE_HOST','example.com')
+    assert not local_browser_origin('https://example.com')

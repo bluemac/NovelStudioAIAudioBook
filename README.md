@@ -11,6 +11,10 @@ Autopilot provider paths, reference creation and multi-chapter packaging are imp
 
 A single-user local cinematic audiobook studio with editable production plans, character and continuity tools, supported AI provider integrations, and an FFmpeg-based episode pipeline. Start with the [Mac getting-started guide](docs/V1_GETTING_STARTED.md). Provider integrations and current rendering/playback require the separately authorized checks in [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md); mock artwork is a placeholder. See [DEFERRED_ENHANCEMENTS.md](DEFERRED_ENHANCEMENTS.md) for known limits. Older audit documents and screenshots describe a historical state.
 
+## Tailscale access
+
+To use the local studio through Tailscale Serve, set `NOVELSTUDIO_TAILSCALE_HOST` in the backend `.env` to this Mac's exact MagicDNS name (without `https://` or a port), then restart the API and frontend. Configure Tailscale Serve for the frontend port and use its HTTPS URL on a device signed into the same tailnet. Enabling Serve may require a tailnet administrator. The application accepts only the explicitly configured hostname; do not enable Tailscale Funnel for private studio access.
+
 ## Start with Docker
 
 Install Docker Desktop or Docker Engine with Compose, then from this directory run:

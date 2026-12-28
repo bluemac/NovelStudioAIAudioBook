@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from decimal import Decimal
 from typing import Literal
@@ -93,6 +94,10 @@ def allowed_browser_hosts():
             if ip.is_private and not ip.is_unspecified: hosts.add(str(ip))
         except ValueError:
             pass
+    # Trust only the explicitly configured machine name, not the entire tailnet DNS namespace.
+    tailscale_host = os.environ.get('NOVELSTUDIO_TAILSCALE_HOST', '').strip().lower().rstrip('.')
+    if len(tailscale_host) <= 253 and re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net', tailscale_host):
+        hosts.add(tailscale_host)
     return hosts
 
 def local_browser_origin(origin: str) -> bool:
