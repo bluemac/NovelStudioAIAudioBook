@@ -325,3 +325,16 @@ def test_director_memory_uses_only_valid_earlier_unreviewed_proposals(client):
         character=Character(novel_id=novel.id,name='Mira',voice_id='en-us');db.add(character);db.commit()
         appearance=reference_appearance_context(db,character)
         assert 'blue cloak' in appearance and 'crown' not in appearance
+
+
+def test_reestimate_does_not_repeat_or_discard_paid_work(client):
+    run=client.post('/api/autopilot/runs',data={'title':'Reestimate','text':'A short tale.'}).json()
+    with Session() as db:
+        row=db.get(AutopilotRun,run['id']);row.status='blocked';row.stage='budget';row.state_json=json.dumps({'planning_spent_micros':100000,'reference_spent_micros':100000,'approved_estimate_token':'a'*64});db.commit()
+    path=f"/api/autopilot/runs/{run['id']}/reestimate"
+    assert client.post(path,json={'max_cost':'0.1'}).status_code==400
+    assert client.post(path,json={'max_cost':'1','max_animated_seconds':30}).status_code==200
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['stage']=='estimating' and result['settings']['max_cost_micros']==1000000
+    assert 'approved_estimate_token' not in result['state']
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")

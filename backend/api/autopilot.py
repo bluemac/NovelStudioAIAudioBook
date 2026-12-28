@@ -144,3 +144,38 @@ def series_file(run_id: int, chapter_id: int, kind: str):
     filename,mime=names[kind];path=(ROOT/'autopilot'/str(run_id)/'chapters'/str(chapter_id)/filename).resolve()
     if not path.is_relative_to(ROOT) or not path.is_file(): raise HTTPException(404,'Production output is missing.')
     return FileResponse(path,media_type=mime,filename=filename,content_disposition_type='inline' if kind in ('video','thumbnail') else 'attachment')
+
+
+class ReestimateRequest(BaseModel):
+    max_cost: str = Field(default='0',max_length=32)
+    max_animated_seconds: float = Field(default=3600,ge=0,le=3600,allow_inf_nan=False)
+
+@router.post('/runs/{run_id}/reestimate')
+def reestimate_run(run_id: int, request: ReestimateRequest):
+    """Refresh unqueued work without ever repeating a paid provider attempt."""
+    from sqlalchemy import text
+    try: budget=dollars_to_micros(request.max_cost)
+    except ValueError as exc: raise HTTPException(400,str(exc)) from exc
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        run=db.get(AutopilotRun,run_id)
+        if not run: raise HTTPException(404,'Production run not found.')
+        if run.status not in ('blocked','failed','awaiting_authorization'):
+            raise HTTPException(409,'Only a blocked, failed, or awaiting-approval run can be re-estimated.')
+        state=json.loads(run.state_json or '{}')
+        if state.get('job_ids') or run.stage in ('producing','packaging','planning_recovery','reference_queue'):
+            raise HTTPException(409,'Existing or uncertain paid work must be reviewed before retrying; use Episode Studio or provider history.')
+        reserved=state.get('planning_spent_micros',0)+state.get('reference_spent_micros',0)
+        if budget<reserved: raise HTTPException(400,'The limit cannot be lower than prior planning and reference reservations.')
+        settings=json.loads(run.settings_json)
+        settings['max_cost_micros']=budget;settings['max_animated_seconds']=request.max_animated_seconds
+        state.pop('approved_estimate_token',None);state.pop('estimate_token',None)
+        # The Director authorization binds the budget; a changed limit needs a fresh approval.
+        state.pop('planning_approved_token',None)
+        state.pop('reference_approved_token',None)
+        if run.stage.startswith('planning_'): run.stage='analyzing'
+        elif run.stage.startswith('reference_'): run.stage='reference_estimate'
+        else: run.stage='estimating'
+        run.settings_json=json.dumps(settings);run.state_json=json.dumps(state,ensure_ascii=False)
+        run.status='queued';run.error=None;run.cancel_requested=0
+        db.commit();return public(run,db)
