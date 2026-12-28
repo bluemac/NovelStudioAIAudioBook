@@ -1283,10 +1283,11 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
 class AutomaticDialogueRequest(BaseModel):
     expected_revision:int=Field(ge=0,le=9223372036854775806)
     plan:Plan
+    use_local_model:bool=False
 
 @app.post('/api/chapters/{chapter_id}/automatic-dialogue')
 def automatic_dialogue(chapter_id:int,data:AutomaticDialogueRequest):
-    from ..agents.director.dialogue_pass import collect_lines, local_annotations, apply_annotations
+    from ..agents.director.dialogue_pass import collect_lines, local_annotations, apply_annotations, combine_source_candidates
     from ..services.reference_vision import VisionBusyError
     with Session() as db:
         chapter=require(db,Chapter,chapter_id)
@@ -1301,9 +1302,10 @@ def automatic_dialogue(chapter_id:int,data:AutomaticDialogueRequest):
     try:
         lines,skipped=collect_lines(data.plan)
         if not lines:raise ValueError('No eligible narration was found. Existing dialogue and subtitle overrides are preserved.')
-        annotations=local_annotations(lines,display_names,config)
+        annotations=local_annotations(lines,display_names,config) if data.use_local_model else []
+        annotations=combine_source_candidates(lines,annotations)
         plan,count=apply_annotations(data.plan,lines,annotations,names)
-        if not count:raise ValueError('The local model did not identify exact, attributable dialogue. No plan was saved; review the text or try a different local model.')
+        if not count:raise ValueError('The scan did not find clearly supported dialogue. No plan was saved; review the text or try another approach.')
     except VisionBusyError as exc:raise HTTPException(409,str(exc)) from exc
     except ValueError as exc:raise HTTPException(422,str(exc)) from exc
     except Exception as exc:
