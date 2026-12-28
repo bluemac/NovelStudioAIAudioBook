@@ -338,3 +338,12 @@ def test_reestimate_does_not_repeat_or_discard_paid_work(client):
     assert result['stage']=='estimating' and result['settings']['max_cost_micros']==1000000
     assert 'approved_estimate_token' not in result['state']
     client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_sound_anchor_uses_measured_segment_start():
+    from backend.jobs.worker import sound_cue_offset
+    from backend.schemas import Segment, SoundCue
+    first=Segment(kind='narration',speaker='Narrator',text='Before the storm.')
+    second=Segment(kind='narration',speaker='Narrator',text='Then the rain arrived.')
+    cue=SoundCue(asset_id=1,anchor_segment_id=second.id,offset=.2)
+    assert sound_cue_offset(cue,[first,second],[(0,2,'before'),(2.8,5,'rain')])==3.0

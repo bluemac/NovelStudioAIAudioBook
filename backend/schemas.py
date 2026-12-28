@@ -96,6 +96,7 @@ class Segment(BaseModel):
         return value
 class SoundCue(BaseModel):
     id: UUID = Field(default_factory=uuid4)
+    anchor_segment_id: UUID | None = Field(default=None, description='Optional speech item whose measured start anchors this cue')
     asset_id: int = Field(gt=0)
     offset: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     volume: float = Field(default=0.4, ge=0, le=1, allow_inf_nan=False)
@@ -155,6 +156,9 @@ class Scene(BaseModel):
 
     @model_validator(mode='after')
     def validate_track_offsets(self):
+        segment_ids={segment.id for segment in self.segments}
+        if any(cue.anchor_segment_id is not None and cue.anchor_segment_id not in segment_ids for cue in self.sound_cues):
+            raise ValueError('Sound cue anchor must refer to a segment in the same scene')
         if self.parallax_mask_asset_id is not None and (self.image_asset_id is None or self.visual_cuts):
             raise ValueError('Parallax requires an uploaded opening illustration and no visual cuts')
         offsets = [cut.offset for cut in self.visual_cuts]

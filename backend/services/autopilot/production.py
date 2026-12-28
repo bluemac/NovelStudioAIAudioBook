@@ -305,7 +305,9 @@ def _step(run_id):
                                     path,recipe=synthesize_sound(run.novel_id,kind,seconds,seed)
                                     match=SoundAsset(novel_id=run.novel_id,name=f'Autopilot {kind}',path=path,source_type='procedural',generation_json=recipe,source_description='Locally synthesized sound effect')
                                     db.add(match);db.flush();db.commit();assets.append(match)
-                            if match: scene.sound_cues.append(SoundCue(asset_id=match.id,offset=0,volume=0.25,fade_in=0.1,fade_out=0.1))
+                            if match:
+                                anchor=next((segment.id for segment in scene.segments if effect.casefold() in segment.text.casefold()),None)
+                                scene.sound_cues.append(SoundCue(asset_id=match.id,anchor_segment_id=anchor,offset=0,volume=0.25,fade_in=0.1,fade_out=0.1))
                             else: skipped.add(effect)
                 if skipped:
                     warning='No matching authorized sound asset for: '+', '.join(sorted(skipped))

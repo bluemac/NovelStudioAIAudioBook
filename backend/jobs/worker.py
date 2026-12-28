@@ -181,6 +181,13 @@ def subtitle_text(text):
     cleaned = ' '.join(''.join(ch if ch.isprintable() else ' ' for ch in text).split())
     return html.escape(cleaned.replace('-->', '→'), quote=False)
 
+def sound_cue_offset(cue, segments, measured_segments):
+    """Resolve an optional speech anchor against measured speech start times."""
+    if cue.anchor_segment_id is None: return cue.offset
+    for segment,(start,_,_) in zip(segments,measured_segments):
+        if segment.id==cue.anchor_segment_id: return start+cue.offset
+    raise RuntimeError('A sound cue references a missing speech segment')
+
 def segment_subtitle(segment):
     """Use the optional edited caption without changing the synthesized speech."""
     return segment.text if segment.subtitle_text is None else segment.subtitle_text
@@ -517,12 +524,14 @@ def produce_with_inputs(job_id, input_dir):
                 scene_audio = padded_audio
                 d = duration(scene_audio)
         sound_provenance = {}
+        cue_offsets={str(cue.id):sound_cue_offset(cue,scene.segments,scene_subtitles) for cue in scene.sound_cues}
         if scene.sound_cues:
             inputs = [FFMPEG, '-loglevel', 'error', '-y', '-i', str(scene_audio)]
             filters = []
             for cue_index, cue in enumerate(scene.sound_cues):
-                if cue.offset >= d:
-                    raise RuntimeError(f'Scene {si + 1} sound cue {cue_index + 1} starts at {cue.offset:.2f}s, outside the measured scene duration ({d:.2f}s)')
+                resolved_offset=cue_offsets[str(cue.id)]
+                if resolved_offset >= d:
+                    raise RuntimeError(f'Scene {si + 1} sound cue {cue_index + 1} starts at {resolved_offset:.2f}s, outside the measured scene duration ({d:.2f}s)')
                 recipe = regenerated_sounds.get(str(cue.id))
                 if recipe:
                     # Job-specific deterministic variants are cached across retries.
@@ -543,10 +552,10 @@ def produce_with_inputs(job_id, input_dir):
                 if not path or not path.is_relative_to(ROOT) or not path.is_file():
                     raise RuntimeError('A sound effect in the saved job is unavailable')
                 inputs += ['-protocol_whitelist', 'file,pipe', '-i', str(path)]
-                delay = round(cue.offset * 1000)
+                delay = round(resolved_offset * 1000)
                 cue_filters = ['aresample=44100', 'aformat=channel_layouts=stereo', f'volume={cue.volume * scene.sound_gain}']
                 if cue.fade_in or cue.fade_out:
-                    available = min(duration(path), d - cue.offset)
+                    available = min(duration(path), d - resolved_offset)
                     if cue.fade_in:
                         cue_filters.append(f'afade=t=in:st=0:d={min(cue.fade_in, available):.6f}')
                     if cue.fade_out:
@@ -803,7 +812,7 @@ def produce_with_inputs(job_id, input_dir):
                       for index, (segment, (start, end, _)) in enumerate(zip(scene.segments, scene_subtitles))
                       if start < clip_duration],
             'visual_cuts':[{'id':str(cut.id), 'asset_id':cut.image_asset_id, 'start':offset + cut.offset} for cut in scene.visual_cuts],
-            'sound_cues':[{'id':str(cue.id), 'index':index, 'asset_id':cue.asset_id, 'start':offset + cue.offset, 'volume':cue.volume, 'track_gain':scene.sound_gain, 'fade_in':cue.fade_in, 'fade_out':cue.fade_out,
+            'sound_cues':[{'id':str(cue.id), 'index':index, 'asset_id':cue.asset_id, 'start':offset + cue_offsets[str(cue.id)], 'anchor_segment_id':str(cue.anchor_segment_id) if cue.anchor_segment_id else None, 'volume':cue.volume, 'track_gain':scene.sound_gain, 'fade_in':cue.fade_in, 'fade_out':cue.fade_out,
                            'regenerated':str(cue.id) in regenerated_sounds, 'generation':sound_provenance.get(str(cue.id))}
                           for index, cue in enumerate(scene.sound_cues)]})
         offset += clip_duration
