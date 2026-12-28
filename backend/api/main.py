@@ -1105,10 +1105,11 @@ class PaidDirectorCreate(BaseModel):
     mode: Literal['preserve','abridged'] = 'preserve'
     max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
     paid_confirmed: bool = False
+    autopilot_context: bool = False
 
-def paid_director_quote(db, chapter, mode):
+def paid_director_quote(db, chapter, mode, autopilot_context=False):
     novel=require(db,Novel,chapter.novel_id)
-    context=context_for_chapter(db,chapter)
+    context=context_for_chapter(db,chapter,include_autopilot_proposals=autopilot_context)
     try:
         preferences=provider_selections(db)
         selected=(preferences['director'] or os.environ.get('DIRECTOR_PROVIDER','mock')).lower()
@@ -1165,7 +1166,7 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         if not data.paid_confirmed: raise HTTPException(400,'Confirm paid analysis after reviewing its estimate')
         chapter=require(db,Chapter,chapter_id)
         if chapter.plan_revision!=data.expected_revision: raise HTTPException(409,'The plan changed; review a new analysis estimate')
-        quote,(director,batches,source,style,context)=paid_director_quote(db,chapter,data.mode)
+        quote,(director,batches,source,style,context)=paid_director_quote(db,chapter,data.mode,data.autopilot_context)
         if not os.environ.get(director.credential_env): raise HTTPException(400,'Configure the selected Director credential on the backend')
         if quote['estimate_token']!=data.estimate_token: raise HTTPException(409,'Analysis inputs changed; review a new estimate')
         if dollars_to_micros(data.max_cost)<quote['estimated_micros']: raise HTTPException(400,'Analysis limit is below the estimate')
@@ -1254,7 +1255,7 @@ def update_chapter_source(chapter_id: int, data: ChapterSourceUpdate):
 
 
 @app.post('/api/chapters/{chapter_id}/analyze')
-def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0), only_if_unplanned: bool = False):
+def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'preserve', expected_revision: int | None = Query(default=None, ge=0), only_if_unplanned: bool = False, autopilot_context: bool = False):
     with Session() as db:
         chapter = require(db, Chapter, chapter_id); novel = require(db, Novel, chapter.novel_id)
         if expected_revision is not None and chapter.plan_revision != expected_revision:
@@ -1267,7 +1268,7 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
         try:
             with provider_slot('director'):
                 director=configured_director(preferences['director'], preferences['local_config'])
-                plan = director.analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter))
+                plan = director.analyze(chapter.id, chapter.text, novel.style, context_for_chapter(db, chapter, include_autopilot_proposals=autopilot_context))
         except DirectorInputLimitError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
@@ -1505,7 +1506,7 @@ class PaidReferenceApproval(BaseModel):
     max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
     paid_confirmed: bool = False
 
-def reference_inputs(db, character_id):
+def reference_inputs(db, character_id, autopilot_context=False):
     character = require(db, Character, character_id)
     novel = require(db, Novel, character.novel_id)
     preferences = provider_selections(db)
@@ -1514,6 +1515,9 @@ def reference_inputs(db, character_id):
     profile = db.get(CharacterProfile, character.id)
     data = json.loads(profile.profile_json) if profile else {}
     details = '; '.join(str(data.get(field, '')) for field in ('appearance','apparent_age','hair','eyes','clothing') if data.get(field))
+    if autopilot_context:
+        from ..agents.continuity.memory import reference_appearance_context
+        details += '; source-supported unreviewed appearance: ' + reference_appearance_context(db,character)
     prompt = (f'{novel.style}. Character reference sheet: {character.name}. {character.description}. {details}. '
               'Show the same character in front, side, and back views, with varied expressions and poses. Clear consistent costume, neutral background.')[:8000]
     return character, settings, prompt
@@ -1533,13 +1537,14 @@ def estimate_reference(character_id: int):
         return reference_quote(db,character_id,settings,prompt)
 
 @app.post('/api/characters/{character_id}/reference-jobs', status_code=202)
-def create_reference_job(character_id: int, approval: PaidReferenceApproval | None = None, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key')):
+def create_reference_job(character_id: int, approval: PaidReferenceApproval | None = None, idempotency_key: UUID | None = Header(default=None, alias='Idempotency-Key'), autopilot_context: bool = False):
     with Session() as db:
         scope=f'reference-job:{character_id}';payload={'character_id':character_id}
         if approval is not None: payload['approval']=approval.model_dump(mode='json')
+        if autopilot_context: payload['autopilot_context']=True
         receipt=begin_creation(db,idempotency_key,scope,payload)
         if receipt:return reference_job_object(receipt_resources(db,receipt)[0])
-        character,settings,prompt=reference_inputs(db,character_id)
+        character,settings,prompt=reference_inputs(db,character_id,autopilot_context)
         quote=None
         if settings.provider == 'runpod':
             if not idempotency_key: raise HTTPException(400, 'A recovery key is required for paid generation')
@@ -1616,7 +1621,7 @@ def chapter_available_references(chapter_id: int):
         chapter = require(db, Chapter, chapter_id)
         rows = db.execute(select(CharacterReferenceItem, Character).join(Character, Character.id == CharacterReferenceItem.character_id)
             .join(ImageAsset, ImageAsset.id == CharacterReferenceItem.image_asset_id)
-            .where(Character.novel_id == chapter.novel_id, ImageAsset.novel_id == chapter.novel_id, CharacterReferenceItem.approved == 1,
+            .where(Character.novel_id == chapter.novel_id, ImageAsset.novel_id == chapter.novel_id, or_(CharacterReferenceItem.approved == 1, CharacterReferenceItem.autopilot_authorized == 1),
                    CharacterReferenceItem.start_chapter.is_not(None), CharacterReferenceItem.start_chapter <= chapter.number,
                    or_(CharacterReferenceItem.end_chapter.is_(None), CharacterReferenceItem.end_chapter >= chapter.number))
             .order_by(Character.name, CharacterReferenceItem.id))
@@ -1640,6 +1645,7 @@ def save_reference_item(db, character, data, item=None):
         if data.expected_revision is not None and data.expected_revision != item.revision:
             raise HTTPException(409, 'Reference changed since it was loaded; reload it before saving')
         item.revision += 1
+        item.autopilot_authorized = 0  # A manual save supersedes the automatic selection.
     if item.id and legacy and legacy.image_asset_id == item.image_asset_id and (not data.approved or data.image_asset_id != item.image_asset_id):
         db.delete(legacy)
     if item.id and item.image_asset_id != image.id:

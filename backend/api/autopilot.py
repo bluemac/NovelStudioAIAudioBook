@@ -3,12 +3,17 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Literal
+from decimal import Decimal
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from ..database.db import ROOT
 from sqlalchemy import select
 from ..database.db import Session
 from ..models import AutopilotRun, Novel
 from ..services.autopilot.production import public
 from ..services.imports import parse_epub_preview, parse_pdf_preview
+from ..services.costing.budget import dollars_to_micros
 
 router = APIRouter(prefix='/api/autopilot', tags=['Autopilot'])
 
@@ -17,7 +22,7 @@ async def create_run(title: str = Form(...), text: str = Form(''), style: str = 
                      mode: Literal['economy','cinematic','full'] = Form('cinematic'),
                      output: Literal['single','series'] = Form('single'),
                      resolution: Literal['720p','1080p','4k'] = Form('1080p'),
-                     simulate: bool = Form(True), file: UploadFile | None = File(None)):
+                     simulate: bool = Form(True), max_cost: str = Form('0'), max_animated_seconds: float = Form(3600, ge=0, le=3600, allow_inf_nan=False), file: UploadFile | None = File(None)):
     title=title.strip(); style=style.strip()
     if not 1 <= len(title) <= 200 or not 1 <= len(style) <= 100:
         raise HTTPException(400,'Enter a project title and visual style within the length limits.')
@@ -40,7 +45,9 @@ async def create_run(title: str = Form(...), text: str = Form(''), style: str = 
             if extracted['skipped_pages']: warnings.append('Unreadable or skipped PDF pages: '+', '.join(map(str,extracted['skipped_pages'])))
             warnings.append('PDF text was extracted page by page; review its reading order.')
     if not text.strip() or len(text)>4_000_000: raise HTTPException(400,'Provide 1 to 4,000,000 characters of story text.')
-    settings={'style':style,'mode':mode,'output':output,'resolution':resolution,'simulate':simulate}
+    try: max_cost_micros=dollars_to_micros(max_cost)
+    except ValueError as exc: raise HTTPException(400,str(exc)) from exc
+    settings={'style':style,'mode':mode,'output':output,'resolution':resolution,'simulate':simulate,'max_cost_micros':max_cost_micros,'max_animated_seconds':max_animated_seconds}
     with Session() as db:
         novel=Novel(title=title,style=style);db.add(novel);db.flush()
         run=AutopilotRun(novel_id=novel.id,source_text=text,source_hash=hashlib.sha256(text.encode()).hexdigest(),settings_json=json.dumps(settings),state_json=json.dumps({'warnings':warnings}),stage='importing',status='queued',progress=0,cancel_requested=0)
@@ -63,9 +70,9 @@ def cancel_run(run_id: int):
     with Session() as db:
         run=db.get(AutopilotRun,run_id)
         if not run: raise HTTPException(404,'Production run not found.')
-        if run.status in ('queued','running','waiting'):
+        if run.status in ('queued','running','waiting','awaiting_authorization'):
             run.cancel_requested=1
-            if run.status=='queued': run.status='cancelled';run.stage='cancelled'
+            if run.status in ('queued','awaiting_authorization'): run.status='cancelled';run.stage='cancelled'
             db.commit()
         return public(run,db)
 
@@ -77,3 +84,63 @@ def retry_run(run_id: int):
         if run.status!='failed': raise HTTPException(409,'Only failed runs can be retried.')
         if run.stage=='producing': raise HTTPException(409,'Review and retry failed episode jobs in Episode Studio; paid submissions are not repeated automatically.')
         run.status='queued';run.error=None;run.cancel_requested=0;db.commit();return public(run,db)
+
+
+class ProductionApproval(BaseModel):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    confirmed: bool
+
+@router.post('/runs/{run_id}/approve')
+def approve_run(run_id: int, approval: ProductionApproval):
+    # Approve only the exact server-created production scope; no provider is called here.
+    from sqlalchemy import text
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        run=db.get(AutopilotRun,run_id)
+        if not run: raise HTTPException(404,'Production run not found.')
+        if run.status!='awaiting_authorization' or run.stage not in ('authorization','planning_authorization','reference_authorization'):
+            raise HTTPException(409,'This production is not waiting for approval.')
+        state=json.loads(run.state_json or '{}')
+        if not approval.confirmed or approval.estimate_token!=state.get('estimate_token'):
+            raise HTTPException(409,'Review and confirm the current production estimate.')
+        if run.stage=='planning_authorization':
+            state['planning_approved_token']=approval.estimate_token
+            run.stage='analyzing'
+        elif run.stage=='reference_authorization':
+            state['reference_approved_token']=approval.estimate_token
+            run.stage='reference_queue'
+        else:
+            state['approved_estimate_token']=approval.estimate_token
+            run.stage='queueing'
+        run.state_json=json.dumps(state,ensure_ascii=False)
+        run.status='queued';run.error=None
+        db.commit();return public(run,db)
+
+
+@router.get('/runs/{run_id}/files/{kind}')
+def production_file(run_id: int, kind: str):
+    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json')}
+    if kind not in names: raise HTTPException(404,'Unknown production output.')
+    with Session() as db:
+        run=db.get(AutopilotRun,run_id)
+        if not run: raise HTTPException(404,'Production run not found.')
+        if run.status not in ('completed','completed_with_warnings') or kind not in json.loads(run.state_json or '{}').get('output_files',[]):
+            raise HTTPException(404,'This production output is unavailable.')
+    filename,mime=names[kind];path=(ROOT/'autopilot'/str(run_id)/filename).resolve()
+    if not path.is_relative_to(ROOT) or not path.is_file(): raise HTTPException(404,'Production output is missing.')
+    return FileResponse(path,media_type=mime,filename=filename,content_disposition_type='inline' if kind in ('video','thumbnail') else 'attachment')
+
+
+@router.get('/runs/{run_id}/chapters/{chapter_id}/files/{kind}')
+def series_file(run_id: int, chapter_id: int, kind: str):
+    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json')}
+    if kind not in names: raise HTTPException(404,'Unknown production output.')
+    with Session() as db:
+        run=db.get(AutopilotRun,run_id)
+        if not run: raise HTTPException(404,'Production run not found.')
+        items=json.loads(run.state_json or '{}').get('series_outputs',[])
+        if run.status not in ('completed','completed_with_warnings') or not any(item.get('chapter_id')==chapter_id for item in items):
+            raise HTTPException(404,'This chapter output is unavailable.')
+    filename,mime=names[kind];path=(ROOT/'autopilot'/str(run_id)/'chapters'/str(chapter_id)/filename).resolve()
+    if not path.is_relative_to(ROOT) or not path.is_file(): raise HTTPException(404,'Production output is missing.')
+    return FileResponse(path,media_type=mime,filename=filename,content_disposition_type='inline' if kind in ('video','thumbnail') else 'attachment')

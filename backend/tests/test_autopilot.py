@@ -49,25 +49,45 @@ def test_whitespace_before_first_heading_is_preserved():
     assert ''.join(pieces)==text
 
 
-def test_non_simulated_paid_estimate_is_blocked(client, monkeypatch):
+def test_paid_production_requires_matching_approval(client, monkeypatch):
     import backend.api.main as api
     from backend.providers.director import OfflineDirector
     monkeypatch.setattr(api, 'analyze_chapter', lambda chapter_id, **kwargs: analyze_offline(chapter_id))
-    monkeypatch.setattr(api, 'estimate_for_chapter', lambda *args: (None,None,{'paid_required':True,'estimated_paid_total_micros':500000}))
+    monkeypatch.setattr(api, 'estimate_for_chapter', lambda *args: (None,None,{'provider':'openai','paid_required':True,'estimated_paid_total_micros':500000,'estimate_token':'a'*64}))
     def analyze_offline(chapter_id):
         with Session() as db:
             chapter=db.get(Chapter,chapter_id)
             plan=OfflineDirector().analyze(chapter.id,chapter.text,'fantasy',[])
             api.persist_plan_revision(db,chapter,plan,chapter.plan_revision)
-    run=client.post('/api/autopilot/runs',data={'title':'Paid block','text':'A brief story.','simulate':'false'}).json()
+    run=client.post('/api/autopilot/runs',data={'title':'Paid approval','text':'A brief story.','simulate':'false','mode':'economy','max_cost':'1'}).json()
     for _ in range(12):
         selected=claim()
         if selected is None: break
         step(selected)
     result=client.get(f"/api/autopilot/runs/{run['id']}").json()
-    assert result['status']=='blocked'
+    assert result['status']=='awaiting_authorization'
     assert not result['state'].get('job_ids')
-    assert 'paid authorization' in result['error']
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':'b'*64,'confirmed':True}).status_code==409
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':result['state']['estimate_token'],'confirmed':False}).status_code==409
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':result['state']['estimate_token'],'confirmed':True}).status_code==200
+    from backend.models import Job
+    def fake_prepare(db, chapter, data, preferences):
+        assert data.paid_confirmed and str(data.max_cost)=='0.5'
+        assert data.approved_estimate_token=='a'*64
+        job=Job(chapter_id=chapter.id,status='queued',stage='queued',progress=0)
+        db.add(job)
+        return job
+    monkeypatch.setattr(api,'prepare_job',fake_prepare)
+    assert claim()==run['id']
+    step(run['id'])
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['status']=='waiting' and len(result['state']['job_ids'])==1
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':result['state']['estimate_token'],'confirmed':True}).status_code==409
+    # Finish the synthetic job so later tests start with an empty queue.
+    with Session() as db:
+        db.get(Job,result['state']['job_ids'][0]).status='completed'
+        db.get(AutopilotRun,run['id']).status='cancelled'
+        db.commit()
 
 
 def test_library_sound_is_assigned_without_generating_audio(client):
@@ -114,4 +134,194 @@ def test_parent_yields_while_child_runs_and_wakes_after_completion(client):
     wake_waiting()
     assert claim()==run['id']
     step(run['id'])
-    assert client.get(f"/api/autopilot/runs/{run['id']}").json()['status']=='completed_with_warnings'
+    resumed=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert resumed['status']=='queued' and resumed['stage']=='packaging'
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_runpod_clip_plan_and_budget_are_bound_to_approval(client, monkeypatch):
+    import backend.api.main as api
+    from backend.providers.director import OfflineDirector
+    from backend.services.costing.video import HailuoVideoSettings
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    monkeypatch.setattr(api,'configured_local_video',lambda *args: HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000))
+    monkeypatch.setattr(api,'estimate_for_chapter',lambda *args:(None,None,{'provider':'comfyui','paid_required':False,'estimated_paid_total_micros':0,'estimate_token':'a'*64}))
+    def analyze_offline(chapter_id,**kwargs):
+        with Session() as db:
+            chapter=db.get(Chapter,chapter_id)
+            plan=OfflineDirector().analyze(chapter.id,chapter.text,'fantasy',[])
+            api.persist_plan_revision(db,chapter,plan,chapter.plan_revision)
+    monkeypatch.setattr(api,'analyze_chapter',analyze_offline)
+    run=client.post('/api/autopilot/runs',data={'title':'Clips','text':'Mira ran toward the distant gate.','simulate':'false','mode':'full','max_cost':'1','max_animated_seconds':'20'}).json()
+    for _ in range(12):
+        selected=claim()
+        if selected is None: break
+        step(selected)
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['status']=='awaiting_authorization',result
+    estimate=result['state']['estimates'][0]
+    assert 0 < estimate['estimated_paid_total_micros'] <= 1000000
+    assert all(clip in (6,10) for allocation in estimate['animation_planning']['allocations'] for clip in allocation['clips'])
+    assert estimate['animation_planning']['estimated_seconds']<=20
+    assert result['state']['estimated_total_micros']==estimate['estimated_paid_total_micros']
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_combined_subtitles_use_prior_measured_duration():
+    from backend.services.autopilot.assembly import combine_subtitles
+    first='1\n00:00:00,200 --> 00:00:02,400\nFirst line.\n'
+    second='1\n00:00:00,500 --> 00:00:01,500\nSecond line.\n'
+    merged=combine_subtitles([(first,0),(second,3.25)])
+    assert '2\n00:00:03,750 --> 00:00:04,750\nSecond line.' in merged
+
+
+def test_paid_director_uses_bounded_separate_approval_and_durable_attempt(client, monkeypatch):
+    import backend.api.main as api
+    from backend.models import PaidDirectorAttempt
+    from backend.providers.director import OfflineDirector
+    monkeypatch.setattr(api,'provider_selections',lambda db:{'director':'runpod','voice':None,'image':'comfyui','video':None,'local_config':{}})
+    monkeypatch.setattr(api,'paid_director_quote',lambda db,chapter,mode,*args:({'estimate_token':'c'*64,'estimated_micros':100000,'monthly_limit_micros':5000000},(__import__('types').SimpleNamespace(endpoint_id='example',model='test',max_tokens=500),)))
+    monkeypatch.setattr(api,'estimate_for_chapter',lambda *args:(None,None,{'provider':'comfyui','paid_required':True,'estimated_paid_total_micros':400000,'estimate_token':'d'*64}))
+    calls=[]
+    def fake_analysis(chapter_id,data,token):
+        calls.append(str(token))
+        with Session() as db:
+            chapter=db.get(Chapter,chapter_id)
+            db.add(PaidDirectorAttempt(token=str(token),chapter_id=chapter_id,estimate_token=data.estimate_token,estimate_micros=100000,plan_revision=chapter.plan_revision,status='completed'))
+            db.commit()
+            api.persist_plan_revision(db,chapter,OfflineDirector().analyze(chapter.id,chapter.text,'fantasy',[]),chapter.plan_revision)
+        return {'status':'completed'}
+    monkeypatch.setattr(api,'start_paid_analysis',fake_analysis)
+    run=client.post('/api/autopilot/runs',data={'title':'Paid planning','text':'Mira said, "Go."','simulate':'false','mode':'economy','max_cost':'0.5'}).json()
+    for _ in range(4):
+        selected=claim()
+        if selected is None: break
+        step(selected)
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['stage']=='planning_authorization' and result['status']=='awaiting_authorization'
+    assert calls==[]
+    token=result['state']['estimate_token']
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':token,'confirmed':True}).status_code==200
+    for _ in range(10):
+        selected=claim()
+        if selected is None: break
+        step(selected)
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert len(calls)==1
+    assert result['stage']=='authorization' and result['status']=='awaiting_authorization',result
+    assert result['state']['planning_spent_micros']==100000
+    assert result['state']['estimated_total_micros']==400000
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_export_assembly_tracks_timing_and_animation_without_rendering(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    import backend.api.main as api
+    import backend.jobs.worker as worker
+    import backend.services.autopilot.assembly as assembly
+    paths={}
+    for job_id in (301,302):
+        for name,content in [('episode.mp4','not real media'),('episode.srt','1\n00:00:00,000 --> 00:00:01,000\nLine\n'),('timeline.json',json.dumps({'scenes':[{'index':0,'animation':{'status':'runpod_hailuo','generated_seconds':4,'clip_count':1,'partial':True}}]}))]:
+            path=tmp_path/f'{job_id}-{name}';path.write_text(content);paths[(job_id,name)]=path
+    monkeypatch.setattr(api,'episode_output_path',lambda job_id,name:paths.get((job_id,name)))
+    monkeypatch.setattr(worker,'duration',lambda path:5.0)
+    monkeypatch.setattr(assembly,'ROOT',tmp_path)
+    monkeypatch.setattr(assembly,'run_command',lambda args,run_id:__import__('pathlib').Path(args[-1]).write_text('synthetic; not a real media file'))
+    chapters=[SimpleNamespace(id=1,title='One'),SimpleNamespace(id=2,title='Two')]
+    jobs=[SimpleNamespace(id=301),SimpleNamespace(id=302)]
+    manifest=assembly.assemble(1,chapters,jobs)
+    assert manifest['duration_seconds']==10
+    assert manifest['animation']['coverage_percent']==80
+    assert manifest['animation']['clip_count']==2
+    assert manifest['chapters'][1]['start_seconds']==5
+    assert '00:00:05,000 --> 00:00:06,000' in (tmp_path/'autopilot/1/subtitles.srt').read_text()
+
+
+def test_reference_jobs_yield_and_do_not_claim_manual_approval(client,monkeypatch):
+    import backend.api.main as api
+    from backend.models import Character, CharacterReferenceItem, ImageAsset, ReferenceGenerationJob
+    from backend.schemas import Plan
+    from backend.services.autopilot.production import wake_waiting
+    run=client.post('/api/autopilot/runs',data={'title':'Reference','text':'Mira said, "Go."'}).json()
+    for _ in range(3): step(claim())
+    with Session() as db:
+        row=db.get(AutopilotRun,run['id']);settings=json.loads(row.settings_json);settings['simulate']=False;row.settings_json=json.dumps(settings)
+        row.stage='reference_queue';row.status='queued';db.commit()
+    monkeypatch.setattr(api,'provider_selections',lambda db:{'director':'mock','voice':None,'image':'comfyui','video':None,'local_config':{}})
+    def fake_reference(character_id,approval,token,*args):
+        with Session() as db:
+            character=db.get(Character,character_id)
+            image=ImageAsset(novel_id=character.novel_id,name='Synthetic test image',path='synthetic.png');db.add(image);db.flush()
+            item=CharacterReferenceItem(character_id=character_id,image_asset_id=image.id,approved=0);db.add(item);db.flush()
+            job=ReferenceGenerationJob(character_id=character_id,status='completed',prompt='test',image_config='{}',reference_id=item.id)
+            db.add(job);db.commit();return {'id':job.id}
+    monkeypatch.setattr(api,'create_reference_job',fake_reference)
+    step(claim())
+    assert client.get(f"/api/autopilot/runs/{run['id']}").json()['status']=='waiting'
+    wake_waiting();step(claim());step(claim())
+    with Session() as db:
+        item=db.scalar(select(CharacterReferenceItem).join(Character).where(Character.novel_id==run['novel_id']))
+        assert item.approved==0 and item.autopilot_authorized==1
+        chapter=db.scalar(select(Chapter).where(Chapter.novel_id==run['novel_id']))
+        assert any(scene.reference_item_id==item.id for scene in Plan.model_validate_json(chapter.plan).scenes)
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_paid_references_need_group_approval_and_count_toward_budget(client,monkeypatch):
+    import backend.api.main as api
+    from backend.models import Character, CharacterReferenceItem, ImageAsset, PaidReferenceAttempt, ReferenceGenerationJob
+    from backend.services.autopilot.production import wake_waiting
+    run=client.post('/api/autopilot/runs',data={'title':'Paid reference','text':'Mira said, "Go."','max_cost':'1'}).json()
+    for _ in range(3): step(claim())
+    with Session() as db:
+        row=db.get(AutopilotRun,run['id']);settings=json.loads(row.settings_json);settings['simulate']=False;row.settings_json=json.dumps(settings);row.stage='reference_estimate';row.status='queued';db.commit()
+    monkeypatch.setattr(api,'provider_selections',lambda db:{'director':'mock','voice':None,'image':'runpod','video':None,'local_config':{}})
+    monkeypatch.setattr(api,'reference_inputs',lambda db,cid,*args:(db.get(Character,cid),object(),'prompt'))
+    monkeypatch.setattr(api,'reference_quote',lambda db,cid,settings,prompt:{'estimate_token':'e'*64,'estimate_micros':200000,'monthly_limit_micros':5000000,'monthly_reserved_micros':0})
+    calls=[]
+    def fake_reference(character_id,approval,token,*args):
+        assert approval.paid_confirmed and str(approval.max_cost)=='0.2'
+        calls.append(character_id)
+        with Session() as db:
+            character=db.get(Character,character_id);image=ImageAsset(novel_id=character.novel_id,name='Synthetic',path='synthetic.png');db.add(image);db.flush()
+            item=CharacterReferenceItem(character_id=character_id,image_asset_id=image.id,approved=0);db.add(item);db.flush()
+            job=ReferenceGenerationJob(character_id=character_id,status='completed',prompt='test',image_config='{}',reference_id=item.id);db.add(job);db.flush()
+            db.add(PaidReferenceAttempt(job_id=job.id,estimate_micros=200000,monthly_limit_micros=5000000));db.commit();return {'id':job.id}
+    monkeypatch.setattr(api,'create_reference_job',fake_reference)
+    step(claim())
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['stage']=='reference_authorization' and not calls
+    assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':result['state']['estimate_token'],'confirmed':True}).status_code==200
+    step(claim());assert calls
+    wake_waiting();step(claim())
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['state']['reference_spent_micros']==200000
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_director_memory_uses_only_valid_earlier_unreviewed_proposals(client):
+    from backend.agents.continuity.extraction import ProposedFact
+    from backend.agents.continuity.memory import context_for_chapter
+    from backend.models import Novel, ContinuityProposal
+    with Session() as db:
+        novel=Novel(title='Continuity test');db.add(novel);db.flush()
+        one=Chapter(novel_id=novel.id,number=1,title='One',text='Mira wears a blue cloak.')
+        two=Chapter(novel_id=novel.id,number=2,title='Two',text='Mira walks onward.')
+        three=Chapter(novel_id=novel.id,number=3,title='Three',text='Mira finds a crown.')
+        db.add_all([one,two,three]);db.flush()
+        for chapter,content in ((one,'Mira wears a blue cloak.'),(three,'Mira finds a crown.')):
+            fact=ProposedFact(category='appearance',subject='Mira',content=content,start_chapter=chapter.number,excerpt=chapter.text,source_start=0,source_end=len(chapter.text))
+            db.add(ContinuityProposal(chapter_id=chapter.id,fingerprint=str(chapter.id),data_json=fact.model_dump_json(),status='pending'))
+        db.commit()
+        context=context_for_chapter(db,two,include_autopilot_proposals=True)
+        assert len(context)==1 and 'blue cloak' in context[0]['content']
+        assert 'Unreviewed' in context[0]['content'] and 'crown' not in str(context)
+        assert not context_for_chapter(db,one,include_autopilot_proposals=True)
+        assert not context_for_chapter(db,two)
+        from backend.agents.continuity.memory import reference_appearance_context
+        from backend.models import Character
+        from backend.providers.director import OfflineDirector
+        plan=OfflineDirector().analyze(one.id,one.text,'fantasy',[]);plan.scenes[0].characters=['Mira'];one.plan=plan.model_dump_json()
+        character=Character(novel_id=novel.id,name='Mira',voice_id='en-us');db.add(character);db.commit()
+        appearance=reference_appearance_context(db,character)
+        assert 'blue cloak' in appearance and 'crown' not in appearance

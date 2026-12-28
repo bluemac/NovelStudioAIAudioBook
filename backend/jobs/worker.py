@@ -575,6 +575,7 @@ def produce_with_inputs(job_id, input_dir):
         animation_paths = []
         animation_status = 'economy'
         animation_partial = False
+        covered = 0.0
         paid_animation = bool(video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'))
         if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
             paid_video = video_settings.provider in ('runpod_hailuo','runway_kling')
@@ -663,7 +664,7 @@ def produce_with_inputs(job_id, input_dir):
                 # Preserve uncertain-submission markers so a later retry never
                 # resubmits automatically. Render the approved still instead.
                 logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
-                animation_path = None; animation_paths = []
+                animation_path = None; animation_paths = []; covered = 0.0
                 animation_status = 'economy_fallback'
         elif animation:
             animation_status = 'economy_fallback'
@@ -794,7 +795,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

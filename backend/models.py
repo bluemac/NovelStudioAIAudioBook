@@ -373,6 +373,7 @@ class CharacterReferenceItem(Base):
     expression: Mapped[str] = mapped_column(String(100), default='', server_default='')
     pose: Mapped[str] = mapped_column(String(100), default='', server_default='')
     approved: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+    autopilot_authorized: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
     start_chapter: Mapped[int | None] = mapped_column(Integer, nullable=True)
     end_chapter: Mapped[int | None] = mapped_column(Integer, nullable=True)
     generation_json: Mapped[str | None] = mapped_column(Text, nullable=True)

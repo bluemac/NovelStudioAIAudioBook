@@ -25,10 +25,10 @@ def snapshot_references(db, chapter, plan, settings, regenerated):
             .where(CharacterReferenceItem.id == scene.reference_item_id)).first()
         if not row: raise HTTPException(400, 'Character reference is unavailable')
         item, character, image = row
-        if (character.novel_id != chapter.novel_id or image.novel_id != chapter.novel_id or not item.approved
+        if (character.novel_id != chapter.novel_id or image.novel_id != chapter.novel_id or not (item.approved or item.autopilot_authorized)
             or item.start_chapter is None or item.start_chapter > chapter.number
             or (item.end_chapter is not None and item.end_chapter < chapter.number)):
-            raise HTTPException(400, 'Character reference is not approved and available for this chapter')
+            raise HTTPException(400, 'Character reference is not authorized and available for this chapter')
         source = (ROOT / image.path).resolve()
         if not source.is_relative_to(ROOT) or not source.is_file(): raise HTTPException(400, 'Character reference image is unavailable')
         if source.stat().st_size > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is too large')

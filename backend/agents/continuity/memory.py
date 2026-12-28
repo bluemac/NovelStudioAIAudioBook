@@ -5,7 +5,7 @@ import re
 from itertools import islice
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import aliased
-from ...models import StoryFact, OverlapDecision, StoryFactEntity, StoryEntity, CharacterAlias
+from ...models import StoryFact, OverlapDecision, StoryFactEntity, StoryEntity, CharacterAlias, ContinuityProposal, Chapter
 from ...text_normalization import normalize_name
 
 MAX_CONTEXT_FACTS = 12
@@ -26,7 +26,7 @@ def _mentions_folded_subject(text: str, subject: str) -> bool:
     return re.search(r'(?<!\w)' + re.escape(subject) + r'(?!\w)', text) is not None
 
 
-def context_for_chapter(db, chapter):
+def context_for_chapter(db, chapter, include_autopilot_proposals=False):
     # Process active facts in recency order. Select complete subject matches
     # first, then fill remaining slots with recent facts. Stream rows so a
     # large story memory does not need to be loaded into application memory.
@@ -73,9 +73,27 @@ def context_for_chapter(db, chapter):
                 recent.append(fact)
         if len(mentioned) == MAX_CONTEXT_FACTS: break
     selected = (mentioned + recent)[:MAX_CONTEXT_FACTS]
-    return [{'category': fact.category, 'subject': fact.subject,
+    result=[{'category': fact.category, 'subject': fact.subject,
              'content': fact.content[:MAX_FACT_CHARS], 'start_chapter':fact.start_chapter,
              'end_chapter':fact.end_chapter} for fact in selected]
+    if include_autopilot_proposals and len(result)<MAX_CONTEXT_FACTS:
+        # Suggestions remain pending and are explicitly labeled. Only validated
+        # source spans from earlier chapters are eligible; never leak the future.
+        from .extraction import ProposedFact, Proposals, validate_sources
+        query=(select(ContinuityProposal,Chapter).join(Chapter,Chapter.id==ContinuityProposal.chapter_id)
+            .where(Chapter.novel_id==chapter.novel_id,Chapter.number<chapter.number,ContinuityProposal.status=='pending')
+            .order_by(Chapter.number.desc(),ContinuityProposal.id.desc()).limit(200))
+        relevant=[];recent=[]
+        for proposal,source in db.execute(query):
+            try:
+                fact=ProposedFact.model_validate_json(proposal.data_json)
+                validate_sources(Proposals(facts=[fact]),source)
+            except (ValueError,TypeError): continue
+            if fact.start_chapter>chapter.number or (fact.end_chapter is not None and fact.end_chapter<chapter.number): continue
+            item={'category':fact.category,'subject':fact.subject,'content':'[Unreviewed earlier-chapter suggestion] '+fact.content[:MAX_FACT_CHARS-38],'start_chapter':fact.start_chapter,'end_chapter':fact.end_chapter}
+            (relevant if mentions_subject(chapter.text,fact.subject) else recent).append(item)
+        result.extend((relevant+recent)[:MAX_CONTEXT_FACTS-len(result)])
+    return result
 
 
 def pair_signature(first, second, db=None):
@@ -122,3 +140,34 @@ def possible_overlaps(db, novel_id, limit=100):
     return {'pairs': [{'first': record(first), 'second': record(second), 'signature': pair_signature(first, second, db),
                        'review_version': review_version(first, second)} for first, second in rows[:limit]],
             'truncated': len(rows) > limit}
+
+
+def reference_appearance_context(db, character):
+    """Return source-checked suggestions known when a character first appears."""
+    from ...schemas import Plan
+    from .extraction import ProposedFact, Proposals, validate_sources
+    chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==character.novel_id).order_by(Chapter.number)))
+    first=None
+    for chapter in chapters:
+        if not chapter.plan: continue
+        try: plan=Plan.model_validate_json(chapter.plan)
+        except ValueError: continue
+        if any(any(matching_text(n)==matching_text(character.name) for n in scene.characters) or
+               any(matching_text(segment.speaker)==matching_text(character.name) for segment in scene.segments)
+               for scene in plan.scenes):
+            first=chapter.number;break
+    if first is None:return ''
+    rows=db.execute(select(ContinuityProposal,Chapter).join(Chapter,Chapter.id==ContinuityProposal.chapter_id)
+        .where(Chapter.novel_id==character.novel_id,Chapter.number<=first,ContinuityProposal.status=='pending')
+        .order_by(Chapter.number,ContinuityProposal.id).limit(200))
+    details=[]
+    for proposal,source in rows:
+        try:
+            fact=ProposedFact.model_validate_json(proposal.data_json)
+            validate_sources(Proposals(facts=[fact]),source)
+        except (ValueError,TypeError):continue
+        if (fact.category in ('appearance','clothing') and matching_text(fact.subject)==matching_text(character.name)
+            and fact.start_chapter<=first and (fact.end_chapter is None or fact.end_chapter>=first)):
+            details.append(fact.content[:200])
+            if len(details)>=4:break
+    return '; '.join(details)[:600]
