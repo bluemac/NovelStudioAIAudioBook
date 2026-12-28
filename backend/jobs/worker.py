@@ -670,6 +670,7 @@ def produce_with_inputs(job_id, input_dir):
                 animation_partial = paid_video and d > covered
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
+                if paid_video and animation_snapshot.get('failure_policy', 'fail') != 'fallback': raise
                 # Preserve all submission markers, including paid attempts, so
                 # fallback never resubmits a possibly billable request.
                 # Preserve uncertain-submission markers so a later retry never

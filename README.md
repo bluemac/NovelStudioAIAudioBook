@@ -2,7 +2,7 @@
 
 ## Autopilot quick start
 
-Choose **Autopilot** in the workspace, enter a project title, paste story text or select a TXT, EPUB, or PDF, and choose a style and production settings. **Simulate planning only** is enabled initially: the worker creates chapters and editable plans but no video. Runs remain available after leaving the page. Use the existing studios to review results.
+Choose **Autopilot** in the workspace. Select an existing project, or enter a new project title and paste story text or select a TXT, EPUB, or PDF. Choose production settings; existing projects retain their visual style and saved editorial selections. **Simulate planning only** is enabled initially: the worker creates chapters and editable plans but no video. Runs remain available after leaving the page. Use the existing studios to review results.
 
 For a real run, configure the required providers and backend credentials, open **Advanced settings**, disable simulation, and enter a maximum estimated spend and animation limit. Select **Create Video**, review the displayed scope and confirm applicable paid work. The run continues in the worker after the page closes. When complete, select it in **Production runs** to preview and download its available outputs.
 

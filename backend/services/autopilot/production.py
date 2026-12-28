@@ -19,12 +19,13 @@ from ...models import AutopilotRun, Chapter, Character, CharacterReferenceItem, 
 from ...schemas import Plan, SoundCue
 from ...providers.director import OfflineDirector, preserves_full_source
 from ...schemas import JobCreate
+from ...jobs.state import matches_plan
 
 MAX_SECTION = 20000
 
-def split_source(source):
+def split_source(source, respect_headings=True):
     """Split at headings and paragraph boundaries while retaining every character."""
-    headings = list(re.finditer(r'(?im)^[ \t]*(?:chapter|prologue|epilogue)\b[^\r\n]{0,180}(?=\r?$)', source))
+    headings = list(re.finditer(r'(?im)^[ \t]*(?:chapter|prologue|epilogue)\b[^\r\n]{0,180}(?=\r?$)', source)) if respect_headings else []
     starts = [m.start() for m in headings if m.start() > 0 and (m is not headings[0] or source[:m.start()].strip())]
     bounds = [0, *starts, len(source)]
     pieces = []
@@ -45,6 +46,7 @@ def split_source(source):
 
 def public(run, db=None):
     data = json.loads(run.state_json or '{}')
+    data.pop('source_sections',None)
     if 'group_preflight' in data:
         data['group_preflight']={'base_episode_micros':data['group_preflight'].get('base_episode_micros',0)}
     if db is not None and data.get('reference_job_ids'):
@@ -86,6 +88,62 @@ def grouping_fingerprint(db, novel_id, preferences, video_settings):
     binding={'preferences':preferences,'voice_configs':voice_configs,'video':video_settings.model_dump(mode='json') if video_settings else None,
              'characters':[{'id':c.id,'name':c.name,'voice_id':c.voice_id,'voice_provider':c.voice_provider,'speaking_rate':c.speaking_rate,'revision':c.revision} for c in characters]}
     return hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+def reused_animation_seconds(job):
+    if not job.animation_snapshot: return 0.0
+    try:
+        manifest=(ROOT / job.output).resolve().parent / 'timeline.json'
+        if not manifest.resolve().is_relative_to(ROOT) or not manifest.is_file(): return None
+        data=json.loads(manifest.read_text(encoding='utf-8'))
+        scenes=data['scenes']
+        if not isinstance(scenes,list) or not scenes: return None
+        values=[scene['animation']['generated_seconds'] for scene in scenes]
+        if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or v<0 for v in values): return None
+        return sum(values)
+    except (OSError,ValueError,KeyError,TypeError): return None
+
+def reusable_episode(db, chapter, settings):
+    if not settings.get('existing_project') or settings.get('simulate') or not chapter.plan: return None
+    for job in db.scalars(select(Job).where(Job.chapter_id==chapter.id,Job.status=='completed').order_by(Job.id.desc())):
+        if not job.plan_snapshot or not job.output or not matches_plan(job,chapter): continue
+        if job.resolution!=settings['resolution'] or job.aspect_ratio!='16:9' or not job.normalize_audio or not job.embed_subtitles: continue
+        mode=json.loads(job.animation_snapshot).get('mode','economy') if job.animation_snapshot else 'economy'
+        if mode!=settings['mode']: continue
+        path=(ROOT/job.output).resolve()
+        if path.is_relative_to(ROOT) and path.is_file() and reused_animation_seconds(job) is not None: return job
+    return None
+
+def reusable_jobs_by_chapter(db, novel_id, settings):
+    remaining=settings.get('max_animated_seconds',3600.0)
+    result={}
+    for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==novel_id).order_by(Chapter.number)):
+        job=reusable_episode(db,chapter,settings)
+        seconds=reused_animation_seconds(job) if job else None
+        if job and seconds is not None and seconds<=remaining:
+            result[chapter.id]=job
+            remaining-=seconds
+    return result
+
+def characters_requiring_references(db, novel_id, settings):
+    """Only prepare references for unillustrated scenes in episodes needing work."""
+    reusable=reusable_jobs_by_chapter(db,novel_id,settings)
+    first={}
+    for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==novel_id).order_by(Chapter.number)):
+        if chapter.id in reusable or not chapter.plan: continue
+        for scene in Plan.model_validate_json(chapter.plan).scenes:
+            if scene.image_asset_id is not None or scene.reference_item_id is not None: continue
+            names=[*scene.characters,*[seg.speaker for seg in scene.segments if seg.speaker.casefold()!='narrator']]
+            for name in names: first.setdefault(name.casefold(),chapter.number)
+    result=[]
+    for character in db.scalars(select(Character).where(Character.novel_id==novel_id).order_by(Character.id)):
+        start=first.get(character.name.casefold())
+        if start is None: continue
+        existing=db.scalar(select(CharacterReferenceItem.id).where(CharacterReferenceItem.character_id==character.id,
+            (CharacterReferenceItem.approved==1)|(CharacterReferenceItem.autopilot_authorized==1),
+            CharacterReferenceItem.start_chapter.is_not(None),CharacterReferenceItem.start_chapter<=start,
+            (CharacterReferenceItem.end_chapter.is_(None))|(CharacterReferenceItem.end_chapter>=start)).limit(1))
+        if not existing: result.append(character)
+    return result
 
 def record_analysis_progress(db, run):
     state=json.loads(run.state_json or '{}')
@@ -155,13 +213,20 @@ def _step(run_id):
         if run.cancel_requested:
             run.status='cancelled'; run.stage='cancelled'; db.commit(); return
         if run.stage == 'importing':
-            pieces = split_source(run.source_text)
-            if len(pieces) > 500: raise ValueError('Source exceeds the 500-section limit')
             chapters = list(db.scalars(select(Chapter).where(Chapter.novel_id == run.novel_id).order_by(Chapter.number)))
             if not chapters:
-                for i, part in enumerate(pieces, 1):
+                sections=state.get('source_sections')
+                if sections:
+                    pieces=[]
+                    for section in sections:
+                        parts=split_source(section['text'],respect_headings=False)
+                        pieces.extend((section['title'] if len(parts)==1 else f"{section['title']} — Part {index}",part) for index,part in enumerate(parts,1))
+                else:
+                    pieces=[('',part) for part in split_source(run.source_text)]
+                if len(pieces)>500: raise ValueError('Source exceeds the 500-section limit')
+                for i, (section_title,part) in enumerate(pieces, 1):
                     first = part.strip().splitlines()[0] if part.strip() else ''
-                    title = first[:200] if re.match(r'(?i)^(chapter|prologue|epilogue)\b', first) else f'Chapter {i}'
+                    title = section_title[:200] if section_title else first[:200] if re.match(r'(?i)^(chapter|prologue|epilogue)\b', first) else f'Chapter {i}'
                     db.add(Chapter(novel_id=run.novel_id, number=i, title=title, text=part))
                 db.flush(); chapters = list(db.scalars(select(Chapter).where(Chapter.novel_id == run.novel_id).order_by(Chapter.number)))
             state['chapter_ids'] = [c.id for c in chapters]
@@ -233,7 +298,9 @@ def _step(run_id):
             else:
                 prefs=provider_selections(db)
                 image_provider=(prefs['image'] or os.environ.get('IMAGE_PROVIDER','mock')).lower()
-                run.stage=('reference_estimate' if image_provider=='runpod' else 'reference_queue') if not settings['simulate'] and image_provider in ('comfyui','runpod') else 'preparing'
+                candidates=reusable_jobs_by_chapter(db,run.novel_id,settings)
+                all_reused=bool(candidates) and len(candidates)==len(state.get('chapter_ids',[]))
+                run.stage=('reference_estimate' if image_provider=='runpod' else 'reference_queue') if not all_reused and not settings['simulate'] and image_provider in ('comfyui','runpod') else 'preparing'
                 run.progress=42
                 state['characters']=[{'name':c.name,'voice':c.voice_id} for c in db.scalars(select(Character).where(Character.novel_id==run.novel_id).order_by(Character.id))]
                 voices=[character['voice'] for character in state['characters']]
@@ -241,9 +308,7 @@ def _step(run_id):
                     warnings.append('The available voice pool is shared by multiple roles; review voice assignments if distinct voices are important.')
         elif run.stage == 'reference_estimate':
             quotes=[]
-            for character in db.scalars(select(Character).where(Character.novel_id==run.novel_id).order_by(Character.id)):
-                existing=db.scalar(select(CharacterReferenceItem.id).where(CharacterReferenceItem.character_id==character.id, (CharacterReferenceItem.approved==1) | (CharacterReferenceItem.autopilot_authorized==1), CharacterReferenceItem.start_chapter.is_not(None)).limit(1))
-                if existing: continue
+            for character in characters_requiring_references(db,run.novel_id,settings):
                 _,image_settings,prompt=reference_inputs(db,character.id,True)
                 quote=reference_quote(db,character.id,image_settings,prompt)
                 quotes.append({'character_id':character.id,**quote})
@@ -269,11 +334,7 @@ def _step(run_id):
                 state['estimate_token']=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
                 run.stage='reference_authorization';run.status='awaiting_authorization'
         elif run.stage == 'reference_queue':
-            characters=list(db.scalars(select(Character).where(Character.novel_id==run.novel_id).order_by(Character.id)))
-            missing=[]
-            for character in characters:
-                existing=db.scalar(select(CharacterReferenceItem.id).where(CharacterReferenceItem.character_id==character.id, (CharacterReferenceItem.approved==1) | (CharacterReferenceItem.autopilot_authorized==1), CharacterReferenceItem.start_chapter.is_not(None)).limit(1))
-                if not existing: missing.append(character.id)
+            missing=[character.id for character in characters_requiring_references(db,run.novel_id,settings)]
             db.close()
             ids=[];failures=[]
             for character_id in missing:
@@ -316,10 +377,18 @@ def _step(run_id):
         elif run.stage == 'preparing':
             done = state.setdefault('prepared_chapters', [])
             chapter = next((c for c in db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)) if c.id not in done), None)
-            if chapter:
+            if chapter and chapter.id in state.get('preserved_plan_chapter_ids',[]) and chapter.id in reusable_jobs_by_chapter(db,run.novel_id,settings):
                 baseline=next((entry for entry in state.get('group_preflight',{}).get('baseline',[]) if entry['chapter_id']==chapter.id),None)
                 if baseline and (chapter.plan_revision!=baseline['plan_revision'] or chapter.plan!=baseline['plan'] or hashlib.sha256(chapter.text.encode()).hexdigest()!=baseline['source_hash']):
                     state['group_invalid_reason']='A chapter changed after the grouped estimate.'
+                done.append(chapter.id)
+                state.setdefault('group_prepared_plans',{})[str(chapter.id)]=hashlib.sha256(chapter.plan.encode()).hexdigest()
+            elif chapter:
+                baseline=next((entry for entry in state.get('group_preflight',{}).get('baseline',[]) if entry['chapter_id']==chapter.id),None)
+                if baseline and (chapter.plan_revision!=baseline['plan_revision'] or chapter.plan!=baseline['plan'] or hashlib.sha256(chapter.text.encode()).hexdigest()!=baseline['source_hash']):
+                    state['group_invalid_reason']='A chapter changed after the grouped estimate.'
+                preserve_plan=chapter.id in state.get('preserved_plan_chapter_ids',[])
+                original_plan=chapter.plan
                 plan = Plan.model_validate_json(chapter.plan)
                 novel = db.get(Novel, run.novel_id)
                 if not novel.music_path and plan.music_source in ('novel','placeholder'):
@@ -332,21 +401,21 @@ def _step(run_id):
                 for scene_index,scene in enumerate(plan.scenes):
                     # Enrich only the deterministic Director's raw-text fallback.
                     original_prefix=f'{novel.style}, '
-                    if scene.image_asset_id is None and scene.visual_prompt.startswith(original_prefix) and scene.visual_prompt[len(original_prefix):].startswith(scene.description[:80]):
+                    if not preserve_plan and scene.image_asset_id is None and scene.visual_prompt.startswith(original_prefix) and scene.visual_prompt[len(original_prefix):].startswith(scene.description[:80]):
                         framing=('wide establishing shot','medium cinematic shot','close-up portrait','over-the-shoulder composition')[scene_index%4]
                         cast=', '.join(scene.characters) if scene.characters else 'the story setting'
                         location='' if scene.location in ('','unknown') else f', location: {scene.location}'
                         scene.visual_prompt=f'{novel.style}, {framing} of {cast}{location}; cinematic lighting and composition; scene context: {scene.description[:220]}'
                     if not scene.sound_effects:
                         content=' '.join([scene.description,*[segment.text for segment in scene.segments]]).casefold()
-                        scene.sound_effects=[word for word in ('rain','wind','thunder','footsteps','ocean','crowd') if re.search(r'\b'+word+r'\b',content)][:2]
+                        scene.sound_effects=[word for word in ('rain','wind','thunder','footsteps','door','fire','birds','forest','ocean','crowd','magic') if re.search(r'\b'+word+r'\b',content)][:2]
                     # Preserve manually selected assets and existing directions.
                     if not scene.animation_prompt.strip():
                         scene.animation_prompt = (scene.description + '; ' + scene.camera + '; preserve the visual composition and appearance').strip('; ')[:2000]
-                    if not scene.animation_priority:
+                    if not preserve_plan and not scene.animation_priority:
                         scene.animation_priority = 5 if re.search(r'(?i)\b(fight|battle|attack|chase|run|escape|magic|shout)\b', scene.description) else 2
                     if scene.image_asset_id is None and scene.reference_item_id is None and image_provider in ('comfyui','runpod'):
-                        for name in scene.characters:
+                        for name in [*scene.characters,*[seg.speaker for seg in scene.segments if seg.speaker.casefold()!='narrator']]:
                             character=characters.get(name.casefold())
                             if not character: continue
                             ref=db.scalar(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id==character.id, ((CharacterReferenceItem.approved==1) | (CharacterReferenceItem.autopilot_authorized==1)), CharacterReferenceItem.start_chapter.is_not(None), CharacterReferenceItem.start_chapter<=chapter.number, (CharacterReferenceItem.end_chapter.is_(None) | (CharacterReferenceItem.end_chapter>=chapter.number))).order_by(CharacterReferenceItem.id))
@@ -357,7 +426,7 @@ def _step(run_id):
                             match=next((a for a in assets if effect.casefold() in a.name.casefold() or a.name.casefold() in effect.casefold()),None)
                             if not match and not settings['simulate']:
                                 # Non-musical, local effects only. Simulation never generates assets.
-                                kind=next((k for k in ('rain','wind') if k in effect.casefold()),None)
+                                kind=next((k for k in ('rain','wind','magic') if k in effect.casefold()),None)
                                 if kind:
                                     from ..sound_synthesis import synthesize_sound
                                     seconds=min(6.0,max(2.0,scene_seconds(scene)))
@@ -365,6 +434,24 @@ def _step(run_id):
                                     path,recipe=synthesize_sound(run.novel_id,kind,seconds,seed)
                                     match=SoundAsset(novel_id=run.novel_id,name=f'Autopilot {kind}',path=path,source_type='procedural',generation_json=recipe,source_description='Locally synthesized sound effect')
                                     db.add(match);db.flush();db.commit();assets.append(match)
+                                elif (prefs.get('local_config',{}).get('sound_local_url') or os.environ.get('SOUND_LOCAL_URL')):
+                                    from ...providers.sound.local_http import configured_recipe, generate_cached
+                                    from ...jobs.provider_limits import provider_slot
+                                    def check_cancel():
+                                        with Session() as check:
+                                            active=check.get(AutopilotRun,run_id)
+                                            if not active or active.cancel_requested: raise InterruptedError('Production cancelled')
+                                    try:
+                                        seconds=min(6.0,max(2.0,scene_seconds(scene)))
+                                        seed=int(hashlib.sha256(f'{run.novel_id}:{effect}'.encode()).hexdigest()[:8],16)%2147483648
+                                        recipe=configured_recipe(effect,seconds,seed,prefs.get('local_config'))
+                                        with provider_slot('sound',check_cancel):
+                                            path=generate_cached(run.novel_id,recipe,'library',check_cancel)
+                                        match=SoundAsset(novel_id=run.novel_id,name=f'Autopilot {effect}'[:200],path=path,source_type='local_http',generation_json=recipe.model_dump_json())
+                                        db.add(match);db.flush();db.commit();assets.append(match)
+                                    except InterruptedError: raise
+                                    except Exception:
+                                        warnings.append(f'Local sound unavailable for {effect}; the effect was skipped.')
                             if match:
                                 anchor=next((segment.id for segment in scene.segments if effect.casefold() in segment.text.casefold()),None)
                                 scene.sound_cues.append(SoundCue(asset_id=match.id,anchor_segment_id=anchor,offset=0,volume=0.25,fade_in=0.1,fade_out=0.1))
@@ -375,7 +462,8 @@ def _step(run_id):
                 if any(segment.speaker_needs_review or segment.director_needs_review for scene in plan.scenes for segment in scene.segments):
                     warning='Some speaker attributions need review in Episode Studio.'
                     if warning not in warnings: warnings.append(warning)
-                persist_plan_revision(db,chapter,plan,chapter.plan_revision)
+                if plan.model_dump_json()!=original_plan:
+                    persist_plan_revision(db,chapter,plan,chapter.plan_revision)
                 state.setdefault('group_prepared_plans',{})[str(chapter.id)]=hashlib.sha256(plan.model_dump_json().encode()).hexdigest()
                 done.append(chapter.id)
                 run.progress=42+int(8*len(done)/len(state['chapter_ids']))
@@ -391,19 +479,30 @@ def _step(run_id):
                 except ValueError: video_settings=None
                 if not video_settings:
                     warnings.append('Animation provider is unavailable or incorrectly configured; scenes will use moving illustrations.')
+            remaining_simulated_seconds=settings.get('max_animated_seconds',3600.0)
+            reuse_candidates=reusable_jobs_by_chapter(db,run.novel_id,settings)
+            remaining_reuse_seconds=settings.get('max_animated_seconds',3600.0)
             for chapter in chapters:
                 plan=Plan.model_validate_json(chapter.plan)
                 if settings['simulate']:
                     from ..animation_planning import estimate as estimate_animation
-                    allocation=estimate_animation(plan,chapter.id,chapter.plan_revision,AnimationEstimateRequest(mode=settings['mode'],max_seconds=3600,expected_plan_revision=chapter.plan_revision))
+                    allocation=estimate_animation(plan,chapter.id,chapter.plan_revision,AnimationEstimateRequest(mode=settings['mode'],max_seconds=remaining_simulated_seconds,expected_plan_revision=chapter.plan_revision))
+                    remaining_simulated_seconds=max(0,remaining_simulated_seconds-allocation['estimated_seconds'])
                     estimates.append({'chapter_id':chapter.id,'scenes':len(plan.scenes),'estimated_paid_total_micros':None,'simulated':True,'animation_planning':allocation,'estimated_runtime_seconds':sum(scene_seconds(scene) for scene in plan.scenes)})
                 else:
-                    quote=estimate_for_chapter(db,chapter)[2]
-                    estimates.append({'chapter_id':chapter.id,'scenes':len(plan.scenes), **quote})
+                    existing=reuse_candidates.get(chapter.id)
+                    reused_seconds=reused_animation_seconds(existing) if existing else None
+                    if existing and reused_seconds is not None and reused_seconds<=remaining_reuse_seconds:
+                        remaining_reuse_seconds-=reused_seconds
+                        estimates.append({'chapter_id':chapter.id,'scenes':len(plan.scenes),'reuse_job_id':existing.id,'reused_animation_seconds':reused_seconds,'paid_required':False,'estimated_paid_total_micros':0})
+                    else:
+                        quote=estimate_for_chapter(db,chapter)[2]
+                        estimates.append({'chapter_id':chapter.id,'scenes':len(plan.scenes), **quote})
             if not settings['simulate'] and video_settings:
-                remaining_seconds=settings.get('max_animated_seconds',3600.0)
+                remaining_seconds=remaining_reuse_seconds
                 remaining_budget=max(0,settings.get('max_cost_micros',0)-state.get('planning_spent_micros',0)-state.get('reference_spent_micros',0)-sum(e['estimated_paid_total_micros'] for e in estimates))
                 for chapter, quote in zip(chapters,estimates):
+                    if quote.get('reuse_job_id'): continue
                     plan=Plan.model_validate_json(chapter.plan)
                     # Fixed clip providers require headroom to round up to 6/10 seconds.
                     desired=max(10.0,math.ceil(sum(scene_seconds(scene) for scene in plan.scenes)/6)*10.0)
@@ -497,8 +596,16 @@ def _step(run_id):
             run.stage='simulated_completion';run.status='simulated';run.progress=100
         elif run.stage == 'queueing':
             ids=[]; preferences=provider_selections(db)
+            remaining_reuse=settings.get('max_animated_seconds',3600.0)
             for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)):
                 episode_estimate=next(e for e in state['estimates'] if e['chapter_id']==chapter.id)
+                if episode_estimate.get('reuse_job_id'):
+                    reused=reusable_episode(db,chapter,settings)
+                    seconds=reused_animation_seconds(reused) if reused else None
+                    if not reused or reused.id!=episode_estimate['reuse_job_id'] or seconds!=episode_estimate['reused_animation_seconds'] or seconds>remaining_reuse:
+                        raise HTTPException(409,'The reusable episode changed; refresh the estimate.')
+                    remaining_reuse-=seconds
+                    ids.append(reused.id);continue
                 animation=episode_estimate.get('animation_request',{})
                 episode_mode=settings['mode'] if animation else 'economy'
                 paid=bool(episode_estimate.get('paid_required'))
@@ -506,6 +613,8 @@ def _step(run_id):
                     raise HTTPException(403,'The production estimate has not been approved.')
                 amount=episode_estimate.get('estimated_paid_total_micros',0)
                 job=prepare_job(db,chapter,JobCreate(animation_mode=episode_mode,expected_plan_revision=chapter.plan_revision,resolution=settings['resolution'],render_quality='balanced',embed_subtitles=True,normalize_audio=True,aspect_ratio='16:9',paid_confirmed=paid,approved_estimate_token=episode_estimate.get('estimate_token') if paid else None,max_cost=Decimal(amount)/Decimal(1000000) if paid else Decimal(0),**animation),preferences)
+                if job.animation_snapshot:
+                    snapshot=json.loads(job.animation_snapshot);snapshot['failure_policy']='fallback';job.animation_snapshot=json.dumps(snapshot)
                 db.flush();ids.append(job.id)
             state['job_ids']=ids;run.stage='producing';run.progress=60;run.status='waiting'
         elif run.stage == 'producing':

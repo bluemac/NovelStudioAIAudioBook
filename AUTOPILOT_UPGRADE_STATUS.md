@@ -32,3 +32,11 @@ The focused Autopilot, continuity, paid Director, reference conditioning, animat
 After explicit authorization, configure providers and limits, then run an original 60–90 second story with two characters. Verify source fidelity, dialogue attribution, voices, image consistency, reference conditioning, RunPod animation and continuity, sound and subtitle synchronization, MP4 playback, thumbnail and metadata. Compare actual provider charges with the estimates. Test a longer multi-chapter export only after the short run succeeds.
 
 The running app was not restarted or migrated during development. Back up existing data, run the normal migrations and restart the backend and worker before using the upgrade.
+
+## Corrective pass
+
+The paid-animation snapshot now defaults to failure for manual productions and explicitly opts Autopilot into still-image fallback. Simulation and reused animated episodes share the production-wide animation limit. Estimate refresh resumes unfinished import, analysis, reference, or preparation work rather than jumping to costing. EPUB sections retain the importer's titles, order and text. Autopilot can use an existing novel, retain its manually selected content, fill missing components, and reuse compatible completed episodes. Sound suggestions use matching library assets, supported procedural effects, or an explicitly configured local sound service; unsupported cues are reported.
+
+The 0083 migration-head assertions were updated to 0085 without removing the legacy-data checks. The original GitHub Actions run for commit `32990eb` failed. The corrective GitHub Actions run is pending; its result will be recorded after it completes. No live providers, AI inference, media rendering, or active-production database migration was performed during this corrective pass.
+
+Corrective verification: the offline backend suite passed **880 tests**, with **31 skipped**; after subsequent reuse refinements, the focused Autopilot suite passed **26 tests**. The frontend suite passed **132 tests**, and the production build passed. Media executables were disabled for backend tests.

@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from ..database.db import ROOT
 from sqlalchemy import select, text
 from ..database.db import Session
-from ..models import AutopilotRun, Novel, Chapter, Job, ProviderAttempt, RemoteImageRequest
+from ..models import AutopilotRun, Novel, Chapter, Job, ProviderAttempt, RemoteImageRequest, ReferenceGenerationJob
 from ..services.autopilot.production import public
 from ..services.imports import parse_epub_preview, parse_pdf_preview
 from ..services.costing.budget import dollars_to_micros
@@ -20,15 +20,17 @@ from ..jobs.state import matches_plan
 router = APIRouter(prefix='/api/autopilot', tags=['Autopilot'])
 
 @router.post('/runs', status_code=202)
-async def create_run(title: str = Form(...), text: str = Form(''), style: str = Form('cinematic anime fantasy'),
+async def create_run(title: str = Form(''), text: str = Form(''), novel_id: int | None = Form(None, gt=0), style: str = Form('cinematic anime fantasy'),
                      mode: Literal['economy','cinematic','full'] = Form('cinematic'),
                      output: Literal['single','series'] = Form('single'),
                      resolution: Literal['720p','1080p','4k'] = Form('1080p'),
                      simulate: bool = Form(True), max_cost: str = Form('0'), max_animated_seconds: float = Form(3600, ge=0, le=3600, allow_inf_nan=False), file: UploadFile | None = File(None)):
     title=title.strip(); style=style.strip()
-    if not 1 <= len(title) <= 200 or not 1 <= len(style) <= 100:
+    if (novel_id is None and not 1 <= len(title) <= 200) or not 1 <= len(style) <= 100:
         raise HTTPException(400,'Enter a project title and visual style within the length limits.')
-    warnings=[]
+    warnings=[]; sections=None
+    if novel_id is not None and (text.strip() or (file and file.filename)):
+        raise HTTPException(400,'Choose either an existing project or new story input.')
     if file and file.filename:
         if text.strip(): raise HTTPException(400,'Provide either pasted text or one file, not both.')
         suffix=Path(file.filename).suffix.lower()
@@ -39,20 +41,32 @@ async def create_run(title: str = Form(...), text: str = Form(''), style: str = 
             try: text=content.decode('utf-8-sig')
             except UnicodeDecodeError as exc: raise HTTPException(400,'TXT must be UTF-8 encoded.') from exc
         elif suffix=='.epub':
-            text='\n\n'.join(section['text'] for section in parse_epub_preview(content))
+            sections=parse_epub_preview(content)
+            text=''.join(section['text'] for section in sections)
             warnings.append('EPUB text was extracted in reading order; formatting is not preserved.')
         else:
             extracted=parse_pdf_preview(content)
             text='\n\n'.join(section['text'] for section in extracted['sections'])
             if extracted['skipped_pages']: warnings.append('Unreadable or skipped PDF pages: '+', '.join(map(str,extracted['skipped_pages'])))
             warnings.append('PDF text was extracted page by page; review its reading order.')
-    if not text.strip() or len(text)>4_000_000: raise HTTPException(400,'Provide 1 to 4,000,000 characters of story text.')
+    if novel_id is None and (not text.strip() or len(text)>4_000_000): raise HTTPException(400,'Provide 1 to 4,000,000 characters of story text.')
     try: max_cost_micros=dollars_to_micros(max_cost)
     except ValueError as exc: raise HTTPException(400,str(exc)) from exc
     settings={'style':style,'mode':mode,'output':output,'resolution':resolution,'simulate':simulate,'max_cost_micros':max_cost_micros,'max_animated_seconds':max_animated_seconds}
     with Session() as db:
-        novel=Novel(title=title,style=style);db.add(novel);db.flush()
-        run=AutopilotRun(novel_id=novel.id,source_text=text,source_hash=hashlib.sha256(text.encode()).hexdigest(),settings_json=json.dumps(settings),state_json=json.dumps({'warnings':warnings}),stage='importing',status='queued',progress=0,cancel_requested=0)
+        state={'warnings':warnings}
+        if novel_id is not None:
+            novel=db.get(Novel,novel_id)
+            if not novel: raise HTTPException(404,'Novel project not found.')
+            chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==novel_id).order_by(Chapter.number)))
+            if not chapters: raise HTTPException(400,'The selected project has no chapters.')
+            text=''.join(chapter.text for chapter in chapters)
+            settings['existing_project']=True;settings['style']=novel.style
+            state['preserved_plan_chapter_ids']=[chapter.id for chapter in chapters if chapter.plan]
+        else:
+            novel=Novel(title=title,style=style);db.add(novel);db.flush()
+            if sections is not None: state['source_sections']=sections
+        run=AutopilotRun(novel_id=novel.id,source_text=text,source_hash=hashlib.sha256(text.encode()).hexdigest(),settings_json=json.dumps(settings),state_json=json.dumps(state,ensure_ascii=False),stage='importing',status='queued',progress=0,cancel_requested=0)
         db.add(run);db.commit();return public(run,db)
 
 @router.get('/runs')
@@ -108,7 +122,9 @@ def retry_run(run_id: int):
                 if chapter and matches_plan(job,chapter): chapter.status='queued'
             run.status='waiting' if retryable or any(job.status in ('queued','running') for job in jobs) else 'queued'
         else:
-            run.status='queued'
+            state=json.loads(run.state_json or '{}')
+            reference_active=run.stage=='references_wait' and bool(db.scalar(select(ReferenceGenerationJob.id).where(ReferenceGenerationJob.id.in_(state.get('reference_job_ids',[])),ReferenceGenerationJob.status.in_(['queued','running','finalizing'])).limit(1)))
+            run.status='waiting' if reference_active else 'queued'
         run.error=None;run.cancel_requested=0;db.commit();return public(run,db)
 
 
@@ -199,9 +215,16 @@ def reestimate_run(run_id: int, request: ReestimateRequest):
         # The Director authorization binds the budget; a changed limit needs a fresh approval.
         state.pop('planning_approved_token',None)
         state.pop('reference_approved_token',None)
-        if run.stage.startswith('planning_'): run.stage='analyzing'
+        chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id)))
+        if not chapters: run.stage='importing'
+        elif any(not chapter.plan for chapter in chapters): run.stage='analyzing'
+        elif run.stage in ('importing','analyzing','preparing','references_wait'):
+            pass  # Resume the unfinished stage; never skip required work.
+        elif run.stage.startswith('planning_'): run.stage='analyzing'
         elif run.stage.startswith('reference_'): run.stage='reference_estimate'
+        elif any(chapter.id not in state.get('prepared_chapters',[]) for chapter in chapters): run.stage='preparing'
         else: run.stage='estimating'
         run.settings_json=json.dumps(settings);run.state_json=json.dumps(state,ensure_ascii=False)
-        run.status='queued';run.error=None;run.cancel_requested=0
+        reference_active=run.stage=='references_wait' and bool(db.scalar(select(ReferenceGenerationJob.id).where(ReferenceGenerationJob.id.in_(state.get('reference_job_ids',[])),ReferenceGenerationJob.status.in_(['queued','running','finalizing'])).limit(1)))
+        run.status='waiting' if reference_active else 'queued';run.error=None;run.cancel_requested=0
         db.commit();return public(run,db)

@@ -13,7 +13,8 @@ from backend.models import Job
 
 @pytest.mark.parametrize('failed',[False,True])
 @pytest.mark.parametrize('partial',[False,True])
-def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client,monkeypatch,tmp_path,failed,partial):
+@pytest.mark.parametrize('autopilot',[False,True])
+def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client,monkeypatch,tmp_path,failed,partial,autopilot):
     monkeypatch.setenv('NOVELSTUDIO_ENABLE_PAID_GENERATION','true')
     novel=client.post('/api/novels',json={'title':'Synthetic animation'}).json()
     chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The gate opens.'}).json()
@@ -26,7 +27,7 @@ def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client
     with Session() as db:
         job=db.get(Job,job_id);job.approved_estimate_token='a'*64
         job.animation_snapshot=json.dumps({'settings':{'provider':'runpod_hailuo','price_6s_micros':200000,'price_10s_micros':400000},
-            'mode':'cinematic','allocations':[{'scene_id':plan['scenes'][0]['timeline_id'],'allocated_seconds':6}]})
+            'mode':'cinematic','failure_policy':'fallback' if autopilot else 'fail','allocations':[{'scene_id':plan['scenes'][0]['timeline_id'],'allocated_seconds':6}]})
         db.commit()
     monkeypatch.setattr(worker,'ROOT',tmp_path)
     monkeypatch.setattr(worker.media,'speech',lambda text,voice,path,*args:Path(path).write_bytes(b'synthetic speech'))
@@ -49,8 +50,11 @@ def test_worker_paid_animation_is_accounted_and_never_silently_falls_back(client
     monkeypatch.setattr(worker,'generate_paid_video',paid)
     assert worker.claim()==job_id;worker.execute(job_id)
     result=client.get(f'/api/jobs/{job_id}').json()
-    assert result['status']==('failed' if failed else 'completed'),result['error']
+    assert result['status']==('failed' if failed and not autopilot else 'completed'),result['error']
     assert len(calls)==1
+    if failed and autopilot:
+        manifest=json.loads((tmp_path/'episodes'/str(job_id)/'timeline.json').read_text())
+        assert manifest['scenes'][0]['animation']['status']=='economy_fallback'
     if not failed:
         manifest=json.loads((tmp_path/'episodes'/str(job_id)/'timeline.json').read_text())
         assert manifest['scenes'][0]['animation']['partial'] is partial

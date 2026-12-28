@@ -356,7 +356,7 @@ def test_reestimate_does_not_repeat_or_discard_paid_work(client):
     assert client.post(path,json={'max_cost':'0.1'}).status_code==400
     assert client.post(path,json={'max_cost':'1','max_animated_seconds':30}).status_code==200
     result=client.get(f"/api/autopilot/runs/{run['id']}").json()
-    assert result['stage']=='estimating' and result['settings']['max_cost_micros']==1000000
+    assert result['stage']=='importing' and result['settings']['max_cost_micros']==1000000
     assert 'approved_estimate_token' not in result['state']
     client.post(f"/api/autopilot/runs/{run['id']}/cancel")
 
@@ -431,3 +431,109 @@ def test_grouped_preflight_revalidates_existing_episode_quote_offline(client,mon
         shadow=SimpleNamespace(id=chapter.id,novel_id=chapter.novel_id,plan=chapter.plan,plan_revision=chapter.plan_revision)
         assert api.estimate_for_chapter(db,shadow,preferences)[2]['estimate_token']==original['estimate_token']
     client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_simulated_animation_cap_is_shared_across_chapters(client):
+    response=client.post('/api/autopilot/runs',data={'title':'Bounded','text':'Chapter 1\nA long first scene unfolds.\nChapter 2\nA second scene begins.','mode':'full','max_animated_seconds':'1.25'})
+    run_id=response.json()['id']
+    for _ in range(15):
+        selected=claim()
+        if selected is None:break
+        step(selected)
+    result=client.get(f'/api/autopilot/runs/{run_id}').json()
+    assert result['status']=='simulated'
+    allocations=[item['animation_planning']['estimated_seconds'] for item in result['state']['estimates']]
+    assert sum(allocations)<=1.25
+    assert result['state']['simulation']['planned_animation_seconds']<=1.25
+
+
+def test_epub_sections_keep_titles_order_and_text(client,monkeypatch):
+    import backend.api.autopilot as api
+    sections=[{'title':'The Garden','text':'First passage.\nChapter within the passage\nMore text.'},{'title':'The Tower','text':'Second passage.'}]
+    monkeypatch.setattr(api,'parse_epub_preview',lambda content:sections)
+    response=client.post('/api/autopilot/runs',data={'title':'Imported'},files={'file':('story.epub',b'synthetic','application/epub+zip')})
+    assert response.status_code==202,response.text
+    run_id=response.json()['id'];step(claim())
+    with Session() as db:
+        chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==response.json()['novel_id']).order_by(Chapter.number)))
+        assert [(c.title,c.text) for c in chapters]==[(s['title'],s['text']) for s in sections]
+    client.post(f'/api/autopilot/runs/{run_id}/cancel')
+
+
+def test_existing_project_is_reused_without_overwriting_its_plan(client):
+    novel=client.post('/api/novels',json={'title':'Existing'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'Original','number':1,'text':'Mira said, "Hello."'}).json()
+    plan=client.post(f"/api/chapters/{chapter['id']}/analyze").json()
+    response=client.post('/api/autopilot/runs',data={'novel_id':str(novel['id']),'simulate':'true'})
+    assert response.status_code==202,response.text
+    run_id=response.json()['id']
+    for _ in range(12):
+        selected=claim()
+        if selected is None:break
+        step(selected)
+    result=client.get(f'/api/autopilot/runs/{run_id}').json()
+    assert result['status']=='simulated' and result['novel_id']==novel['id']
+    with Session() as db:
+        chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==novel['id'])))
+        assert len(chapters)==1
+        updated=json.loads(chapters[0].plan)
+        assert updated['scenes'][0]['segments']==plan['scenes'][0]['segments']
+        assert updated['scenes'][0]['visual_prompt']==plan['scenes'][0]['visual_prompt']
+
+
+def test_completed_episode_reuse_requires_matching_saved_plan_and_output(client,monkeypatch,tmp_path):
+    import backend.services.autopilot.production as production
+    from backend.models import Job
+    monkeypatch.setattr(production,'ROOT',tmp_path)
+    novel=client.post('/api/novels',json={'title':'Reuse'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'The door opens.'}).json()
+    client.post(f"/api/chapters/{chapter['id']}/analyze")
+    (tmp_path/'episode.mp4').write_bytes(b'synthetic fixture, not a video')
+    with Session() as db:
+        ch=db.get(Chapter,chapter['id'])
+        job=Job(chapter_id=ch.id,status='completed',plan_snapshot=ch.plan,output='episode.mp4',resolution='1080p',aspect_ratio='16:9',normalize_audio=1,embed_subtitles=1)
+        db.add(job);db.commit()
+        settings={'existing_project':True,'simulate':False,'resolution':'1080p','mode':'economy'}
+        assert production.reusable_episode(db,ch,settings).id==job.id
+        settings['resolution']='720p'
+        assert production.reusable_episode(db,ch,settings) is None
+        settings.update(resolution='1080p',mode='full',max_animated_seconds=3)
+        job.animation_snapshot=json.dumps({'mode':'full'})
+        (tmp_path/'timeline.json').write_text(json.dumps({'scenes':[{'animation':{'generated_seconds':4}}]}))
+        db.commit()
+        assert production.reusable_jobs_by_chapter(db,novel['id'],settings)=={}
+        settings['max_animated_seconds']=4
+        assert production.reusable_jobs_by_chapter(db,novel['id'],settings)[ch.id].id==job.id
+
+
+def test_autopilot_local_sound_generation_is_attached_and_anchored(client,monkeypatch):
+    import backend.api.main as api
+    import backend.providers.sound.local_http as sound
+    from backend.schemas import Plan
+    run=client.post('/api/autopilot/runs',data={'title':'Door','text':'The door opened.'}).json()
+    step(claim());step(claim())
+    with Session() as db:
+        row=db.get(AutopilotRun,run['id']);settings=json.loads(row.settings_json);settings['simulate']=False
+        row.settings_json=json.dumps(settings);row.stage='preparing';row.status='queued';db.commit()
+    monkeypatch.setattr(api,'provider_selections',lambda db:{'director':'mock','voice':None,'image':'mock','video':None,'local_config':{'sound_local_url':'http://127.0.0.1:9999','sound_local_model_revision':'fixture'}})
+    calls=[]
+    monkeypatch.setattr(sound,'generate_cached',lambda novel,recipe,scope,check:(calls.append(recipe.prompt) or 'synthetic.wav'))
+    step(claim())
+    with Session() as db:
+        chapter=db.scalar(select(Chapter).where(Chapter.novel_id==run['novel_id']))
+        scene=Plan.model_validate_json(chapter.plan).scenes[0]
+        assert calls==['door'] and len(scene.sound_cues)==1
+        assert scene.sound_cues[0].anchor_segment_id==scene.segments[0].id
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_reestimate_preserves_unfinished_analysis_and_preparation(client):
+    for has_plan, expected in ((False,'analyzing'),(True,'preparing')):
+        response=client.post('/api/autopilot/runs',data={'title':'Recovery','text':'Mira waits.'})
+        run_id=response.json()['id'];step(claim())
+        if has_plan:step(claim())
+        with Session() as db:
+            row=db.get(AutopilotRun,run_id);row.stage='budget';row.status='blocked';db.commit()
+        result=client.post(f'/api/autopilot/runs/{run_id}/reestimate',json={'max_cost':'1'}).json()
+        assert result['stage']==expected
+        client.post(f'/api/autopilot/runs/{run_id}/cancel')
