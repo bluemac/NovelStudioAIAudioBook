@@ -80,7 +80,7 @@ def assemble(run_id, chapters, jobs, chapter_id=None, source_hash=None, settings
                 generated+=max(0,float(animation['generated_seconds']))
                 clip_count+=int(animation.get('clip_count',0))
                 if animation.get('status') in ('economy','economy_fallback') or animation.get('partial'):
-                    fallbacks.append({'chapter_id':chapter.id,'scene':scene.get('index'),'reason':animation.get('status','unknown'),'partial':bool(animation.get('partial'))})
+                    fallbacks.append({'chapter_id':chapter.id,'scene':scene.get('index'),'reason':animation.get('fallback_reason') or animation.get('status','unknown'),'partial':bool(animation.get('partial'))})
     if not segments: raise RuntimeError('There are no completed episodes to assemble.')
     manifest={'version':1,'source_sha256':source_hash,'production_settings':settings or {},'provenance':provenance,'duration_seconds':offset,'animation':{'coverage_known':coverage_known,'generated_seconds':min(offset,generated) if coverage_known else None,'coverage_percent':round(100*min(offset,generated)/offset,1) if coverage_known and offset else None,'clip_count':clip_count,'fallback_scenes':fallbacks},'chapters':[{k:v for k,v in row.items() if k!='path'} for row in segments]}
     listing=folder/'concat.txt'

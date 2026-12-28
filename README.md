@@ -1,10 +1,12 @@
 # NovelStudio AI
 
-## Autopilot development preview
+## Autopilot quick start
 
 Choose **Autopilot** in the workspace, enter a project title, paste story text or select a TXT, EPUB, or PDF, and choose a style and production settings. **Simulate planning only** is enabled initially: the worker creates chapters and editable plans but no video. Runs remain available after leaving the page. Use the existing studios to review results.
 
-Autopilot is in development: paid and RunPod paths, reference creation, and multi-chapter packaging are implemented but have not been live verified. Paid planning, reference creation, and episode production may each require a scope approval. Real production requires configured providers and a running worker. See [AUTOPILOT_UPGRADE_STATUS.md](AUTOPILOT_UPGRADE_STATUS.md) for exact limitations and deferred live verification. Applying migrations `0084` and `0085` requires the normal backend migration procedure; back up existing data before updates.
+For a real run, configure the required providers and backend credentials, open **Advanced settings**, disable simulation, and enter a maximum estimated spend and animation limit. Select **Create Video**, review the displayed scope and confirm applicable paid work. The run continues in the worker after the page closes. When complete, select it in **Production runs** to preview and download its available outputs.
+
+Autopilot provider paths, reference creation and multi-chapter packaging are implemented but have not been live verified. Paid planning may require a bounded approval, followed by one grouped reference-and-production approval; material changes require renewed approval. Real production requires configured providers and a running worker. See [AUTOPILOT_UPGRADE_STATUS.md](AUTOPILOT_UPGRADE_STATUS.md) for exact limitations and deferred live verification. Applying migrations `0084` and `0085` requires the normal backend migration procedure; back up existing data before updates.
 
 
 A single-user local cinematic audiobook studio with editable production plans, character and continuity tools, supported AI provider integrations, and an FFmpeg-based episode pipeline. Start with the [Mac getting-started guide](docs/V1_GETTING_STARTED.md). Provider integrations and current rendering/playback require the separately authorized checks in [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md); mock artwork is a placeholder. See [DEFERRED_ENHANCEMENTS.md](DEFERRED_ENHANCEMENTS.md) for known limits. Older audit documents and screenshots describe a historical state.

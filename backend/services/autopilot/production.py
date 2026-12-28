@@ -11,10 +11,11 @@ from decimal import Decimal
 import re
 import os
 from uuid import UUID, uuid5
+from types import SimpleNamespace
 from sqlalchemy import select, update
 from fastapi import HTTPException
-from ...database.db import Session
-from ...models import AutopilotRun, Chapter, Character, CharacterReferenceItem, SoundAsset, Job, Novel, PaidDirectorAttempt, PaidReferenceAttempt, ReferenceGenerationJob
+from ...database.db import ROOT, Session
+from ...models import AutopilotRun, Chapter, Character, CharacterReferenceItem, SoundAsset, Job, Novel, PaidDirectorAttempt, PaidReferenceAttempt, ReferenceGenerationJob, ProviderAttempt
 from ...schemas import Plan, SoundCue
 from ...providers.director import OfflineDirector, preserves_full_source
 from ...schemas import JobCreate
@@ -44,14 +45,55 @@ def split_source(source):
 
 def public(run, db=None):
     data = json.loads(run.state_json or '{}')
+    if 'group_preflight' in data:
+        data['group_preflight']={'base_episode_micros':data['group_preflight'].get('base_episode_micros',0)}
+    if db is not None and data.get('reference_job_ids'):
+        refs=list(db.scalars(select(ReferenceGenerationJob).where(ReferenceGenerationJob.id.in_(data['reference_job_ids'])).order_by(ReferenceGenerationJob.id)))
+        data['reference_jobs']=[{'id':ref.id,'character_id':ref.character_id,'status':ref.status,'error':ref.error,'reference_id':ref.reference_id} for ref in refs]
     if db is not None and data.get('job_ids'):
         jobs=list(db.scalars(select(Job).where(Job.id.in_(data['job_ids'])).order_by(Job.chapter_id)))
-        data['jobs']=[{'id':job.id,'chapter_id':job.chapter_id,'status':job.status,'stage':job.stage,'progress':job.progress,'error':job.error,'estimated_micros':job.estimate_micros,'reserved_micros':job.reserved_micros} for job in jobs]
+        data['jobs']=[{'id':job.id,'chapter_id':job.chapter_id,'status':job.status,'stage':job.stage,'progress':job.progress,'error':job.error,'estimated_micros':job.estimate_micros,'reserved_micros':job.reserved_micros,'images_attempted':job.images_attempted} for job in jobs]
         data['episode_reserved_micros']=sum(job.reserved_micros for job in jobs)
+        attempts=list(db.scalars(select(ProviderAttempt).where(ProviderAttempt.job_id.in_(data['job_ids']))))
+        data['confirmed_episode_micros']=sum(attempt.confirmed_micros for attempt in attempts if attempt.confirmed_micros is not None)
+        data['unconfirmed_episode_attempts']=sum(attempt.confirmed_micros is None for attempt in attempts)
     return {'id':run.id, 'novel_id':run.novel_id, 'stage':run.stage,
             'status':run.status, 'progress':run.progress, 'error':run.error,
             'settings':json.loads(run.settings_json), 'state':data,
             'cancel_requested':bool(run.cancel_requested), 'created_at':run.created_at.isoformat()}
+
+def opening_excerpt(text):
+    """Use supplied story words for a transparent, non-invented metadata hint."""
+    lines=text.splitlines()
+    while lines and (not lines[0].strip() or re.match(r'(?i)^\s*(chapter|prologue|epilogue)\b',lines[0])):
+        lines.pop(0)
+    body=' '.join(line.strip() for line in lines if line.strip())
+    if not body:return ''
+    match=re.search(r'(?<=[.!?])\s',body)
+    sentence=body[:match.start()] if match else body
+    return sentence if len(sentence)<=320 else sentence[:317].rstrip()+'...'
+
+def reference_record(item):
+    return {'id':item.id,'revision':item.revision,'image_asset_id':item.image_asset_id,'approved':item.approved,'autopilot_authorized':item.autopilot_authorized,'start_chapter':item.start_chapter,'end_chapter':item.end_chapter}
+
+def grouping_fingerprint(db, novel_id, preferences, video_settings):
+    """Bind non-secret provider selection and every assigned character voice."""
+    from ...providers.voice import configured_voice_settings
+    characters=list(db.scalars(select(Character).where(Character.novel_id==novel_id).order_by(Character.id)))
+    default_voice=preferences.get('voice') or os.environ.get('VOICE_PROVIDER','system')
+    voice_providers={default_voice,*[character.voice_provider for character in characters if character.voice_provider]}
+    voice_configs={provider:configured_voice_settings(provider,preferences.get('local_config')).cache_dump() for provider in sorted(voice_providers)}
+    binding={'preferences':preferences,'voice_configs':voice_configs,'video':video_settings.model_dump(mode='json') if video_settings else None,
+             'characters':[{'id':c.id,'name':c.name,'voice_id':c.voice_id,'voice_provider':c.voice_provider,'speaking_rate':c.speaking_rate,'revision':c.revision} for c in characters]}
+    return hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+def record_analysis_progress(db, run):
+    state=json.loads(run.state_json or '{}')
+    total=len(state.get('chapter_ids',[]))
+    count=len(list(db.scalars(select(Chapter.id).where(Chapter.novel_id==run.novel_id,Chapter.plan.is_not(None)))))
+    state['analyzed_chapters']=count
+    run.state_json=json.dumps(state,ensure_ascii=False)
+    if total: run.progress=10+int(30*min(count,total)/total)
 
 def claim():
     with Session() as db:
@@ -169,7 +211,8 @@ def _step(run_id):
                                     if current and current.cancel_requested:
                                         current.status='cancelled';current.stage='cancelled';fresh.commit()
                                     elif current:
-                                        if result['status']=='completed': current.status='queued'
+                                        if result['status']=='completed':
+                                            current.status='queued';record_analysis_progress(fresh,current)
                                         else:
                                             current.status='blocked';current.stage='planning_recovery'
                                             current.error='The paid analysis result is unresolved; review the existing attempt before continuing.'
@@ -182,6 +225,7 @@ def _step(run_id):
                             if current:
                                 current.status='cancelled' if current.cancel_requested else 'queued'
                                 if current.cancel_requested: current.stage='cancelled'
+                                else: record_analysis_progress(fresh,current)
                                 fresh.commit()
                         return
                 state['analyzed_chapters'] = state.get('analyzed_chapters',0)+1
@@ -192,6 +236,9 @@ def _step(run_id):
                 run.stage=('reference_estimate' if image_provider=='runpod' else 'reference_queue') if not settings['simulate'] and image_provider in ('comfyui','runpod') else 'preparing'
                 run.progress=42
                 state['characters']=[{'name':c.name,'voice':c.voice_id} for c in db.scalars(select(Character).where(Character.novel_id==run.novel_id).order_by(Character.id))]
+                voices=[character['voice'] for character in state['characters']]
+                if len(voices)!=len(set(voices)) or 'en-us' in voices:
+                    warnings.append('The available voice pool is shared by multiple roles; review voice assignments if distinct voices are important.')
         elif run.stage == 'reference_estimate':
             quotes=[]
             for character in db.scalars(select(Character).where(Character.novel_id==run.novel_id).order_by(Character.id)):
@@ -202,14 +249,23 @@ def _step(run_id):
                 quotes.append({'character_id':character.id,**quote})
             state['reference_quotes']=quotes
             reference_total=sum(q['estimate_micros'] for q in quotes)
+            preferences=provider_selections(db)
+            try: video_settings=configured_local_video(preferences['video'],preferences['local_config']) if settings['mode']!='economy' else None
+            except ValueError: video_settings=None
+            baseline=[]
+            for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)):
+                quote=estimate_for_chapter(db,chapter,preferences)[2]
+                baseline.append({'chapter_id':chapter.id,'novel_id':chapter.novel_id,'plan':chapter.plan,'plan_revision':chapter.plan_revision,'source_hash':hashlib.sha256(chapter.text.encode()).hexdigest(),'estimate_token':quote['estimate_token'],'estimate_micros':quote['estimated_paid_total_micros']})
+            existing_refs=list(db.scalars(select(CharacterReferenceItem).join(Character,Character.id==CharacterReferenceItem.character_id).where(Character.novel_id==run.novel_id).order_by(CharacterReferenceItem.id)))
+            state['group_preflight']={'baseline':baseline,'reference_baseline':[reference_record(item) for item in existing_refs],'fingerprint':grouping_fingerprint(db,run.novel_id,preferences,video_settings),'base_episode_micros':sum(item['estimate_micros'] for item in baseline)}
             state['reference_estimated_micros']=reference_total
             if not quotes:
                 run.stage='preparing'
-            elif reference_total+state.get('planning_spent_micros',0)>settings.get('max_cost_micros',0):
+            elif reference_total+state.get('planning_spent_micros',0)+state['group_preflight']['base_episode_micros']>settings.get('max_cost_micros',0):
                 run.status='blocked';run.stage='reference_budget'
                 run.error='Character references exceed the remaining production limit.'
             else:
-                binding={'run_id':run.id,'source_hash':run.source_hash,'quotes':quotes,'max_cost_micros':settings['max_cost_micros']}
+                binding={'run_id':run.id,'source_hash':run.source_hash,'quotes':quotes,'preflight':state['group_preflight'],'max_cost_micros':settings['max_cost_micros'],'settings':settings}
                 state['estimate_token']=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
                 run.stage='reference_authorization';run.status='awaiting_authorization'
         elif run.stage == 'reference_queue':
@@ -255,11 +311,15 @@ def _step(run_id):
                 first=next((c.number for c in chapters if any(character.name.casefold() in [n.casefold() for n in scene.characters] or any(seg.speaker.casefold()==character.name.casefold() for seg in scene.segments) for scene in Plan.model_validate_json(c.plan).scenes)),None)
                 if first is None: continue
                 item.autopilot_authorized=1;item.start_chapter=first;item.label='Autopilot selected; not manually reviewed';item.revision+=1
+                state.setdefault('group_reference_revisions',{})[str(item.id)]=item.revision
             run.stage='preparing';run.progress=45
         elif run.stage == 'preparing':
             done = state.setdefault('prepared_chapters', [])
             chapter = next((c for c in db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)) if c.id not in done), None)
             if chapter:
+                baseline=next((entry for entry in state.get('group_preflight',{}).get('baseline',[]) if entry['chapter_id']==chapter.id),None)
+                if baseline and (chapter.plan_revision!=baseline['plan_revision'] or chapter.plan!=baseline['plan'] or hashlib.sha256(chapter.text.encode()).hexdigest()!=baseline['source_hash']):
+                    state['group_invalid_reason']='A chapter changed after the grouped estimate.'
                 plan = Plan.model_validate_json(chapter.plan)
                 novel = db.get(Novel, run.novel_id)
                 if not novel.music_path and plan.music_source in ('novel','placeholder'):
@@ -316,6 +376,7 @@ def _step(run_id):
                     warning='Some speaker attributions need review in Episode Studio.'
                     if warning not in warnings: warnings.append(warning)
                 persist_plan_revision(db,chapter,plan,chapter.plan_revision)
+                state.setdefault('group_prepared_plans',{})[str(chapter.id)]=hashlib.sha256(plan.model_dump_json().encode()).hexdigest()
                 done.append(chapter.id)
                 run.progress=42+int(8*len(done)/len(state['chapter_ids']))
             else:
@@ -326,7 +387,10 @@ def _step(run_id):
             video_settings=None
             if not settings['simulate'] and settings['mode']!='economy':
                 prefs=provider_selections(db)
-                video_settings=configured_local_video(prefs['video'],prefs['local_config'])
+                try: video_settings=configured_local_video(prefs['video'],prefs['local_config'])
+                except ValueError: video_settings=None
+                if not video_settings:
+                    warnings.append('Animation provider is unavailable or incorrectly configured; scenes will use moving illustrations.')
             for chapter in chapters:
                 plan=Plan.model_validate_json(chapter.plan)
                 if settings['simulate']:
@@ -344,29 +408,33 @@ def _step(run_id):
                     # Fixed clip providers require headroom to round up to 6/10 seconds.
                     desired=max(10.0,math.ceil(sum(scene_seconds(scene) for scene in plan.scenes)/6)*10.0)
                     seconds=min(remaining_seconds,desired)
-                    if seconds<=0: continue
+                    if seconds<=0:
+                        warnings.append(f'Chapter {chapter.number}: animation limit exhausted; using moving illustrations.')
+                        continue
                     is_paid=video_settings.provider in ('runpod_hailuo','runway_kling')
                     request=AnimationEstimateRequest(mode=settings['mode'],max_seconds=seconds,max_cost_micros=remaining_budget if is_paid else 0,expected_plan_revision=chapter.plan_revision)
                     allocation=animation_estimate(chapter.id,request)
-                    if not allocation['allocations']: continue
+                    if not allocation['allocations']:
+                        warnings.append(f'Chapter {chapter.number}: no animation clips fit the available limit; using moving illustrations.')
+                        continue
                     quote['animation_request']={'max_animated_seconds':seconds,'max_animation_cost_micros':request.max_cost_micros,'animation_estimate_token':allocation['estimate_token']}
                     quote['animation_planning']=allocation
+                    if allocation.get('skipped_scene_ids') or any(item.get('partial') for item in allocation['allocations']):
+                        warnings.append(f'Chapter {chapter.number}: animation allocation is partial; some scenes may use still-image fallback.')
                     if is_paid:
                         include_paid_video_estimate(quote,allocation)
                         remaining_budget-=allocation['estimated_cost_micros']
                     remaining_seconds-=allocation['estimated_seconds']
             state['estimates']=estimates
             novel=db.get(Novel,run.novel_id)
-            state['youtube_metadata']={'suggested_title':novel.title,'suggested_description':f'An audiobook presentation of {novel.title}.', 'tags':[novel.title,'audiobook'], 'chapter_timestamps':None}
+            excerpt=opening_excerpt(chapters[0].text) if chapters else ''
+            description=f'An audiobook presentation of {novel.title}.'+(f'\n\nOpening: {excerpt}' if excerpt else '')
+            state['youtube_metadata']={'suggested_title':novel.title,'suggested_description':description, 'tags':list(dict.fromkeys([novel.title,'audiobook',*[character['name'] for character in state.get('characters',[])[:6]]])), 'chapter_timestamps':None}
             if settings['simulate']:
-                warnings.append('Simulation only: no speech, artwork, animation, sound, or video was generated.')
-                run.stage='simulated_completion'; run.status='simulated'; run.progress=100
+                run.stage='simulating_assets';run.progress=65
             elif any(e.get('provider') == 'mock' for e in estimates):
                 run.stage='configuration';run.status='blocked'
                 run.error='Mock artwork cannot produce a publishable episode. Configure a real image provider or choose simulation.'
-            elif settings['mode'] != 'economy' and (not video_settings or any(not e.get('animation_request') for e in estimates)):
-                run.stage='animation';run.status='blocked'
-                run.error='Animation is unavailable or no clip fits the configured production budget and duration. Adjust settings or use Economy.'
             else:
 
                 if (provider_selections(db)['image'] or os.environ.get('IMAGE_PROVIDER','mock')).lower() not in ('comfyui','runpod'):
@@ -380,20 +448,64 @@ def _step(run_id):
                     else:
                         binding={'run_id':run.id,'source_hash':run.source_hash,'settings':settings,'estimates':estimates}
                         state['estimate_token']=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-                        run.stage='authorization';run.status='awaiting_authorization';run.progress=55
+                        grouped=bool(state.get('reference_approved_token') and state.get('group_preflight') and not state.get('group_invalid_reason'))
+                        if grouped:
+                            approval_binding={'run_id':run.id,'source_hash':run.source_hash,'quotes':state.get('reference_quotes',[]),'preflight':state['group_preflight'],'max_cost_micros':settings['max_cost_micros'],'settings':settings}
+                            grouped=hashlib.sha256(json.dumps(approval_binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()==state['reference_approved_token']
+                            preferences=provider_selections(db)
+                            grouped=grouped and grouping_fingerprint(db,run.novel_id,preferences,video_settings)==state['group_preflight']['fingerprint']
+                            for chapter in chapters:
+                                baseline=next((entry for entry in state['group_preflight']['baseline'] if entry['chapter_id']==chapter.id),None)
+                                if not baseline or hashlib.sha256(chapter.text.encode()).hexdigest()!=baseline['source_hash'] or hashlib.sha256(chapter.plan.encode()).hexdigest()!=state.get('group_prepared_plans',{}).get(str(chapter.id)):
+                                    grouped=False;break
+                                shadow=SimpleNamespace(id=chapter.id,novel_id=chapter.novel_id,plan=baseline['plan'],plan_revision=baseline['plan_revision'])
+                                if estimate_for_chapter(db,shadow,preferences)[2]['estimate_token']!=baseline['estimate_token']:
+                                    grouped=False;break
+                            permitted_refs={item['id'] for item in state['group_preflight'].get('reference_baseline',[])}
+                            for item in state['group_preflight'].get('reference_baseline',[]):
+                                ref=db.get(CharacterReferenceItem,item['id'])
+                                if not ref or reference_record(ref)!=item: grouped=False;break
+                            for ref_id,revision in state.get('group_reference_revisions',{}).items():
+                                ref=db.get(CharacterReferenceItem,int(ref_id))
+                                if not ref or ref.revision!=revision: grouped=False;break
+                                permitted_refs.add(ref.id)
+                            for chapter in chapters:
+                                if any(scene.reference_item_id is not None and scene.reference_item_id not in permitted_refs for scene in Plan.model_validate_json(chapter.plan).scenes):
+                                    grouped=False;break
+                        if grouped:
+                            state['approved_estimate_token']=state['estimate_token']
+                            run.stage='queueing';run.status='queued';run.progress=55
+                        else:
+                            if state.get('reference_approved_token'):
+                                warnings.append('Production inputs changed after the grouped estimate; review the updated estimate before continuing.')
+                            run.stage='authorization';run.status='awaiting_authorization';run.progress=55
                         run.error=None
                 else:
                     run.stage='queueing';run.progress=55
+        elif run.stage == 'simulating_assets':
+            chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)))
+            plans=[Plan.model_validate_json(chapter.plan) for chapter in chapters]
+            estimates=state.get('estimates',[])
+            state['simulation']={'planned_chapters':len(chapters),'planned_characters':len(state.get('characters',[])),
+                'planned_reference_candidates':len(state.get('characters',[])),
+                'planned_scenes':sum(len(plan.scenes) for plan in plans),
+                'planned_speech_segments':sum(len(scene.segments) for plan in plans for scene in plan.scenes),
+                'planned_sound_cues':sum(len(scene.sound_cues) for plan in plans for scene in plan.scenes),
+                'planned_animation_seconds':sum(estimate.get('animation_planning',{}).get('estimated_seconds',0) for estimate in estimates),
+                'estimated_runtime_seconds':sum(estimate.get('estimated_runtime_seconds',0) for estimate in estimates)}
+            warnings.append('Simulation only: counts describe plans; no speech, artwork, animation, sound, video, or playable output was generated.')
+            run.stage='simulated_completion';run.status='simulated';run.progress=100
         elif run.stage == 'queueing':
             ids=[]; preferences=provider_selections(db)
             for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==run.novel_id).order_by(Chapter.number)):
                 episode_estimate=next(e for e in state['estimates'] if e['chapter_id']==chapter.id)
                 animation=episode_estimate.get('animation_request',{})
+                episode_mode=settings['mode'] if animation else 'economy'
                 paid=bool(episode_estimate.get('paid_required'))
                 if paid and (not state.get('approved_estimate_token') or state['approved_estimate_token']!=state.get('estimate_token')):
                     raise HTTPException(403,'The production estimate has not been approved.')
                 amount=episode_estimate.get('estimated_paid_total_micros',0)
-                job=prepare_job(db,chapter,JobCreate(animation_mode=settings['mode'],expected_plan_revision=chapter.plan_revision,resolution=settings['resolution'],render_quality='balanced',embed_subtitles=True,normalize_audio=True,aspect_ratio='16:9',paid_confirmed=paid,approved_estimate_token=episode_estimate.get('estimate_token') if paid else None,max_cost=Decimal(amount)/Decimal(1000000) if paid else Decimal(0),**animation),preferences)
+                job=prepare_job(db,chapter,JobCreate(animation_mode=episode_mode,expected_plan_revision=chapter.plan_revision,resolution=settings['resolution'],render_quality='balanced',embed_subtitles=True,normalize_audio=True,aspect_ratio='16:9',paid_confirmed=paid,approved_estimate_token=episode_estimate.get('estimate_token') if paid else None,max_cost=Decimal(amount)/Decimal(1000000) if paid else Decimal(0),**animation),preferences)
                 db.flush();ids.append(job.id)
             state['job_ids']=ids;run.stage='producing';run.progress=60;run.status='waiting'
         elif run.stage == 'producing':
@@ -412,10 +524,13 @@ def _step(run_id):
                 from .assembly import assemble
                 # The renderer uses a separate session for cancellation checks.
                 manifest=assemble(run.id,chapters,[jobs_by_chapter[c.id] for c in chapters],source_hash=run.source_hash,settings=settings)
-                state['output_files']=['video','subtitles','thumbnail','manifest']
+                state['output_files']=['video','subtitles','thumbnail','manifest','metadata']
                 state['youtube_metadata']['chapter_timestamps']=[{'title':c['title'],'start_seconds':c['start_seconds']} for c in manifest['chapters']]
+                (ROOT/'autopilot'/str(run.id)/'metadata.json').write_text(json.dumps(state['youtube_metadata'],ensure_ascii=False,indent=2),encoding='utf-8')
                 state['duration_seconds']=manifest['duration_seconds']
                 state['animation_coverage']=manifest['animation']
+                if any(item['reason']!='economy' for item in manifest['animation']['fallback_scenes']):
+                    warnings.append('Some animated scenes used still-image fallback; review the manifest and provider attempts.')
                 if settings['mode']=='full' and (manifest['animation']['coverage_percent'] is None or manifest['animation']['coverage_percent']<99.9):
                     warnings.append('Full animation was not achieved or coverage could not be measured; inspect the production manifest for still-image fallbacks.')
             else:
@@ -423,7 +538,10 @@ def _step(run_id):
                 outputs=[]
                 for chapter in chapters:
                     manifest=assemble(run.id,[chapter],[jobs_by_chapter[chapter.id]],chapter.id,source_hash=run.source_hash,settings=settings)
-                    outputs.append({'chapter_id':chapter.id,'title':chapter.title,'job_id':jobs_by_chapter[chapter.id].id,'duration_seconds':manifest['duration_seconds'],'animation_coverage':manifest['animation']})
+                    outputs.append({'chapter_id':chapter.id,'title':chapter.title,'job_id':jobs_by_chapter[chapter.id].id,'duration_seconds':manifest['duration_seconds'],'animation_coverage':manifest['animation'],'suggested_title':f'{db.get(Novel,run.novel_id).title} — {chapter.title}','suggested_description':opening_excerpt(chapter.text)})
+                    (ROOT/'autopilot'/str(run.id)/'chapters'/str(chapter.id)/'metadata.json').write_text(json.dumps(outputs[-1],ensure_ascii=False,indent=2),encoding='utf-8')
+                    if any(item['reason']!='economy' for item in manifest['animation']['fallback_scenes']):
+                        warnings.append(f'Chapter {chapter.number}: some animated scenes used still-image fallback; review the manifest and provider attempts.')
                 state['series_outputs']=outputs
             run.status='completed_with_warnings';run.stage='completed';run.progress=100
             warnings.append('Suggested YouTube metadata is basic and should be reviewed before publishing.')

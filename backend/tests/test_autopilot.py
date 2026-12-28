@@ -1,3 +1,4 @@
+import pytest
 import json
 from backend.services.autopilot.production import split_source, claim, step, recover
 from backend.database.db import Session
@@ -267,16 +268,18 @@ def test_reference_jobs_yield_and_do_not_claim_manual_approval(client,monkeypatc
     client.post(f"/api/autopilot/runs/{run['id']}/cancel")
 
 
-def test_paid_references_need_group_approval_and_count_toward_budget(client,monkeypatch):
+@pytest.mark.parametrize('change_voice',[False,True])
+def test_paid_references_need_group_approval_and_count_toward_budget(client,monkeypatch,change_voice):
     import backend.api.main as api
     from backend.models import Character, CharacterReferenceItem, ImageAsset, PaidReferenceAttempt, ReferenceGenerationJob
     from backend.services.autopilot.production import wake_waiting
-    run=client.post('/api/autopilot/runs',data={'title':'Paid reference','text':'Mira said, "Go."','max_cost':'1'}).json()
+    run=client.post('/api/autopilot/runs',data={'title':'Paid reference','text':'Chapter 1\nMira said, "Go."\nChapter 2\nMira said, "Return."','max_cost':'1'}).json()
     for _ in range(3): step(claim())
     with Session() as db:
         row=db.get(AutopilotRun,run['id']);settings=json.loads(row.settings_json);settings['simulate']=False;row.settings_json=json.dumps(settings);row.stage='reference_estimate';row.status='queued';db.commit()
     monkeypatch.setattr(api,'provider_selections',lambda db:{'director':'mock','voice':None,'image':'runpod','video':None,'local_config':{}})
     monkeypatch.setattr(api,'reference_inputs',lambda db,cid,*args:(db.get(Character,cid),object(),'prompt'))
+    monkeypatch.setattr(api,'estimate_for_chapter',lambda *args:(None,None,{'provider':'runpod','paid_required':True,'estimate_token':'f'*64,'estimated_paid_total_micros':300000}))
     monkeypatch.setattr(api,'reference_quote',lambda db,cid,settings,prompt:{'estimate_token':'e'*64,'estimate_micros':200000,'monthly_limit_micros':5000000,'monthly_reserved_micros':0})
     calls=[]
     def fake_reference(character_id,approval,token,*args):
@@ -291,11 +294,29 @@ def test_paid_references_need_group_approval_and_count_toward_budget(client,monk
     step(claim())
     result=client.get(f"/api/autopilot/runs/{run['id']}").json()
     assert result['stage']=='reference_authorization' and not calls
+    assert result['state']['group_preflight']=={'base_episode_micros':600000}
     assert client.post(f"/api/autopilot/runs/{run['id']}/approve",json={'estimate_token':result['state']['estimate_token'],'confirmed':True}).status_code==200
     step(claim());assert calls
     wake_waiting();step(claim())
     result=client.get(f"/api/autopilot/runs/{run['id']}").json()
     assert result['state']['reference_spent_micros']==200000
+    if change_voice:
+        with Session() as db:
+            character=db.scalar(select(Character).where(Character.novel_id==run['novel_id']))
+            character.voice_id='changed-voice';db.commit()
+    for _ in range(6):
+        with Session() as db:
+            row=db.get(AutopilotRun,run['id'])
+            if row.stage=='queueing' or row.status in ('failed','awaiting_authorization'): break
+        step(claim())
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    if change_voice:
+        assert result['stage']=='authorization' and result['status']=='awaiting_authorization',result
+        assert any('inputs changed' in warning for warning in result['state']['warnings'])
+    else:
+        assert result['stage']=='queueing' and result['status']=='queued',result
+        assert result['state']['estimated_total_micros']+result['state']['reference_spent_micros']<=result['settings']['max_cost_micros']
+        assert result['state']['approved_estimate_token']==result['state']['estimate_token']
     client.post(f"/api/autopilot/runs/{run['id']}/cancel")
 
 
@@ -347,3 +368,66 @@ def test_sound_anchor_uses_measured_segment_start():
     second=Segment(kind='narration',speaker='Narrator',text='Then the rain arrived.')
     cue=SoundCue(asset_id=1,anchor_segment_id=second.id,offset=.2)
     assert sound_cue_offset(cue,[first,second],[(0,2,'before'),(2.8,5,'rain')])==3.0
+
+
+def test_episode_retry_reuses_job_and_blocks_unknown_paid_submissions(client):
+    from backend.models import Job, ProviderAttempt
+    run=client.post('/api/autopilot/runs',data={'title':'Retry','text':'A short story.'}).json()
+    step(claim())
+    with Session() as db:
+        row=db.get(AutopilotRun,run['id']);chapter=db.scalar(select(Chapter).where(Chapter.novel_id==row.novel_id))
+        job=Job(chapter_id=chapter.id,status='failed',stage='failed',progress=40,max_cost_micros=500000,reserved_micros=100000)
+        db.add(job);db.flush()
+        attempt=ProviderAttempt(job_id=job.id,provider='runpod',category='video',item_key='scene',request_hash='a'*64,estimate_micros=100000,reserved_micros=100000,status='uncertain')
+        db.add(attempt);row.stage='producing';row.status='failed';row.state_json=json.dumps({'job_ids':[job.id]});db.commit();job_id=job.id;attempt_id=attempt.id
+    path=f"/api/autopilot/runs/{run['id']}/retry"
+    assert client.post(path).status_code==409
+    with Session() as db:
+        assert db.get(Job,job_id).status=='failed'
+        db.get(ProviderAttempt,attempt_id).remote_id='remote-job';db.commit()
+    result=client.post(path)
+    assert result.status_code==200 and result.json()['status']=='waiting'
+    with Session() as db:
+        job=db.get(Job,job_id)
+        assert job.status=='queued' and job.max_cost_micros==500000 and job.reserved_micros==100000
+        job.status='cancelled';db.get(AutopilotRun,run['id']).status='cancelled';db.commit()
+
+
+def test_unavailable_animation_falls_back_without_claiming_full_coverage(client,monkeypatch):
+    import backend.api.main as api
+    from backend.providers.director import OfflineDirector
+    monkeypatch.setattr(api,'configured_local_video',lambda *args:None)
+    monkeypatch.setattr(api,'estimate_for_chapter',lambda *args:(None,None,{'provider':'comfyui','paid_required':False,'estimated_paid_total_micros':0,'estimate_token':'a'*64}))
+    def analyze_offline(chapter_id,**kwargs):
+        with Session() as db:
+            chapter=db.get(Chapter,chapter_id)
+            api.persist_plan_revision(db,chapter,OfflineDirector().analyze(chapter.id,chapter.text,'fantasy',[]),chapter.plan_revision)
+    monkeypatch.setattr(api,'analyze_chapter',analyze_offline)
+    run=client.post('/api/autopilot/runs',data={'title':'Fallback','text':'A quiet forest.','simulate':'false','mode':'full'}).json()
+    for _ in range(10):
+        with Session() as db:
+            current=db.get(AutopilotRun,run['id'])
+            if current.stage=='queueing':break
+        step(claim())
+    result=client.get(f"/api/autopilot/runs/{run['id']}").json()
+    assert result['stage']=='queueing'
+    assert any('moving illustrations' in warning for warning in result['state']['warnings'])
+    assert not result['state']['estimates'][0].get('animation_request')
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")
+
+
+def test_grouped_preflight_revalidates_existing_episode_quote_offline(client,monkeypatch):
+    from types import SimpleNamespace
+    import backend.api.main as api
+    from backend.providers.image import ImageSettings
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    monkeypatch.setattr(api,'configured_image_settings',lambda *args:ImageSettings(provider='runpod',runpod_endpoint_id='example',checkpoint='fixture',price_micros=100000))
+    run=client.post('/api/autopilot/runs',data={'title':'Quote snapshot','text':'Mira said, "Go."'}).json()
+    step(claim());step(claim())
+    with Session() as db:
+        chapter=db.scalar(select(Chapter).where(Chapter.novel_id==run['novel_id']))
+        preferences={'voice':'system','image':'runpod','local_config':{}}
+        original=api.estimate_for_chapter(db,chapter,preferences)[2]
+        shadow=SimpleNamespace(id=chapter.id,novel_id=chapter.novel_id,plan=chapter.plan,plan_revision=chapter.plan_revision)
+        assert api.estimate_for_chapter(db,shadow,preferences)[2]['estimate_token']==original['estimate_token']
+    client.post(f"/api/autopilot/runs/{run['id']}/cancel")

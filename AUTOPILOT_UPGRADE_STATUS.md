@@ -1,33 +1,34 @@
 # Autopilot upgrade status
 
-Autopilot is under development. The runtime paths below have offline tests; **no live provider requests, AI inference, actual media rendering, or playback were performed** during this upgrade. A simulated run creates editable plans and never claims to produce video.
+Autopilot is implemented as a persistent backend workflow using the existing Director, character, provider, budgeting, episode-worker and media services. **Provider interoperability, generated media quality and playback remain unverified:** no live AI requests or actual rendering were performed during development.
 
-## Implemented
+## Workflow
 
-- Persistent production runs, source import and lossless splitting of extracted text, editable Director plans, character/voice assignment, and worker checkpoints. The coordinator yields while episode or reference child jobs execute and can recover after restart.
-- Budget-bound paid Director planning approval, grouped character-reference approval, and a subsequent production approval using existing per-episode estimates, RunPod Hailuo allocations, job snapshots, reservations, and uncertain-submission protections. Planning and reference reservations are deducted from the configured production limit. Actual invoices can exceed estimates.
-- Automatic character-reference generation through existing ComfyUI or RunPod jobs. A separately recorded Autopilot selection is **not** manual approval. Existing chapter-valid references are reused. Only one reference per scene is conditioned.
-- Scene artwork planning, basic camera and motion prompts, sound-library reuse and local rain/wind effects, optional cue anchors resolved against measured speech timing, silence when no authorized music is present, and automatic episode-job creation.
-- Existing rendering jobs, single-video or per-chapter export packaging, timestamp-adjusted SRT, thumbnail extraction, basic title/description/tags, chapter timestamps, and a provenance manifest. New episode timelines record measured animation coverage and still-image fallbacks.
-- Autopilot creation, approvals, progress, cancellation, and output links in the frontend. Migrations `0084` and `0085` add run records and distinguish automatic reference selection from manual approval without resetting the database.
+Create a run from pasted text or TXT, EPUB or PDF; choose a style, mode, output and estimated spending limit. Autopilot imports ordered sections, creates editable source-preserving plans and a cast, prepares references and sound cues, plans animation, and queues episode jobs. A simulated run reports planned counts and produces no media. After completed real jobs, the packaging stage prepares a combined video or chapter series with SRT, thumbnails, basic story-derived metadata, measured chapter timestamps and a provenance/coverage manifest.
 
-## Remaining implementation
+Paid Director analysis may require a bounded planning approval. For RunPod reference generation, one grouped approval covers the reference estimate, episode speech and image estimate, and animation within the remaining production limit. Configured request reservations and the total approved scope are enforced through the existing attempt ledgers. If plans, voices, providers, reference records or rates change, Autopilot requests renewed approval. Estimates are not guaranteed external invoice ceilings; infrastructure and provider charges can differ.
 
-- Paid Director, grouped paid reference generation and episode production currently require up to three scope approvals; they are not yet a single consolidated authorization. The stages preserve the overall limit and never approve individual assets automatically without the relevant scope approval.
-- Director context can include source-validated, explicitly unreviewed suggestions from earlier chapters; first-appearance artwork prompts can use source-supported appearance suggestions available by that chapter. Suggestions are not promoted into reviewed facts. A reference can still be generic or inaccurate, so manual correction remains important.
-- Sound matching and placement remain approximate even when anchored to measured speech; unsupported effects are skipped, and YouTube metadata is basic. Full animation can fall back to still images, and actual coverage must be checked in the output manifest.
-- A failed child job requires review in Episode Studio; per-asset automatic recovery and comprehensive retry controls are incomplete. Paid failures with uncertain outcomes are not automatically resubmitted.
-- Production-stage progress and quality are not fully represented at the requested per-scene/per-asset granularity. Preserve and improve the existing manual editing workflow.
+Automatic reference selections are recorded separately from manual approval. One reference can condition a scene where supported. Unreviewed, source-validated continuity suggestions are limited to earlier chapters and marked as unreviewed; reference appearance suggestions are limited to the character's first known chapter. The user may edit plans, characters and continuity through the existing studios.
 
-## Acceptance summary
+Animation that is unavailable, unaffordable or fails can fall back to moving still artwork. The manifest and warnings report fallback and measured coverage; an uncertain paid submission is not repeated. Sound cues can be anchored to measured speech starts; unsupported effects are skipped. An authorized soundtrack is used if present, otherwise the output is silent behind the narration and effects.
 
-AC-01/02/03/04/05/06/07/08/09/10/11 are implemented in part and require the limitations above to be resolved or verified. AC-12 is partial: the frontend build and focused offline checks pass, but live provider interoperability and playable outputs are not verified. Do not treat simulation or mocked responses as proof of a working real video.
+## Acceptance and limitations
 
-## Next development steps
+- AC-01/02: simulated entry, import and source-preserving chapter planning are offline checked; document extraction preserves extracted text, not original formatting.
+- AC-03/04: cast/voice assignment and automatic reference selection are implemented; real voice quality and visual identity consistency need live review.
+- AC-05/06/07: scene imagery, sound cues, animation allocation and fallback are connected to runtime services; visual quality, sound placement, RunPod interoperability and actual charges remain unverified.
+- AC-08/09: checkpointing, worker yielding, cancellation, bounded scope approval, retry and uncertain-request safeguards have focused offline checks. A paid request without a recoverable remote ID requires review.
+- AC-10: packaging and subtitle timestamp calculation have synthetic offline checks; the resulting MP4, thumbnail and subtitle playback must be tested with real rendered media.
+- AC-11/12: existing manual studios remain available; migrations 0084 and 0085 passed on an isolated empty database and the frontend production build passed. Existing user data has not been migrated or modified during this assignment.
 
-1. Consolidate paid reference and episode authorization while preserving budget binding, provider snapshots, and unknown-submission recovery.
-2. Improve character identity resolution and appearance consistency beyond the bounded, source-validated earlier-chapter suggestions currently used.
-3. Improve asset-level recovery, sound cue timing, animation fallback reporting, and production progress.
-4. Perform the separately authorized 60–90 second live acceptance test: provider connectivity and charges, voice/visual consistency, RunPod continuity, sound and subtitle timing, final MP4 playback, thumbnail and metadata.
+Metadata is deliberately basic and should be reviewed before publishing. Speaker attribution, appearance descriptions, sound matching and animation quality are best efforts, not guarantees. Per-asset editing and regeneration remain available in Episode Studio. The progress display uses actual reference/job state rather than invented per-asset percentages.
 
-The running app has not been restarted or migrated as part of this work. Back up existing data and use the normal migration/startup procedure before trying the new interface.
+## Offline verification
+
+The focused Autopilot, continuity, paid Director, reference conditioning, animation planning and paid-video suites passed: **64 tests**. The frontend production build passed. The Autopilot and reference migrations were applied to a temporary empty database. No paid requests, local inference, or actual media rendering were performed.
+
+## Deferred live acceptance
+
+After explicit authorization, configure providers and limits, then run an original 60–90 second story with two characters. Verify source fidelity, dialogue attribution, voices, image consistency, reference conditioning, RunPod animation and continuity, sound and subtitle synchronization, MP4 playback, thumbnail and metadata. Compare actual provider charges with the estimates. Test a longer multi-chapter export only after the short run succeeds.
+
+The running app was not restarted or migrated during development. Back up existing data, run the normal migrations and restart the backend and worker before using the upgrade.

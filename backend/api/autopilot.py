@@ -2,18 +2,20 @@
 import hashlib
 import json
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Literal
 from decimal import Decimal
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from ..database.db import ROOT
-from sqlalchemy import select
+from sqlalchemy import select, text
 from ..database.db import Session
-from ..models import AutopilotRun, Novel
+from ..models import AutopilotRun, Novel, Chapter, Job, ProviderAttempt, RemoteImageRequest
 from ..services.autopilot.production import public
 from ..services.imports import parse_epub_preview, parse_pdf_preview
 from ..services.costing.budget import dollars_to_micros
+from ..jobs.state import matches_plan
 
 router = APIRouter(prefix='/api/autopilot', tags=['Autopilot'])
 
@@ -79,11 +81,35 @@ def cancel_run(run_id: int):
 @router.post('/runs/{run_id}/retry')
 def retry_run(run_id: int):
     with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
         run=db.get(AutopilotRun,run_id)
         if not run: raise HTTPException(404,'Production run not found.')
         if run.status!='failed': raise HTTPException(409,'Only failed runs can be retried.')
-        if run.stage=='producing': raise HTTPException(409,'Review and retry failed episode jobs in Episode Studio; paid submissions are not repeated automatically.')
-        run.status='queued';run.error=None;run.cancel_requested=0;db.commit();return public(run,db)
+        if run.stage=='producing':
+            state=json.loads(run.state_json or '{}');ids=state.get('job_ids',[])
+            jobs=list(db.scalars(select(Job).where(Job.id.in_(ids))))
+            if not ids or len(jobs)!=len(ids): raise HTTPException(409,'An episode job is missing; review the production before retrying.')
+            retryable=[job for job in jobs if job.status in ('failed','cancelled')]
+            if any(job.status not in ('failed','cancelled','completed','queued','running') for job in jobs):
+                raise HTTPException(409,'An episode is not available for retry; review it in Episode Studio.')
+            now=datetime.now(timezone.utc).replace(tzinfo=None)
+            for job in retryable:
+                if job.approval_expires_at and job.approval_expires_at<=now:
+                    raise HTTPException(409,'An episode approval expired; create a newly approved production.')
+                if db.scalar(select(Job.id).where(Job.chapter_id==job.chapter_id,Job.id!=job.id,Job.status.in_(['queued','running']))):
+                    raise HTTPException(409,'Another episode job is active for this chapter.')
+                unknown=db.scalar(select(ProviderAttempt.id).where(ProviderAttempt.job_id==job.id,ProviderAttempt.remote_id.is_(None)).limit(1))
+                unknown_image=db.scalar(select(RemoteImageRequest.id).where(RemoteImageRequest.job_id==job.id,RemoteImageRequest.remote_id.is_(None)).limit(1))
+                if unknown or unknown_image:
+                    raise HTTPException(409,'A paid submission has no recoverable remote ID. Review the attempt and provider history before retrying.')
+            for job in retryable:
+                job.status='queued';job.stage='queued';job.progress=0;job.error=None;job.cancel_requested=0
+                chapter=db.get(Chapter,job.chapter_id)
+                if chapter and matches_plan(job,chapter): chapter.status='queued'
+            run.status='waiting' if retryable or any(job.status in ('queued','running') for job in jobs) else 'queued'
+        else:
+            run.status='queued'
+        run.error=None;run.cancel_requested=0;db.commit();return public(run,db)
 
 
 class ProductionApproval(BaseModel):
@@ -119,7 +145,7 @@ def approve_run(run_id: int, approval: ProductionApproval):
 
 @router.get('/runs/{run_id}/files/{kind}')
 def production_file(run_id: int, kind: str):
-    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json')}
+    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json'),'metadata':('metadata.json','application/json')}
     if kind not in names: raise HTTPException(404,'Unknown production output.')
     with Session() as db:
         run=db.get(AutopilotRun,run_id)
@@ -133,7 +159,7 @@ def production_file(run_id: int, kind: str):
 
 @router.get('/runs/{run_id}/chapters/{chapter_id}/files/{kind}')
 def series_file(run_id: int, chapter_id: int, kind: str):
-    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json')}
+    names={'video':('video.mp4','video/mp4'),'subtitles':('subtitles.srt','application/x-subrip'),'thumbnail':('thumbnail.jpg','image/jpeg'),'manifest':('manifest.json','application/json'),'metadata':('metadata.json','application/json')}
     if kind not in names: raise HTTPException(404,'Unknown production output.')
     with Session() as db:
         run=db.get(AutopilotRun,run_id)

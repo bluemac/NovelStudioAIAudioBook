@@ -584,6 +584,7 @@ def produce_with_inputs(job_id, input_dir):
         animation_paths = []
         animation_status = 'economy'
         animation_partial = False
+        animation_failure_reason = None
         covered = 0.0
         paid_animation = bool(video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'))
         if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
@@ -669,14 +670,17 @@ def produce_with_inputs(job_id, input_dir):
                 animation_partial = paid_video and d > covered
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
-                if paid_video: raise
+                # Preserve all submission markers, including paid attempts, so
+                # fallback never resubmits a possibly billable request.
                 # Preserve uncertain-submission markers so a later retry never
                 # resubmits automatically. Render the approved still instead.
                 logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
                 animation_path = None; animation_paths = []; covered = 0.0
                 animation_status = 'economy_fallback'
+                animation_failure_reason = ('The paid animation request failed or its outcome is uncertain; still artwork was used and the request was not resubmitted.' if paid_video else 'The local animation provider was unavailable or failed; still artwork was used.')
         elif animation:
             animation_status = 'economy_fallback'
+            animation_failure_reason = 'The scene effects or measured speech duration were incompatible with the animation allocation.'
         lip_status = 'not_requested' if not lip_settings else 'unsupported_scene'
         if (lip_settings and animation_path and len(animation_paths) == 1 and not animation_partial and len(scene.segments) == 1 and scene.segments[0].kind == 'dialogue'
                 and scene.segments[0].speaker != 'Narrator' and not scene.sound_cues and not scene.music_clips
@@ -804,7 +808,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'fallback_reason':animation_failure_reason, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),
