@@ -1,5 +1,12 @@
 # NovelStudio AI
 
+## Autopilot development preview
+
+Choose **Autopilot** in the workspace, enter a project title, paste story text or select a TXT, EPUB, or PDF, and choose a style and production settings. **Simulate planning only** is enabled initially: the worker creates chapters and editable plans but no video. Runs remain available after leaving the page. Use the existing studios to review results.
+
+Autopilot is incomplete: paid and RunPod production, automatic reference creation, and combined multi-chapter exports are not yet available. Real non-paid production requires configured providers and a running worker. See [AUTOPILOT_UPGRADE_STATUS.md](AUTOPILOT_UPGRADE_STATUS.md) for exact limitations and deferred live verification. Applying migration `0084` requires the normal backend migration procedure; back up existing data before updates.
+
+
 A single-user local cinematic audiobook studio with editable production plans, character and continuity tools, supported AI provider integrations, and an FFmpeg-based episode pipeline. Start with the [Mac getting-started guide](docs/V1_GETTING_STARTED.md). Provider integrations and current rendering/playback require the separately authorized checks in [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md); mock artwork is a placeholder. See [DEFERRED_ENHANCEMENTS.md](DEFERRED_ENHANCEMENTS.md) for known limits. Older audit documents and screenshots describe a historical state.
 
 ## Start with Docker

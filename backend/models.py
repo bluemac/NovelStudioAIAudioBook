@@ -412,3 +412,20 @@ class PlanRevision(Base):
     version: Mapped[int] = mapped_column(Integer)
     plan_json: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+class AutopilotRun(Base):
+    """Durable orchestration state; provider credentials never belong here."""
+    __tablename__ = 'autopilot_runs'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    novel_id: Mapped[int] = mapped_column(ForeignKey('novels.id'), index=True)
+    source_text: Mapped[str] = mapped_column(Text)
+    source_hash: Mapped[str] = mapped_column(String(64))
+    settings_json: Mapped[str] = mapped_column(Text)
+    state_json: Mapped[str] = mapped_column(Text, default='{}', server_default='{}')
+    stage: Mapped[str] = mapped_column(String(40), default='importing')
+    status: Mapped[str] = mapped_column(String(30), default='queued', index=True)
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)

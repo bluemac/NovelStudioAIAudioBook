@@ -1200,6 +1200,8 @@ def main():
         cleanup_abandoned_render_attempts(ROOT)
         logging.info('worker started; recovering interrupted jobs (single supervisor)')
         recover_interrupted_jobs()
+        from ..services.autopilot.production import claim as claim_autopilot, step as step_autopilot, recover as recover_autopilot, wake_waiting as wake_autopilot
+        recover_autopilot()
         with ThreadPoolExecutor(max_workers=concurrency,thread_name_prefix='novelstudio') as pool:
             active=set()
             while True:
@@ -1209,6 +1211,7 @@ def main():
                     except Exception as exc: logging.error('worker task failed unexpectedly: %s',type(exc).__name__)
                 active-=done
                 promote_due_jobs()
+                wake_autopilot()
                 while len(active)<concurrency:
                     owner=uuid.uuid4().hex
                     job_id=claim(owner)
@@ -1220,6 +1223,9 @@ def main():
                     transcription_id=claim_transcription()
                     if transcription_id:
                         active.add(pool.submit(execute_transcription,transcription_id));continue
+                    autopilot_id=claim_autopilot()
+                    if autopilot_id:
+                        active.add(pool.submit(step_autopilot,autopilot_id));continue
                     break
                 if active: wait(active,timeout=1,return_when=FIRST_COMPLETED)
                 else: time.sleep(1)
