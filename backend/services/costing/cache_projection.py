@@ -48,15 +48,19 @@ def cache_projection(db, chapter, plan, image_settings, preferences, voice_quote
             if settings.provider!='system':parts.extend(['provider',settings.cache_dump()])
             key=hashlib.sha256(json.dumps(parts,ensure_ascii=False).encode()).hexdigest()
             if verified_cache(cache_dir/(key+'.wav')):voice_hits.append(paid_voice[sid])
-    image_keys=set();reference_keys=set();unknown_references=0
+    image_keys=set();reference_keys=set();unknown_references=0;reference_identities={}
     for index,scene in enumerate(plan.scenes):
         if index in regenerated_images or scene.image_asset_id is not None:continue
         reference_key=None
         if scene.reference_item_id is not None:
-            try:
-                item, _, _, _, digest = reference_identity(db, chapter, scene, image_settings)
-                reference_key=f'{item.id}:{digest}'
-            except (HTTPException, OSError, ValueError):
+            if scene.reference_item_id not in reference_identities:
+                try:
+                    item, _, _, _, digest = reference_identity(db, chapter, scene, image_settings)
+                    reference_identities[scene.reference_item_id] = f'{item.id}:{digest}'
+                except (HTTPException, OSError, ValueError):
+                    reference_identities[scene.reference_item_id] = None
+            reference_key = reference_identities[scene.reference_item_id]
+            if reference_key is None:
                 unknown_references+=1
                 continue
         key=image_settings.cache_key(scene.visual_prompt,reference_key)
