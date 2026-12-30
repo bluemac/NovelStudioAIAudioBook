@@ -1,6 +1,6 @@
 # Production Studio upgrade status
 
-This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. Migration 0086 adds paid scene-candidate records. It has been tested against an isolated database; the active production database has not been migrated. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
+This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. Migrations 0086 and 0087 add paid scene-candidate records and recovery leases. It has been tested against an isolated database; the active production database has not been migrated. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
 
 ## Implemented
 
@@ -55,6 +55,8 @@ Standalone local candidate requests use the API process and are not resumed afte
 The image conditioning implementation supports at most one reference per scene where the selected provider supports it; other characters need descriptions or a supplied complete scene illustration. A primary reference does not by itself modify existing plans or completed videos. Selected affected scenes can be prepared across chapters; the batch operation saves plan revisions but users must separately start Autopilot and authorize generation. Future live acceptance should use an authorized original story, check approved costs first, and verify playback, lip sync, captions, reference consistency, asset reuse and actual provider charges.
 
 
-The standalone paid candidate feature requires migration `0086` before use. Tests have used isolated databases only. Applying this migration to the active installation and testing provider interoperability require a separate authorized live acceptance step. RunPod remote IDs are retained for manual provider review; the app does not yet retrieve an uncertain candidate from its remote ID.
+The standalone paid candidate feature requires migrations through `0087` before use. Tests have used isolated databases only. Applying this migration to the active installation and testing provider interoperability require a separate authorized live acceptance step. A recorded RunPod job ID can be polled with an explicit recovery action and a lease; it is never resubmitted. An OpenAI request with an unknown outcome still requires provider review.
 
 Paid candidate follow-up: six focused offline checks passed, including the isolated migration, paid approval, monthly reservation visibility, duplicate prevention and RunPod remote-ID retention. No live provider request was made.
+
+RunPod image candidate recovery: focused offline tests verified that a known remote ID is polled, no new submission is made, and repeat retrieval does not regenerate the image.

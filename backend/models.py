@@ -420,6 +420,8 @@ class PaidSceneCandidateAttempt(Base):
     status: Mapped[str] = mapped_column(String(30), default='intent')
     remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     asset_id: Mapped[int | None] = mapped_column(ForeignKey('image_assets.id'), nullable=True)
+    recovery_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    recovery_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 

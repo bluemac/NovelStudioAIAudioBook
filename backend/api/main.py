@@ -548,9 +548,34 @@ def get_paid_scene_candidate(token:UUID):
         if not attempt:raise HTTPException(404,'Paid candidate not found')
         return public_scene_candidate(attempt)
 
+def save_paid_scene_candidate_output(token:str,temporary:Path,recovery_owner:str|None=None):
+    from PIL import Image
+    with Session() as db:
+        current=db.get(PaidSceneCandidateAttempt,token)
+        if not current:raise RuntimeError('Candidate state is unavailable')
+        chapter=require(db,Chapter,current.chapter_id);novel_id=chapter.novel_id;scene_id=current.scene_id
+    raw=temporary.read_bytes()
+    if not raw or len(raw)>20*1024*1024:raise ValueError('Invalid candidate size')
+    with Image.open(io.BytesIO(raw)) as source:
+        if source.format!='PNG' or source.width*source.height>16777216:raise ValueError('Invalid candidate image')
+        source.load();normalized=io.BytesIO();source.convert('RGB').save(normalized,format='PNG');content=normalized.getvalue()
+    dest=ROOT/'novels'/str(novel_id)/'illustrations';dest.mkdir(parents=True,exist_ok=True)
+    if dest.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+    target=dest/(hashlib.sha256(content).hexdigest()+'.png')
+    if target.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+    with tempfile.NamedTemporaryFile(dir=dest,suffix='.tmp',delete=False) as output:temp=Path(output.name);output.write(content)
+    try:temp.replace(target)
+    finally:temp.unlink(missing_ok=True)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'));current=db.get(PaidSceneCandidateAttempt,token)
+        if not current or (recovery_owner is None and current.status not in ('intent','submitted')) or (recovery_owner is not None and (current.status!='recovering' or current.recovery_owner!=recovery_owner)):
+            raise RuntimeError('Candidate state changed')
+        asset=ImageAsset(novel_id=novel_id,name=f'Paid scene candidate {scene_id[:8]}',path=str(target.relative_to(ROOT)))
+        db.add(asset);db.flush();current.asset_id=asset.id;current.status='completed';current.recovery_owner=None;current.recovery_until=None
+        db.commit();return public_scene_candidate(current)
+
 @app.post('/api/chapters/{chapter_id}/paid-scene-candidates',status_code=202)
 def start_paid_scene_candidate(chapter_id:int,data:PaidSceneCandidateRequest,idempotency_key:UUID=Header(alias='Idempotency-Key')):
-    from PIL import Image
     from ..providers.image import image_provider, ImageSettings
     token=str(idempotency_key)
     with Session() as db:
@@ -592,23 +617,7 @@ def start_paid_scene_candidate(chapter_id:int,data:PaidSceneCandidateRequest,ide
             provider=image_provider(settings)
             if settings.provider=='runpod':provider.generate(binding['prompt'],temporary,lambda:None,on_submitted=submitted,reference=reference_path)
             else:provider.generate(binding['prompt'],temporary,lambda:None)
-        raw=temporary.read_bytes()
-        if not raw or len(raw)>20*1024*1024:raise ValueError('Invalid candidate size')
-        with Image.open(io.BytesIO(raw)) as source:
-            if source.format!='PNG' or source.width*source.height>16777216:raise ValueError('Invalid candidate image')
-            source.load();normalized=io.BytesIO();source.convert('RGB').save(normalized,format='PNG');content=normalized.getvalue()
-        dest=ROOT/'novels'/str(novel_id)/'illustrations';dest.mkdir(parents=True,exist_ok=True)
-        if dest.is_symlink():raise RuntimeError('Illustration storage is unavailable')
-        target=dest/(hashlib.sha256(content).hexdigest()+'.png')
-        if target.is_symlink():raise RuntimeError('Illustration storage is unavailable')
-        with tempfile.NamedTemporaryFile(dir=dest,suffix='.tmp',delete=False) as output:temp=Path(output.name);output.write(content)
-        try:temp.replace(target)
-        finally:temp.unlink(missing_ok=True)
-        with Session() as db:
-            current=db.get(PaidSceneCandidateAttempt,token)
-            if not current or current.status not in ('intent','submitted'):raise RuntimeError('Candidate state changed')
-            asset=ImageAsset(novel_id=novel_id,name=f'Paid scene candidate {str(data.scene_id)[:8]}',path=str(target.relative_to(ROOT)))
-            db.add(asset);db.flush();current.asset_id=asset.id;current.status='completed';db.commit();return public_scene_candidate(current)
+        return save_paid_scene_candidate_output(token,temporary)
     except Exception as exc:
         logging.warning('Paid scene candidate failed: %s',type(exc).__name__)
         with Session() as db:
@@ -617,6 +626,39 @@ def start_paid_scene_candidate(chapter_id:int,data:PaidSceneCandidateRequest,ide
         raise HTTPException(502,'Candidate request may be billable. Check its recovery record and provider history; it will not be resubmitted automatically.') from exc
     finally:
         if folder_owned:(folder/'candidate.tmp.png').unlink(missing_ok=True)
+
+@app.post('/api/paid-scene-candidates/{token}/resume')
+def resume_paid_scene_candidate(token:UUID):
+    """Retrieve a known RunPod job only; never dispatch a new submission."""
+    from ..providers.image import image_provider, ImageSettings
+    key=str(token);owner=str(uuid4());now=datetime.now(timezone.utc).replace(tzinfo=None)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'));attempt=db.get(PaidSceneCandidateAttempt,key)
+        if not attempt:raise HTTPException(404,'Paid candidate not found')
+        if attempt.status=='completed':return public_scene_candidate(attempt)
+        if attempt.provider!='runpod' or not attempt.remote_id:raise HTTPException(409,'No recoverable RunPod job ID is available; check provider history before starting another request')
+        if attempt.status not in ('submitted','uncertain','recovering'):raise HTTPException(409,'This candidate is not available for retrieval')
+        if attempt.recovery_until and attempt.recovery_until>now:raise HTTPException(409,'Candidate retrieval is already running')
+        if not paid_generation_enabled() or not os.environ.get('RUNPOD_API_KEY'):raise HTTPException(403,'Enable the configured RunPod provider before retrieving this existing job')
+        binding=json.loads(attempt.request_json);remote_id=attempt.remote_id
+        attempt.status='recovering';attempt.recovery_owner=owner;attempt.recovery_until=now+timedelta(minutes=15);attempt.reviewed_at=None;db.commit()
+    folder=ROOT/'scene-candidates'/key;temporary=None
+    try:
+        if folder.is_symlink() or not folder.is_dir():raise RuntimeError('Candidate storage is unavailable')
+        with tempfile.NamedTemporaryFile(dir=folder,prefix='recover-',suffix='.png',delete=False) as output:temporary=Path(output.name)
+        settings=ImageSettings.model_validate(binding['settings'])
+        with provider_slot('image'):
+            image_provider(settings).generate(binding['prompt'],temporary,lambda:None,remote_id=remote_id)
+        return save_paid_scene_candidate_output(key,temporary,owner)
+    except Exception as exc:
+        logging.warning('Paid candidate retrieval failed: %s',type(exc).__name__)
+        with Session() as db:
+            current=db.get(PaidSceneCandidateAttempt,key)
+            if current and current.recovery_owner==owner and current.status=='recovering':
+                current.status='uncertain';current.recovery_owner=None;current.recovery_until=None;db.commit()
+        raise HTTPException(502,'Could not retrieve the existing RunPod job. Its status and charges may remain uncertain; no new submission was made.') from exc
+    finally:
+        if temporary:temporary.unlink(missing_ok=True)
 
 class LocalSceneCandidateRequest(BaseModel):
     scene_id: UUID
@@ -2643,6 +2685,8 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
             if kind=='voice_preview' and record.confirmed_micros is not None: raise HTTPException(409,'This preview already has a provider-reported charge')
             if kind=='voice_preview' and record.recovery_until and record.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None):
                 raise HTTPException(409,'Wait until preview retrieval is inactive before reviewing its exposure')
+            if kind=='scene_candidate' and record.recovery_until and record.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None):
+                raise HTTPException(409,'Wait until candidate retrieval is inactive before reviewing its exposure')
             if record.status in ('intent','submitted') and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
                 raise HTTPException(409,'This request may still be running. Check again later before reviewing it.')
         if record.reviewed_at is None:

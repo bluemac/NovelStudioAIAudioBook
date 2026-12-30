@@ -70,3 +70,13 @@ def test_runpod_candidate_records_remote_id_before_failure(client,monkeypatch):
     assert state['status']=='uncertain' and state['remote_id']=='fixture-remote-id'
     assert client.post(path+'/paid-scene-candidates',json=body,headers=headers).json()['remote_id']=='fixture-remote-id'
     assert len(calls)==1
+    class RecoveryProvider:
+        def generate(self,prompt,output,check,*,remote_id):
+            assert remote_id=='fixture-remote-id';calls.append('poll');Image.new('RGB',(64,64),'green').save(output,format='PNG')
+    monkeypatch.setattr(image_module,'image_provider',lambda settings:RecoveryProvider())
+    resumed=client.post(f'/api/paid-scene-candidates/{token}/resume')
+    assert resumed.status_code==200,resumed.text
+    assert resumed.json()['status']=='completed' and resumed.json()['asset_id']
+    assert calls[-1]=='poll' and len(calls)==2
+    assert client.post(f'/api/paid-scene-candidates/{token}/resume').json()['status']=='completed'
+    assert len(calls)==2
