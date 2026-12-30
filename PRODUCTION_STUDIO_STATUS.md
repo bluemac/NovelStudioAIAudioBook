@@ -39,7 +39,7 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 | AC-17 | Existing history retained | Prior immutable jobs remain; new editing does not overwrite completed renders. |
 | AC-18 | Existing authorization retained; estimates conservative | Existing paid controls and uncertain-submission handling remain; no paid calls performed. |
 | AC-19 | Partial; offline verified | Review-only local Ollama and local-chat suggestions can be applied to the selected scene. Paid Director suggestions are not supported; live local inference has not been tested. |
-| AC-20 | Partial | Plan-only view is labeled; comprehensive missing-asset indicators remain. |
+| AC-20 | Implemented; offline UI build | Plan-only view identifies missing video and artwork, marks speech as planned, and offers animation planning without implying a clip exists. |
 | AC-21 | Implemented; offline verified | Select an explicit completed revision for each chapter and queue packaging through the existing Autopilot worker. Real assembly and playback remain unverified. |
 | AC-22 | Implemented; real output pending verification | Existing episode exports and revised multi-chapter Autopilot packaging are available; actual rendering was not tested. |
 | AC-23 | Partial; offline verified | Isolated regression checks pass; full regression and existing-data live acceptance remain. |
