@@ -11,40 +11,45 @@ from ..models import Character, CharacterReferenceItem, ImageAsset
 from ..providers.runpod_limits import MAX_REFERENCE_BYTES
 
 
+def reference_identity(db, chapter, scene, settings, regenerated=False):
+    """Validate a scene reference and hash its source without writing a snapshot."""
+    if settings.provider not in ('comfyui', 'runpod'):
+        raise HTTPException(400, 'The configured image provider does not support character reference conditioning')
+    if scene.image_asset_id is not None and not regenerated:
+        raise HTTPException(400, 'Choose generated artwork or an uploaded illustration for a conditioned scene')
+    row = db.execute(select(CharacterReferenceItem, Character, ImageAsset)
+        .join(Character, Character.id == CharacterReferenceItem.character_id)
+        .join(ImageAsset, ImageAsset.id == CharacterReferenceItem.image_asset_id)
+        .where(CharacterReferenceItem.id == scene.reference_item_id)).first()
+    if not row: raise HTTPException(400, 'Character reference is unavailable')
+    item, character, image = row
+    if (character.novel_id != chapter.novel_id or image.novel_id != chapter.novel_id or not (item.approved or item.autopilot_authorized)
+        or item.start_chapter is None or item.start_chapter > chapter.number
+        or (item.end_chapter is not None and item.end_chapter < chapter.number)):
+        raise HTTPException(400, 'Character reference is not authorized and available for this chapter')
+    source = (ROOT / image.path).resolve()
+    if not source.is_relative_to(ROOT) or not source.is_file(): raise HTTPException(400, 'Character reference image is unavailable')
+    if source.stat().st_size > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is too large')
+    if settings.provider == 'runpod' and source.stat().st_size > MAX_REFERENCE_BYTES:
+        raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
+    data = source.read_bytes()
+    if not data or len(data) > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is invalid or too large')
+    if settings.provider == 'runpod' and len(data) > MAX_REFERENCE_BYTES:
+        raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
+    try:
+        with Image.open(io.BytesIO(data)) as reference:
+            if reference.format != 'PNG' or reference.width * reference.height > 16_777_216: raise ValueError('Invalid image format or size')
+            reference.verify()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        raise HTTPException(400, 'Character reference image is invalid or too large') from exc
+    return item, character, image, data, hashlib.sha256(data).hexdigest()
+
+
 def snapshot_references(db, chapter, plan, settings, regenerated):
     snapshot = {}
     for index, scene in enumerate(plan.scenes):
         if scene.reference_item_id is None: continue
-        if settings.provider not in ('comfyui', 'runpod'):
-            raise HTTPException(400, 'The configured image provider does not support character reference conditioning')
-        if scene.image_asset_id is not None and index not in regenerated:
-            raise HTTPException(400, 'Choose generated artwork or an uploaded illustration for a conditioned scene')
-        row = db.execute(select(CharacterReferenceItem, Character, ImageAsset)
-            .join(Character, Character.id == CharacterReferenceItem.character_id)
-            .join(ImageAsset, ImageAsset.id == CharacterReferenceItem.image_asset_id)
-            .where(CharacterReferenceItem.id == scene.reference_item_id)).first()
-        if not row: raise HTTPException(400, 'Character reference is unavailable')
-        item, character, image = row
-        if (character.novel_id != chapter.novel_id or image.novel_id != chapter.novel_id or not (item.approved or item.autopilot_authorized)
-            or item.start_chapter is None or item.start_chapter > chapter.number
-            or (item.end_chapter is not None and item.end_chapter < chapter.number)):
-            raise HTTPException(400, 'Character reference is not authorized and available for this chapter')
-        source = (ROOT / image.path).resolve()
-        if not source.is_relative_to(ROOT) or not source.is_file(): raise HTTPException(400, 'Character reference image is unavailable')
-        if source.stat().st_size > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is too large')
-        if settings.provider == 'runpod' and source.stat().st_size > MAX_REFERENCE_BYTES:
-            raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
-        data = source.read_bytes()
-        if not data or len(data) > 25 * 1024 * 1024: raise HTTPException(400, 'Character reference image is invalid or too large')
-        if settings.provider == 'runpod' and len(data) > MAX_REFERENCE_BYTES:
-            raise HTTPException(400, 'RunPod character references must be at most 6 MiB')
-        try:
-            with Image.open(io.BytesIO(data)) as reference:
-                if reference.format != 'PNG' or reference.width * reference.height > 16_777_216: raise ValueError('Invalid image format or size')
-                reference.verify()
-        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
-            raise HTTPException(400, 'Character reference image is invalid or too large') from exc
-        digest = hashlib.sha256(data).hexdigest()
+        item, character, image, data, digest = reference_identity(db, chapter, scene, settings, index in regenerated)
         folder = ROOT / 'reference-snapshots'; folder.mkdir(parents=True, exist_ok=True)
         target = folder / (digest + '.png')
         # A content-addressed filename alone does not prove that its contents

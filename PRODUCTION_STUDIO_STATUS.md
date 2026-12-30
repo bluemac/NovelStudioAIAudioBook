@@ -75,8 +75,12 @@ Selected procedural sound variations show a zero application provider charge; lo
 
 GitHub Actions passed for `b4d1f17`, including the full backend suite, frontend tests and production build. This confirms offline checks only; the active database and live provider behavior have not been tested.
 
-Cache-aware advisory estimates recognize integrity-verified speech and unreferenced artwork while retaining the conservative authorization ceiling. Reference-bound artwork, local-service sound and external infrastructure are excluded; cache availability may change before dispatch. Anthropic and RunPod creative requests use their existing Director endpoint contracts and remain live-unverified.
+Cache-aware advisory estimates recognize integrity-verified speech and artwork, including eligible reference-conditioned images, while retaining the conservative authorization ceiling. Local-service sound and external infrastructure are excluded; cache availability may change before dispatch. Anthropic and RunPod creative requests use their existing Director endpoint contracts and remain live-unverified.
 
 This follow-up passed 55 focused offline tests covering paid Director contracts, authorization and recovery, cache projections and existing budget behavior. The frontend production build passed with Vite's bundle-size advisory. No live AI provider, local inference or media rendering was used.
 
 GitHub Actions passed for `80b714f`, including the full backend suite, frontend tests and production build. Provider interoperability and actual media quality remain unverified until separately authorized live acceptance.
+
+Reference-conditioned image projections use the same approval, chapter-range, provider, image validation and reference-content hash as queued production. Estimates only read the reference and verified cache; they do not create reference snapshots. Invalid, changed or explicitly regenerated assets do not receive a cache discount.
+
+Reference-conditioned cache follow-up passed 52 focused offline tests and the frontend production build. These tests used an isolated database and synthetic images; they did not call providers or render media.
