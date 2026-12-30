@@ -84,3 +84,22 @@ def test_openai_creative_transport_validates_response_without_network(monkeypatc
     proposal=request_openai_creative({'model':'fixture','messages':[]})
     assert proposal.camera=='pan left' and len(requests)==1
     assert requests[0].url.path=='/v1/chat/completions'
+
+
+def test_selected_sound_estimate_distinguishes_procedural_from_local(client,monkeypatch):
+    from backend.database.db import Session
+    from backend.models import Chapter, SoundAsset
+    from backend.schemas import Plan, SoundCue
+    monkeypatch.setenv('DIRECTOR_PROVIDER','mock')
+    novel=client.post('/api/novels',json={'title':'Sound estimate fixture'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'Wind blows.'}).json()
+    path=f"/api/chapters/{chapter['id']}";client.post(path+'/analyze')
+    with Session() as db:
+        sound=SoundAsset(novel_id=novel['id'],name='Fixture',path='synthetic-only',source_type='procedural');db.add(sound);db.flush()
+        stored=db.get(Chapter,chapter['id']);plan=Plan.model_validate_json(stored.plan);cue=SoundCue(asset_id=sound.id)
+        plan.scenes[0].sound_cues=[cue];stored.plan=plan.model_dump_json();db.commit();sound_id=sound.id
+    params={'regenerate_sound_cue_ids':str(cue.id)}
+    assert client.get(path+'/estimate',params=params).json()['selected_regeneration']['sound_estimated_micros']==0
+    with Session() as db:
+        db.get(SoundAsset,sound_id).source_type='local_http';db.commit()
+    assert client.get(path+'/estimate',params=params).json()['selected_regeneration']['sound_estimated_micros'] is None

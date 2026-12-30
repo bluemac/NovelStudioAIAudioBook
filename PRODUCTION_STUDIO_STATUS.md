@@ -34,7 +34,7 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 | AC-12 | Partial | Existing reference conditioning and animation pipeline remain; end-to-end replacement workflow needs verification. |
 | AC-13 | Partial | Direct image assignment is implemented; selective animation from it still uses existing advanced production controls and needs integration verification. |
 | AC-14 | Implemented; offline verified | Standalone image and RunPod animation candidates can be previewed and applied; speech and sound regeneration use episode jobs. Live providers and playback remain unverified. |
-| AC-15 | Partial; offline verified | Compatible paid animation reuse, selected image/speech/animation subtotals and a conservative episode estimate are available; sound and broader dependency-aware estimates remain. |
+| AC-15 | Partial; offline verified | Compatible paid animation reuse, selected image/speech/animation subtotals and a conservative episode estimate are available; local-service sound and broader dependency-aware estimates remain. |
 | AC-16 | Existing validation retained | Existing plan and timing validation; end-to-end real media validation pending. |
 | AC-17 | Existing history retained | Prior immutable jobs remain; new editing does not overwrite completed renders. |
 | AC-18 | Existing authorization retained; estimates conservative | Existing paid controls and uncertain-submission handling remain; no paid calls performed. |
@@ -70,3 +70,5 @@ GitHub Actions passed for commit `18e5762` after synthetic animation reservation
 OpenAI creative suggestions require migration `0089`, configured Director model and pricing, paid opt-in and explicit per-request authorization. Selected image, speech and allocated-animation subtotals are informational; the existing conservative episode estimate remains the authorization ceiling and may include reusable assets. Actual invoices can differ. No live provider was called.
 
 Corrective follow-up: 101 focused offline tests passed, including paid candidate recovery, selected-scope estimates, usage accounting and isolated migrations. Three paid creative-proposal tests also passed, including a mocked OpenAI HTTP response and uncertain-outcome recovery. The frontend production build passed. No active database migration, live AI calls or real-media rendering was performed.
+
+Selected procedural sound variations show a zero application provider charge; local-service sound is shown as unpriced. Infrastructure costs remain excluded. GitHub Actions passed for implementation commit `3599d7f`; later follow-up changes have separate CI runs.

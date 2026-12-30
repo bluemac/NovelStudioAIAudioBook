@@ -2901,6 +2901,9 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
             raise HTTPException(400, 'A selected regeneration item is not in the saved plan')
         voice_quote, _ = paid_voice_quote_for_chapter(db, chapter, plan, provider_selections(db))
         selected_voice = [entry for entry in voice_quote['segments'] if UUID(entry['segment_id']) in speech_ids]
+        selected_cues = [cue for scene in plan.scenes for cue in scene.sound_cues if cue.id in cue_ids]
+        cue_assets = {asset.id: asset for asset in db.scalars(select(SoundAsset).where(SoundAsset.novel_id == chapter.novel_id, SoundAsset.id.in_([cue.asset_id for cue in selected_cues])))} if selected_cues else {}
+        procedural_only = bool(selected_cues) and all(cue.asset_id in cue_assets and cue_assets[cue.asset_id].source_type == 'procedural' for cue in selected_cues)
         result['selected_regeneration'] = {
             'image_scenes': len(set(regenerate_image_scene_ids or ())),
             'image_estimated_micros': len(set(regenerate_image_scene_ids or ())) * settings.price_micros,
@@ -2908,8 +2911,8 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
             'speech_estimated_micros': sum(entry['estimate_micros'] for entry in selected_voice),
             'animation_scenes': len(animation_ids),
             'animation_estimated_micros': sum(item['estimated_cost_micros'] for item in allocation['allocations'] if UUID(item['scene_id']) in animation_ids) if allocation is not None and animation_ids.issubset({UUID(item['scene_id']) for item in allocation['allocations']}) else None,
-            'sound_cues': len(cue_ids), 'sound_estimated_micros': None,
-            'note': 'Selected subtotals exclude sound and other dependencies. The episode authorization estimate remains conservative.'}
+            'sound_cues': len(cue_ids), 'sound_estimated_micros': 0 if procedural_only else None,
+            'note': 'Selected subtotals exclude unpriced sound and other dependencies. The episode authorization estimate remains conservative.'}
         planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
                                   video_seconds=video_seconds,sound_seconds=sound_seconds)
         image=planned['category_estimates']['image']
