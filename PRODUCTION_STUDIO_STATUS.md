@@ -72,3 +72,5 @@ OpenAI creative suggestions require migration `0089`, configured Director model 
 Corrective follow-up: 101 focused offline tests passed, including paid candidate recovery, selected-scope estimates, usage accounting and isolated migrations. Three paid creative-proposal tests also passed, including a mocked OpenAI HTTP response and uncertain-outcome recovery. The frontend production build passed. No active database migration, live AI calls or real-media rendering was performed.
 
 Selected procedural sound variations show a zero application provider charge; local-service sound is shown as unpriced. Infrastructure costs remain excluded. GitHub Actions passed for implementation commit `3599d7f`; later follow-up changes have separate CI runs.
+
+GitHub Actions passed for `b4d1f17`, including the full backend suite, frontend tests and production build. This confirms offline checks only; the active database and live provider behavior have not been tested.
