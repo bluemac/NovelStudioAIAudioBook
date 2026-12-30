@@ -70,3 +70,51 @@ def request_openai_creative(payload):
     if not proposal.model_dump(exclude_none=True):
         raise ValueError('The model returned no usable changes.')
     return proposal
+
+
+def paid_creative_payload(provider, director, scene, style, instruction):
+    """Prepare the provider-specific request that is bound to the estimate."""
+    base = openai_creative_payload(director, scene, style, instruction)
+    if provider == 'openai':
+        return base
+    if provider == 'anthropic':
+        return {'model': director.model, 'max_tokens': director.max_tokens,
+                'system': base['messages'][0]['content'] + ' Return only a JSON object.',
+                'messages': [base['messages'][1]]}
+    if provider == 'runpod':
+        return {'model': director.model, 'max_tokens': director.max_tokens, 'stream': False,
+                'temperature': 0, 'response_format': {'type': 'json_object'}, 'messages': base['messages']}
+    raise ValueError('Unsupported paid Director')
+
+
+def request_paid_creative(provider, endpoint_id, payload):
+    """Submit once to an existing documented Director interface; never retry."""
+    if provider == 'openai':
+        return request_openai_creative(payload)
+    import os
+    import httpx
+    from ..providers.director import bounded_response_body
+    if provider == 'anthropic':
+        key = os.environ.get('ANTHROPIC_API_KEY', '')
+        url = 'https://api.anthropic.com/v1/messages'
+        headers = {'x-api-key': key, 'anthropic-version': '2023-06-01', 'Accept-Encoding': 'identity'}
+    elif provider == 'runpod':
+        from ..providers.runpod_director import ENDPOINT
+        if not ENDPOINT.fullmatch(endpoint_id): raise ValueError('Invalid RunPod endpoint.')
+        key = os.environ.get('RUNPOD_API_KEY', '')
+        url = f'https://api.runpod.ai/v2/{endpoint_id}/openai/v1/chat/completions'
+        headers = {'Authorization': 'Bearer ' + key, 'Accept-Encoding': 'identity'}
+    else:
+        raise ValueError('Unsupported paid Director')
+    if not key: raise ValueError('Director credential is not configured.')
+    with httpx.Client(timeout=600, trust_env=False, follow_redirects=False) as client:
+        with client.stream('POST', url, headers=headers, json=payload) as response:
+            response.raise_for_status(); body = bounded_response_body(response)
+    result = json.loads(body)
+    if provider == 'anthropic':
+        content = ''.join(block['text'] for block in result['content'] if block.get('type') == 'text' and isinstance(block.get('text'), str))
+    else:
+        content = result['choices'][0]['message']['content']
+    proposal = CreativeProposal.model_validate_json(content)
+    if not proposal.model_dump(exclude_none=True): raise ValueError('The model returned no usable changes.')
+    return proposal

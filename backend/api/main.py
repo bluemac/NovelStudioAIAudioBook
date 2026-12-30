@@ -1781,7 +1781,7 @@ class PaidCreativeRequest(CreativeEditRequest):
 
 
 def creative_quote(db, chapter, data):
-    from ..services.creative_edit import openai_creative_payload
+    from ..services.creative_edit import paid_creative_payload
     if chapter.plan_revision != data.expected_revision:
         raise HTTPException(409, 'The plan changed; request a new estimate.')
     if not chapter.plan: raise HTTPException(400, 'Save a production plan first.')
@@ -1789,22 +1789,23 @@ def creative_quote(db, chapter, data):
     scene = next((item for item in plan.scenes if item.timeline_id == data.scene_id), None)
     if scene is None: raise HTTPException(404, 'Scene not found.')
     preferences = provider_selections(db)
-    if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock')).lower() != 'openai':
-        raise HTTPException(400, 'Paid scene suggestions currently support the configured OpenAI Director.')
+    provider = (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock')).lower()
+    if provider not in ('openai', 'anthropic', 'runpod'):
+        raise HTTPException(400, 'Select a configured paid Director for a paid suggestion.')
     try:
-        director, pricing = configured_openai_director()
-        payload = openai_creative_payload(director, scene, require(db, Novel, chapter.novel_id).style, data.instruction)
+        director, pricing = (configured_openai_director() if provider == 'openai' else configured_anthropic_director() if provider == 'anthropic' else configured_runpod_director(preferences['local_config']))
+        payload = paid_creative_payload(provider, director, scene, require(db, Novel, chapter.novel_id).style, data.instruction)
         units = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
         estimate = (units * pricing.input_micros_per_million_tokens + 999999) // 1000000
         estimate += (director.max_tokens * pricing.output_micros_per_million_tokens + 999999) // 1000000
         limit = configured_monthly_limit()
     except ValueError as exc:
-        raise HTTPException(400, 'Check OpenAI Director model, pricing and scene length.') from exc
+        raise HTTPException(400, 'Check the selected Director model, pricing, endpoint and scene length.') from exc
     binding = {'chapter': chapter.id, 'revision': chapter.plan_revision, 'scene': str(data.scene_id),
-               'payload': payload, 'pricing': pricing.model_dump(), 'limit': limit, 'estimate': estimate}
+               'provider': provider, 'endpoint': director.endpoint_id, 'payload': payload, 'pricing': pricing.model_dump(), 'limit': limit, 'estimate': estimate}
     token = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
     return {'estimate_token': token, 'estimated_micros': estimate, 'monthly_reserved_micros': monthly_reserved(db),
-            'monthly_limit_micros': limit, 'plan_revision': chapter.plan_revision}, payload
+            'monthly_limit_micros': limit, 'plan_revision': chapter.plan_revision, 'provider': provider}, (provider, director.endpoint_id, director.credential_env, payload)
 
 
 @app.post('/api/chapters/{chapter_id}/paid-creative-proposal/estimate')
@@ -1831,7 +1832,7 @@ def paid_creative_status(token: UUID):
 
 @app.post('/api/chapters/{chapter_id}/paid-creative-proposal')
 def start_paid_creative(chapter_id: int, data: PaidCreativeRequest, idempotency_key: UUID = Header(alias='Idempotency-Key')):
-    from ..services.creative_edit import request_openai_creative
+    from ..services.creative_edit import request_paid_creative
     token = str(idempotency_key)
     with Session() as db:
         db.execute(text('BEGIN IMMEDIATE'))
@@ -1842,11 +1843,11 @@ def start_paid_creative(chapter_id: int, data: PaidCreativeRequest, idempotency_
             return creative_result(db, attempt)
         if not paid_generation_enabled() or not data.paid_confirmed:
             raise HTTPException(403, 'Enable and explicitly approve paid generation first.')
-        if not os.environ.get('OPENAI_API_KEY'): raise HTTPException(400, 'Configure the OpenAI credential on the backend.')
         active = db.scalar(select(PaidDirectorAttempt.token).where(PaidDirectorAttempt.chapter_id == chapter_id,
             PaidDirectorAttempt.status == 'intent', PaidDirectorAttempt.reviewed_at.is_(None)).limit(1))
         if active: raise HTTPException(409, 'Another Director request may still be running; check its status first.')
-        quote, payload = creative_quote(db, require(db, Chapter, chapter_id), data)
+        quote, (provider, endpoint, credential_env, payload) = creative_quote(db, require(db, Chapter, chapter_id), data)
+        if not os.environ.get(credential_env): raise HTTPException(400, 'Configure the selected Director credential on the backend.')
         if quote['estimate_token'] != data.estimate_token: raise HTTPException(409, 'Inputs changed; estimate again.')
         if dollars_to_micros(data.max_cost) < quote['estimated_micros']:
             raise HTTPException(400, 'The approved amount is below the estimate.')
@@ -1857,7 +1858,7 @@ def start_paid_creative(chapter_id: int, data: PaidCreativeRequest, idempotency_
         db.add(PaidCreativeProposal(token=token, scene_id=str(data.scene_id)))
         db.commit()
     try:
-        with provider_slot('director'): proposal = request_openai_creative(payload)
+        with provider_slot('director'): proposal = request_paid_creative(provider, endpoint, payload)
         with Session() as db:
             saved = db.get(PaidCreativeProposal, token)
             saved.proposal_json = proposal.model_dump_json(exclude_none=True)
@@ -2901,6 +2902,12 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
             raise HTTPException(400, 'A selected regeneration item is not in the saved plan')
         voice_quote, _ = paid_voice_quote_for_chapter(db, chapter, plan, provider_selections(db))
         selected_voice = [entry for entry in voice_quote['segments'] if UUID(entry['segment_id']) in speech_ids]
+        from ..services.costing.cache_projection import cache_projection
+        selected_image_indices = {index for index, scene in enumerate(plan.scenes) if scene.timeline_id in set(regenerate_image_scene_ids or ())}
+        projection = cache_projection(db, chapter, plan, settings, provider_selections(db), voice_quote,
+                                      selected_image_indices, speech_ids, ROOT / 'cache')
+        projection['estimated_paid_after_verified_cache_micros'] = max(0, result['estimated_paid_total_micros'] - projection['speech_savings_micros'] - projection['image_savings_micros'])
+        result['cache_projection'] = projection
         selected_cues = [cue for scene in plan.scenes for cue in scene.sound_cues if cue.id in cue_ids]
         cue_assets = {asset.id: asset for asset in db.scalars(select(SoundAsset).where(SoundAsset.novel_id == chapter.novel_id, SoundAsset.id.in_([cue.asset_id for cue in selected_cues])))} if selected_cues else {}
         procedural_only = bool(selected_cues) and all(cue.asset_id in cue_assets and cue_assets[cue.asset_id].source_type == 'procedural' for cue in selected_cues)

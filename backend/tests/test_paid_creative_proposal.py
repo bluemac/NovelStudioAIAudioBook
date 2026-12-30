@@ -103,3 +103,53 @@ def test_selected_sound_estimate_distinguishes_procedural_from_local(client,monk
     with Session() as db:
         db.get(SoundAsset,sound_id).source_type='local_http';db.commit()
     assert client.get(path+'/estimate',params=params).json()['selected_regeneration']['sound_estimated_micros'] is None
+
+
+def test_anthropic_and_runpod_creative_transports_offline(monkeypatch):
+    import httpx
+    from backend.services.creative_edit import request_paid_creative
+    original=httpx.Client; requests=[]
+    def handler(request):
+        requests.append(request)
+        body=({'content':[{'type':'text','text':'{"camera":"pan right"}'}]} if 'anthropic.com' in request.url.host
+              else {'choices':[{'message':{'content':'{"camera":"pan right"}'}}]})
+        return httpx.Response(200,json=body)
+    monkeypatch.setenv('ANTHROPIC_API_KEY','fixture');monkeypatch.setenv('RUNPOD_API_KEY','fixture')
+    monkeypatch.setattr(httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    assert request_paid_creative('anthropic','anthropic-messages-v1',{'model':'fixture'}).camera=='pan right'
+    assert request_paid_creative('runpod','endpoint-fixture',{'model':'fixture'}).camera=='pan right'
+    assert requests[0].url.host=='api.anthropic.com'
+    assert requests[1].url.path=='/v2/endpoint-fixture/openai/v1/chat/completions'
+
+
+def test_paid_creative_other_directors_use_same_approval_and_no_resubmit(client,monkeypatch):
+    from backend.services import creative_edit
+    from backend.database.db import Session
+    from backend.models import PaidDirectorAttempt, PaidCreativeProposal
+    for key,value in {'MONTHLY_BUDGET_USD':'5','NOVELSTUDIO_ENABLE_PAID_GENERATION':'true',
+        'ANTHROPIC_API_KEY':'fixture','ANTHROPIC_DIRECTOR_MODEL':'fixture','ANTHROPIC_DIRECTOR_MAX_TOKENS':'512',
+        'ANTHROPIC_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS':'1','ANTHROPIC_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS':'2',
+        'RUNPOD_API_KEY':'fixture','RUNPOD_DIRECTOR_ENDPOINT_ID':'fixture-endpoint','RUNPOD_DIRECTOR_MODEL':'fixture',
+        'RUNPOD_DIRECTOR_MAX_TOKENS':'512','RUNPOD_DIRECTOR_INPUT_USD_PER_MILLION_TOKENS':'1',
+        'RUNPOD_DIRECTOR_OUTPUT_USD_PER_MILLION_TOKENS':'2','DIRECTOR_PROVIDER':'mock'}.items():monkeypatch.setenv(key,value)
+    novel=client.post('/api/novels',json={'title':'Other directors fixture'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':'A bell rings.'}).json()
+    path=f"/api/chapters/{chapter['id']}";plan=client.post(path+'/analyze').json()
+    revision=client.get(path+'/plan-revisions').json()['current_revision'];calls=[];tokens=[]
+    monkeypatch.setattr(creative_edit,'request_paid_creative',lambda provider,endpoint,payload:(calls.append(provider) or CreativeProposal(camera='pan left')))
+    for provider in ('anthropic','runpod'):
+        monkeypatch.setenv('DIRECTOR_PROVIDER',provider)
+        source={'scene_id':plan['scenes'][0]['timeline_id'],'expected_revision':revision,'instruction':'Change the camera'}
+        quote=client.post(path+'/paid-creative-proposal/estimate',json=source)
+        assert quote.status_code==200,quote.text
+        assert quote.json()['provider']==provider
+        token=str(uuid4());tokens.append(token)
+        body={**source,'estimate_token':quote.json()['estimate_token'],'max_cost':'1','paid_confirmed':True}
+        result=client.post(path+'/paid-creative-proposal',json=body,headers={'Idempotency-Key':token})
+        assert result.status_code==200,result.text
+        assert client.post(path+'/paid-creative-proposal',json=body,headers={'Idempotency-Key':token}).status_code==200
+    assert calls==['anthropic','runpod']
+    with Session() as db:
+        for token in tokens:
+            db.delete(db.get(PaidCreativeProposal,token));db.delete(db.get(PaidDirectorAttempt,token))
+        db.commit()

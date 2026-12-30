@@ -1,0 +1,57 @@
+"""Advisory cache-aware estimate; authorization still uses the conservative quote."""
+import hashlib
+import json
+import re
+from pathlib import Path
+from sqlalchemy import select
+from ...models import Character
+from ...providers.voice import configured_voice_settings
+
+
+def verified_cache(path: Path) -> bool:
+    """Read existing integrity metadata only; never create or repair cache files."""
+    sidecar=path.with_name(path.name+'.sha256')
+    try:
+        if path.is_symlink() or sidecar.is_symlink() or not path.is_file() or not sidecar.is_file(): return False
+        expected=sidecar.read_text(encoding='ascii')
+        if not re.fullmatch(r'[0-9a-f]{64}\n',expected): return False
+        digest=hashlib.sha256();size=0
+        with path.open('rb') as source:
+            while chunk:=source.read(1024*1024):
+                size+=len(chunk)
+                if size>100*1024*1024:return False
+                digest.update(chunk)
+        return size>0 and digest.hexdigest()==expected.strip()
+    except (OSError,UnicodeError): return False
+
+
+def cache_projection(db, chapter, plan, image_settings, preferences, voice_quote, regenerated_images, regenerated_speech, cache_dir):
+    """Count only exact, verified cache hits; ignore uncertain or reference-bound images."""
+    paid_voice={entry['segment_id']:entry['estimate_micros'] for entry in voice_quote['segments']}
+    chars={c.name:c for c in db.scalars(select(Character).where(Character.novel_id==chapter.novel_id))}
+    default_name=preferences.get('voice') or None;local=preferences.get('local_config')
+    voice_hits=[]
+    for scene in plan.scenes:
+        for segment in scene.segments:
+            sid=str(segment.id)
+            if sid not in paid_voice or segment.id in regenerated_speech:continue
+            char=chars.get(segment.speaker)
+            try:
+                provider=(char.voice_provider if char and char.name!='Narrator' and char.voice_provider else default_name)
+                settings=configured_voice_settings(provider,local)
+            except ValueError:continue
+            voice=char.voice_id if char else 'en-us';rate=char.speaking_rate if char else 1.0
+            parts=['speech-v2',voice,segment.emotion,segment.text]
+            if rate!=1.0:parts.extend(['speed',rate])
+            if settings.provider!='system':parts.extend(['provider',settings.cache_dump()])
+            key=hashlib.sha256(json.dumps(parts,ensure_ascii=False).encode()).hexdigest()
+            if verified_cache(cache_dir/(key+'.wav')):voice_hits.append(paid_voice[sid])
+    image_keys=set()
+    for index,scene in enumerate(plan.scenes):
+        if index in regenerated_images or scene.image_asset_id is not None or scene.reference_item_id is not None:continue
+        key=image_settings.cache_key(scene.visual_prompt,None)
+        if verified_cache(cache_dir/(key+'.png')):image_keys.add(key)
+    image_savings=len(image_keys)*image_settings.price_micros
+    return {'verified_cached_speech_segments':len(voice_hits),'verified_cached_images':len(image_keys),
+            'speech_savings_micros':sum(voice_hits),'image_savings_micros':image_savings,
+            'note':'Advisory snapshot of verified cache files; reference-bound images and other reuse are not counted. Files can change, so authorization remains conservative.'}
