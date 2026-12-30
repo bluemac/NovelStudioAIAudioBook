@@ -84,3 +84,5 @@ GitHub Actions passed for `80b714f`, including the full backend suite, frontend 
 Reference-conditioned image projections use the same approval, chapter-range, provider, image validation and reference-content hash as queued production. Estimates only read the reference and verified cache; they do not create reference snapshots. Invalid, changed or explicitly regenerated assets do not receive a cache discount.
 
 Reference-conditioned cache follow-up passed 52 focused offline tests and the frontend production build. These tests used an isolated database and synthetic images; they did not call providers or render media.
+
+GitHub Actions passed for `ccfe23b`, including the full backend suite, frontend tests and production build. Real provider interoperability and audiovisual output remain deferred under the live-testing restriction.
