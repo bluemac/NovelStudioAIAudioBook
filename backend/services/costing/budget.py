@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from sqlalchemy import and_, case, func, or_, select, text
 from ...database.db import Session
-from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, PaidReferenceAttempt, PaidSceneCandidateAttempt, VoiceCloneAttempt
+from ...models import Job, UsageReservation, RemoteImageRequest, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidSoundAttempt, PaidReferenceAttempt, PaidSceneCandidateAttempt, PaidAnimationCandidateAttempt, VoiceCloneAttempt
 
 MICROS = Decimal('1000000')
 MAX_MICROS = 1_000_000_000_000
@@ -74,7 +74,13 @@ def monthly_reserved(db) -> int:
         or_(VoiceCloneAttempt.created_at>=cutoff,VoiceCloneAttempt.reviewed_at.is_(None)))) or 0)
     candidates = int(db.scalar(select(func.coalesce(func.sum(PaidSceneCandidateAttempt.estimate_micros), 0)).where(
         or_(PaidSceneCandidateAttempt.created_at>=cutoff,PaidSceneCandidateAttempt.reviewed_at.is_(None)))) or 0)
-    return legacy + extra + previews + directors + sounds + references + clones + candidates
+    animation_exposure=case((PaidAnimationCandidateAttempt.confirmed_micros>PaidAnimationCandidateAttempt.estimate_micros,
+                             PaidAnimationCandidateAttempt.confirmed_micros),else_=PaidAnimationCandidateAttempt.estimate_micros)
+    animations=int(db.scalar(select(func.coalesce(func.sum(animation_exposure),0)).where(or_(
+        PaidAnimationCandidateAttempt.created_at>=cutoff,
+        and_(PaidAnimationCandidateAttempt.confirmed_micros.is_(None),PaidAnimationCandidateAttempt.reviewed_at.is_(None)),
+        and_(PaidAnimationCandidateAttempt.confirmed_micros.is_not(None),PaidAnimationCandidateAttempt.updated_at>=cutoff)))) or 0)
+    return legacy + extra + previews + directors + sounds + references + clones + candidates + animations
 
 def _reserve_image(db, job, price_micros: int, provider: str):
     if isinstance(price_micros, bool) or not isinstance(price_micros, int) or not 0 <= price_micros <= MAX_MICROS:

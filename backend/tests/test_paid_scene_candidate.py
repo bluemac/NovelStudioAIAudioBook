@@ -1,6 +1,8 @@
 """Standalone paid image approval and recovery using synthetic providers only."""
-from uuid import uuid4
+from uuid import UUID, uuid4
 from PIL import Image
+import pytest
+from fastapi import HTTPException
 from backend.providers import image as image_module
 from backend.schemas import Plan, Scene, Segment
 
@@ -62,7 +64,11 @@ def test_runpod_candidate_records_remote_id_before_failure(client,monkeypatch):
     calls=[]
     class Provider:
         def generate(self,prompt,output,check,*,on_submitted,reference):
-            calls.append(prompt);on_submitted('fixture-remote-id');raise TimeoutError('synthetic timeout')
+            calls.append(prompt);on_submitted('fixture-remote-id')
+            from backend.api.main import resume_paid_scene_candidate
+            with pytest.raises(HTTPException) as exc:resume_paid_scene_candidate(UUID(token))
+            assert exc.value.status_code==409
+            raise TimeoutError('synthetic timeout')
     monkeypatch.setattr(image_module,'image_provider',lambda settings:Provider())
     token=str(uuid4());headers={'Idempotency-Key':token}
     assert client.post(path+'/paid-scene-candidates',json=body,headers=headers).status_code==502

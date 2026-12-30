@@ -676,7 +676,15 @@ def produce_with_inputs(job_id, input_dir):
                     if paid_video and (temp_video.exists() or temp_video.is_symlink()):
                         raise RuntimeError('A previous temporary animation file needs review before retrying')
                     try:
-                        if (paid_video and si not in regenerated and str(scene.timeline_id) not in animation_snapshot.get('regenerate_scene_ids', [])
+                        candidate=animation_snapshot.get('candidates',{}).get(str(scene.timeline_id)) if clip_index==0 else None
+                        if candidate:
+                            path=ROOT/candidate['path']
+                            if (path.is_symlink() or not path.resolve().is_relative_to(ROOT) or not path.is_file() or candidate['clip_seconds']!=clip_duration
+                                    or path.stat().st_size>100*1024*1024 or candidate['prompt']!=scene.animation_prompt or hashlib.sha256(clip_image.read_bytes()).hexdigest()!=candidate['image_sha256']
+                                    or hashlib.sha256(path.read_bytes()).hexdigest()!=candidate['sha256']):
+                                raise RuntimeError('The approved animation candidate or its source has changed')
+                            clip_path=path
+                        if (paid_video and not candidate and si not in regenerated and str(scene.timeline_id) not in animation_snapshot.get('regenerate_scene_ids', [])
                                 and not clip_path.exists() and not clip_path.is_symlink()
                                 and not marker.exists() and not marker.is_symlink()):
                             item='scene:'+str(scene.timeline_id)+(f':clip:{clip_index}' if clip_index else '')
@@ -871,7 +879,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'fallback_reason':animation_failure_reason, 'partial':animation_partial, 'clip_count':len(animation_paths), 'reused_from_job_ids':animation_reused_jobs, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'fallback_reason':animation_failure_reason, 'partial':animation_partial, 'clip_count':len(animation_paths), 'reused_from_job_ids':animation_reused_jobs, 'candidate_id':(animation_snapshot.get('candidates',{}).get(str(scene.timeline_id),{}).get('token') if animation_snapshot else None), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

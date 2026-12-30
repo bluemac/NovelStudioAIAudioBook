@@ -425,6 +425,28 @@ class PaidSceneCandidateAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidAnimationCandidateAttempt(Base):
+    """A reserved, independently reviewable scene animation."""
+    __tablename__ = 'paid_animation_candidate_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    chapter_id: Mapped[int] = mapped_column(ForeignKey('chapters.id'), index=True)
+    scene_id: Mapped[str] = mapped_column(String(36))
+    plan_revision: Mapped[int] = mapped_column(Integer)
+    estimate_token: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    monthly_limit_micros: Mapped[int] = mapped_column(Integer)
+    request_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    output_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_micros: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    recovery_owner: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    recovery_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
 class PlanRevision(Base):
     __tablename__ = 'plan_revisions'
     __table_args__ = (UniqueConstraint('chapter_id', 'version', name='uq_plan_revision_version'),)

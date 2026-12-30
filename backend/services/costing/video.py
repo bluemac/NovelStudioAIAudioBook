@@ -51,11 +51,11 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
         # Bound request count even for an unusually long scene. Full mode can
         # allocate multiple clips; cinematic mode uses one per selected scene.
         while allocated < desired and len(clips) < (20 if mode=='full' else 1):
-            preferred=6 if desired-allocated<=6 else 10
-            choices=[6,10] if preferred==6 else [10,6]
-            available=[(seconds,settings.price_6s_micros if seconds==6 else settings.price_10s_micros)
+            preferred=scene.animation_candidate_seconds if not clips and scene.animation_candidate_id else (6 if desired-allocated<=6 else 10)
+            choices=[preferred] if not clips and scene.animation_candidate_id else ([6,10] if preferred==6 else [10,6])
+            available=[(seconds,0 if not clips and scene.animation_candidate_id else (settings.price_6s_micros if seconds==6 else settings.price_10s_micros))
                        for seconds in choices if seconds<=seconds_left and
-                       (settings.price_6s_micros if seconds==6 else settings.price_10s_micros)<=budget_left]
+                       (0 if not clips and scene.animation_candidate_id else (settings.price_6s_micros if seconds==6 else settings.price_10s_micros))<=budget_left]
             if not available: break
             clip_seconds,clip_cost=available[0]
             clips.append(clip_seconds);allocated+=clip_seconds;cost+=clip_cost

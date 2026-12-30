@@ -136,6 +136,8 @@ class Scene(BaseModel):
     parallax_mask_asset_id: int | None = Field(default=None, gt=0, description='Optional user-supplied foreground mask for experimental still-image parallax')
     reference_item_id: int | None = Field(default=None, gt=0, description='Approved chapter-valid character reference for image-to-image generation')
     animation_prompt: str = ''
+    animation_candidate_id: UUID | None = None
+    animation_candidate_seconds: Literal[6,10] | None = None
     camera: str = 'slow zoom'
     transition: Literal['cut', 'fade'] = 'cut'
     visual_crossfade_to_next: float = Field(default=0, ge=0, le=2, allow_inf_nan=False, description='Visual-only blend into the next scene in seconds; speech timing is unchanged')
@@ -156,6 +158,8 @@ class Scene(BaseModel):
 
     @model_validator(mode='after')
     def validate_track_offsets(self):
+        if (self.animation_candidate_id is None)!=(self.animation_candidate_seconds is None):
+            raise ValueError('Animation candidate and clip duration must be selected together')
         segment_ids={segment.id for segment in self.segments}
         if any(cue.anchor_segment_id is not None and cue.anchor_segment_id not in segment_ids for cue in self.sound_cues):
             raise ValueError('Sound cue anchor must refer to a segment in the same scene')
