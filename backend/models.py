@@ -472,3 +472,9 @@ class AutopilotRun(Base):
     cancel_requested: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+class PaidCreativeProposal(Base):
+    __tablename__ = 'paid_creative_proposals'
+    token: Mapped[str] = mapped_column(ForeignKey('paid_director_attempts.token'), primary_key=True)
+    scene_id: Mapped[str] = mapped_column(String(36))
+    proposal_json: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, PaidSceneCandidateAttempt, PaidAnimationCandidateAttempt, VoiceCloneAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, PaidCreativeProposal, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, PaidSceneCandidateAttempt, PaidAnimationCandidateAttempt, VoiceCloneAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterCreate, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
@@ -1772,6 +1772,104 @@ def creative_proposal(chapter_id:int,data:CreativeEditRequest):
         raise HTTPException(502,'The local Director could not create a suggestion; check its configuration and try again.') from exc
     return {'chapter_id':chapter_id,'scene_id':str(data.scene_id),'plan_revision':data.expected_revision,'proposal':proposal.model_dump(exclude_none=True)}
 
+
+class PaidCreativeRequest(CreativeEditRequest):
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    max_cost: Decimal = Field(ge=0, le=1000000, max_digits=13, decimal_places=6)
+    paid_confirmed: bool = False
+
+
+def creative_quote(db, chapter, data):
+    from ..services.creative_edit import openai_creative_payload
+    if chapter.plan_revision != data.expected_revision:
+        raise HTTPException(409, 'The plan changed; request a new estimate.')
+    if not chapter.plan: raise HTTPException(400, 'Save a production plan first.')
+    plan = Plan.model_validate_json(chapter.plan)
+    scene = next((item for item in plan.scenes if item.timeline_id == data.scene_id), None)
+    if scene is None: raise HTTPException(404, 'Scene not found.')
+    preferences = provider_selections(db)
+    if (preferences['director'] or os.environ.get('DIRECTOR_PROVIDER', 'mock')).lower() != 'openai':
+        raise HTTPException(400, 'Paid scene suggestions currently support the configured OpenAI Director.')
+    try:
+        director, pricing = configured_openai_director()
+        payload = openai_creative_payload(director, scene, require(db, Novel, chapter.novel_id).style, data.instruction)
+        units = len(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        estimate = (units * pricing.input_micros_per_million_tokens + 999999) // 1000000
+        estimate += (director.max_tokens * pricing.output_micros_per_million_tokens + 999999) // 1000000
+        limit = configured_monthly_limit()
+    except ValueError as exc:
+        raise HTTPException(400, 'Check OpenAI Director model, pricing and scene length.') from exc
+    binding = {'chapter': chapter.id, 'revision': chapter.plan_revision, 'scene': str(data.scene_id),
+               'payload': payload, 'pricing': pricing.model_dump(), 'limit': limit, 'estimate': estimate}
+    token = hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
+    return {'estimate_token': token, 'estimated_micros': estimate, 'monthly_reserved_micros': monthly_reserved(db),
+            'monthly_limit_micros': limit, 'plan_revision': chapter.plan_revision}, payload
+
+
+@app.post('/api/chapters/{chapter_id}/paid-creative-proposal/estimate')
+def estimate_paid_creative(chapter_id: int, data: CreativeEditRequest):
+    with Session() as db:
+        return creative_quote(db, require(db, Chapter, chapter_id), data)[0]
+
+
+def creative_result(db, attempt):
+    saved = db.get(PaidCreativeProposal, attempt.token)
+    if not saved: raise HTTPException(404, 'Creative suggestion not found.')
+    return {'token': attempt.token, 'chapter_id': attempt.chapter_id, 'scene_id': saved.scene_id,
+            'plan_revision': attempt.plan_revision, 'status': attempt.status,
+            'proposal': json.loads(saved.proposal_json) if saved.proposal_json else None}
+
+
+@app.get('/api/paid-creative-proposals/{token}')
+def paid_creative_status(token: UUID):
+    with Session() as db:
+        attempt = db.get(PaidDirectorAttempt, str(token))
+        if not attempt: raise HTTPException(404, 'Creative suggestion not found.')
+        return creative_result(db, attempt)
+
+
+@app.post('/api/chapters/{chapter_id}/paid-creative-proposal')
+def start_paid_creative(chapter_id: int, data: PaidCreativeRequest, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    from ..services.creative_edit import request_openai_creative
+    token = str(idempotency_key)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        attempt = db.get(PaidDirectorAttempt, token)
+        if attempt:
+            if attempt.chapter_id != chapter_id or attempt.estimate_token != data.estimate_token:
+                raise HTTPException(409, 'Recovery key belongs to a different request.')
+            return creative_result(db, attempt)
+        if not paid_generation_enabled() or not data.paid_confirmed:
+            raise HTTPException(403, 'Enable and explicitly approve paid generation first.')
+        if not os.environ.get('OPENAI_API_KEY'): raise HTTPException(400, 'Configure the OpenAI credential on the backend.')
+        active = db.scalar(select(PaidDirectorAttempt.token).where(PaidDirectorAttempt.chapter_id == chapter_id,
+            PaidDirectorAttempt.status == 'intent', PaidDirectorAttempt.reviewed_at.is_(None)).limit(1))
+        if active: raise HTTPException(409, 'Another Director request may still be running; check its status first.')
+        quote, payload = creative_quote(db, require(db, Chapter, chapter_id), data)
+        if quote['estimate_token'] != data.estimate_token: raise HTTPException(409, 'Inputs changed; estimate again.')
+        if dollars_to_micros(data.max_cost) < quote['estimated_micros']:
+            raise HTTPException(400, 'The approved amount is below the estimate.')
+        if quote['monthly_reserved_micros'] + quote['estimated_micros'] > quote['monthly_limit_micros']:
+            raise HTTPException(400, 'The monthly reservation limit is too low.')
+        db.add(PaidDirectorAttempt(token=token, chapter_id=chapter_id, estimate_token=data.estimate_token,
+            estimate_micros=quote['estimated_micros'], plan_revision=data.expected_revision, status='intent'))
+        db.add(PaidCreativeProposal(token=token, scene_id=str(data.scene_id)))
+        db.commit()
+    try:
+        with provider_slot('director'): proposal = request_openai_creative(payload)
+        with Session() as db:
+            saved = db.get(PaidCreativeProposal, token)
+            saved.proposal_json = proposal.model_dump_json(exclude_none=True)
+            attempt = db.get(PaidDirectorAttempt, token); attempt.status = 'completed'
+            db.commit()
+            return creative_result(db, attempt)
+    except Exception as exc:
+        logging.warning('Paid creative suggestion failed: %s', type(exc).__name__)
+        with Session() as db:
+            attempt = db.get(PaidDirectorAttempt, token)
+            if attempt: attempt.status = 'uncertain'; db.commit()
+        raise HTTPException(502, 'Suggestion may be billable. Check its status and provider history before retrying.') from exc
+
 class AutomaticDialogueRequest(BaseModel):
     expected_revision:int=Field(ge=0,le=9223372036854775806)
     plan:Plan
@@ -2761,6 +2859,9 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
                      video_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
                      sound_seconds: float | None = Query(default=None, ge=0, le=3600, allow_inf_nan=False),
                      regenerate_image_scene_ids: list[UUID] | None = Query(default=None),
+                     regenerate_speech_segment_ids: list[UUID] | None = Query(default=None),
+                     regenerate_sound_cue_ids: list[UUID] | None = Query(default=None),
+                     regenerate_animation_scene_ids: list[UUID] | None = Query(default=None),
                      animation_mode: Literal['economy','cinematic','full']='economy',
                      max_animated_seconds: float = Query(default=0, ge=0, le=3600, allow_inf_nan=False),
                      max_animation_cost_micros: int = Query(default=0, ge=0, le=1000000000000)):
@@ -2775,6 +2876,7 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
                 raise HTTPException(400, 'An image regeneration scene is not in the saved plan')
             regenerated = {scene_by_id[scene_id] for scene_id in regenerate_image_scene_ids}
             settings, plan, result = estimate_for_chapter(db, chapter, regenerated=regenerated)
+        allocation = None
         if animation_mode != 'economy':
             preferences=provider_selections(db)
             try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
@@ -2784,6 +2886,29 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
                 from ..services.animation_candidates import snapshot_animation_candidates
                 snapshot_animation_candidates(db,chapter,plan,json.dumps({'settings':video_settings.model_dump(),'allocations':allocation['allocations']}))
                 include_paid_video_estimate(result,allocation)
+        # This selection subtotal is informational only. The authoritative episode
+        # quote remains conservative because cache misses can create more work.
+        speech_ids = set(regenerate_speech_segment_ids or ())
+        cue_ids = set(regenerate_sound_cue_ids or ())
+        animation_ids = set(regenerate_animation_scene_ids or ())
+        if len(speech_ids) > 1000 or len(cue_ids) > 1000 or len(animation_ids) > 100:
+            raise HTTPException(400, 'Too many selected regeneration items')
+        known_speech = {segment.id for scene in plan.scenes for segment in scene.segments}
+        known_cues = {cue.id for scene in plan.scenes for cue in scene.sound_cues}
+        known_scenes = {scene.timeline_id for scene in plan.scenes}
+        if not speech_ids.issubset(known_speech) or not cue_ids.issubset(known_cues) or not animation_ids.issubset(known_scenes):
+            raise HTTPException(400, 'A selected regeneration item is not in the saved plan')
+        voice_quote, _ = paid_voice_quote_for_chapter(db, chapter, plan, provider_selections(db))
+        selected_voice = [entry for entry in voice_quote['segments'] if UUID(entry['segment_id']) in speech_ids]
+        result['selected_regeneration'] = {
+            'image_scenes': len(set(regenerate_image_scene_ids or ())),
+            'image_estimated_micros': len(set(regenerate_image_scene_ids or ())) * settings.price_micros,
+            'speech_segments': len(speech_ids), 'paid_speech_segments': len(selected_voice),
+            'speech_estimated_micros': sum(entry['estimate_micros'] for entry in selected_voice),
+            'animation_scenes': len(animation_ids),
+            'animation_estimated_micros': sum(item['estimated_cost_micros'] for item in allocation['allocations'] if UUID(item['scene_id']) in animation_ids) if allocation is not None and animation_ids.issubset({UUID(item['scene_id']) for item in allocation['allocations']}) else None,
+            'sound_cues': len(cue_ids), 'sound_estimated_micros': None,
+            'note': 'Selected subtotals exclude sound and other dependencies. The episode authorization estimate remains conservative.'}
         planned=planning_estimate(rates_for(db),plan,result['image_count'],llm_tokens=llm_tokens,
                                   video_seconds=video_seconds,sound_seconds=sound_seconds)
         image=planned['category_estimates']['image']

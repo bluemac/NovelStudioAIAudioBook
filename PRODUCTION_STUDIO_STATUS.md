@@ -1,6 +1,6 @@
 # Production Studio upgrade status
 
-This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. Migrations 0086–0088 add standalone paid illustration and animation candidate records and recovery leases. It has been tested against an isolated database; the active production database has not been migrated. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
+This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. Migrations 0086–0089 add standalone paid illustration and animation candidate records, recovery leases and paid creative suggestions. It has been tested against an isolated database; the active production database has not been migrated. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
 
 ## Implemented
 
@@ -14,7 +14,7 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 
 - Character reference affected-scene selection can atomically prepare selected scene plans across chapters; Autopilot can then estimate and queue work for the existing project after the user authorizes it. The user reviews the modified plan and existing estimate and approval controls before generation.
 - Completed Autopilot runs can queue local reassembly with an explicitly selected completed episode for every chapter; chapter order and compatible settings are checked, and the original output is preserved.
-- A local Director can propose changes to one saved scene; proposals are validated, displayed, and applied only on request. Paid Directors are unavailable for this action.
+- A local Director or configured OpenAI Director can propose changes to one saved scene; proposals are validated, displayed, and applied only on request. OpenAI requests require an estimate, explicit approval and a durable recovery record. Anthropic and RunPod scene suggestions are not supported.
 
 ## Acceptance-criteria map
 
@@ -34,11 +34,11 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 | AC-12 | Partial | Existing reference conditioning and animation pipeline remain; end-to-end replacement workflow needs verification. |
 | AC-13 | Partial | Direct image assignment is implemented; selective animation from it still uses existing advanced production controls and needs integration verification. |
 | AC-14 | Implemented; offline verified | Standalone image and RunPod animation candidates can be previewed and applied; speech and sound regeneration use episode jobs. Live providers and playback remain unverified. |
-| AC-15 | Partial; offline verified | Compatible paid animation cache reuse and a conservative scope estimate are available; broader dependency-aware estimates remain. |
+| AC-15 | Partial; offline verified | Compatible paid animation reuse, selected image/speech/animation subtotals and a conservative episode estimate are available; sound and broader dependency-aware estimates remain. |
 | AC-16 | Existing validation retained | Existing plan and timing validation; end-to-end real media validation pending. |
 | AC-17 | Existing history retained | Prior immutable jobs remain; new editing does not overwrite completed renders. |
 | AC-18 | Existing authorization retained; estimates conservative | Existing paid controls and uncertain-submission handling remain; no paid calls performed. |
-| AC-19 | Partial; offline verified | Review-only local Ollama and local-chat suggestions can be applied to the selected scene. Paid Director suggestions are not supported; live local inference has not been tested. |
+| AC-19 | Implemented for local and OpenAI; offline verified | Scene-scoped proposals are review-only. OpenAI requires estimate, approval and durable recovery. Anthropic and RunPod scene suggestions are unavailable; live inference has not been tested. |
 | AC-20 | Implemented; offline UI build | Plan-only view identifies missing video and artwork, marks speech as planned, and offers animation planning without implying a clip exists. |
 | AC-21 | Implemented; offline verified | Select an explicit completed revision for each chapter and queue packaging through the existing Autopilot worker. Real assembly and playback remain unverified. |
 | AC-22 | Implemented; real output pending verification | Existing episode exports and revised multi-chapter Autopilot packaging are available; actual rendering was not tested. |
@@ -65,4 +65,8 @@ Standalone RunPod animation candidates require a saved scene illustration and mo
 
 Latest standalone animation-candidate verification: 50 focused offline tests passed, including candidate reuse, paid-request recovery and isolated migration coverage. The frontend production build passed with Vite’s bundle-size advisory. No provider requests or media rendering were performed.
 
-GitHub Actions passed for commit `18e5762` after synthetic animation reservations were isolated between tests: the full backend suite, frontend tests and production build succeeded. The follow-up mock-artwork label change passed the local frontend build; its GitHub run is separate. Paid Director scene suggestions and more precise dependency-aware cost estimates remain incomplete. Live provider calls, active-database migration and real-media acceptance remain deferred.
+GitHub Actions passed for commit `18e5762` after synthetic animation reservations were isolated between tests: the full backend suite, frontend tests and production build succeeded. The follow-up mock-artwork label change passed the local frontend build; its GitHub run is separate. Anthropic and RunPod scene suggestions and fully dependency-aware cost estimates remain incomplete. Live provider calls, active-database migration and real-media acceptance remain deferred.
+
+OpenAI creative suggestions require migration `0089`, configured Director model and pricing, paid opt-in and explicit per-request authorization. Selected image, speech and allocated-animation subtotals are informational; the existing conservative episode estimate remains the authorization ceiling and may include reusable assets. Actual invoices can differ. No live provider was called.
+
+Corrective follow-up: 101 focused offline tests passed, including paid candidate recovery, selected-scope estimates, usage accounting and isolated migrations. Three paid creative-proposal tests also passed, including a mocked OpenAI HTTP response and uncertain-outcome recovery. The frontend production build passed. No active database migration, live AI calls or real-media rendering was performed.
