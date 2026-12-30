@@ -1597,7 +1597,8 @@ def paid_director_result(attempt):
 def recent_paid_analyses(chapter_id: int):
     with Session() as db:
         require(db,Chapter,chapter_id)
-        attempts=db.scalars(select(PaidDirectorAttempt).where(PaidDirectorAttempt.chapter_id==chapter_id)
+        attempts=db.scalars(select(PaidDirectorAttempt).where(PaidDirectorAttempt.chapter_id==chapter_id,
+            ~select(PaidCreativeProposal.token).where(PaidCreativeProposal.token==PaidDirectorAttempt.token).exists())
             .order_by(PaidDirectorAttempt.created_at.desc(),PaidDirectorAttempt.token.desc()).limit(20))
         return [paid_director_result(attempt) for attempt in attempts]
 
@@ -1605,7 +1606,7 @@ def recent_paid_analyses(chapter_id: int):
 def paid_analysis_status(token: UUID):
     with Session() as db:
         attempt=db.get(PaidDirectorAttempt,str(token))
-        if not attempt: raise HTTPException(404,'Analysis request not found')
+        if not attempt or db.get(PaidCreativeProposal, str(token)): raise HTTPException(404,'Analysis request not found')
         return paid_director_result(attempt)
 
 @app.post('/api/chapters/{chapter_id}/paid-analysis')
@@ -1615,7 +1616,7 @@ def start_paid_analysis(chapter_id: int, data: PaidDirectorCreate, idempotency_k
         db.execute(text('BEGIN IMMEDIATE'))
         existing=db.get(PaidDirectorAttempt,token)
         if existing:
-            if existing.chapter_id!=chapter_id or existing.estimate_token!=data.estimate_token:
+            if existing.chapter_id!=chapter_id or existing.estimate_token!=data.estimate_token or db.get(PaidCreativeProposal,token):
                 raise HTTPException(409,'This recovery key belongs to a different analysis')
             return paid_director_result(existing)
         active=db.scalar(select(PaidDirectorAttempt.token).where(PaidDirectorAttempt.chapter_id==chapter_id,

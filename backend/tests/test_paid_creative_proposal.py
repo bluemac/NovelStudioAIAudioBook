@@ -31,6 +31,8 @@ def test_paid_creative_approval_recovery_and_plan_preservation(client, monkeypat
     assert result.status_code==200,result.text
     assert result.json()['proposal']=={'visual_prompt':'Blue moonlight'}
     assert client.get(f'/api/paid-creative-proposals/{key}').json()['status']=='completed'
+    assert client.get(f'/api/paid-analyses/{key}').status_code==404
+    assert all(item['token']!=key for item in client.get(path+'/paid-analysis').json())
     assert client.post(path+'/paid-creative-proposal',json=body,headers={'Idempotency-Key':key}).status_code==200
     assert len(calls)==1 and client.get(path+'/plan-revisions').json()['current_revision']==revision
     def timeout(payload):
@@ -62,6 +64,10 @@ def test_selection_estimate_is_informational_and_keeps_episode_ceiling(client, m
     assert estimate.status_code==200,estimate.text
     assert estimate.json()['selected_regeneration']['speech_estimated_micros']==120
     assert estimate.json()['estimated_paid_total_micros']>=120
+    scene_id=plan['scenes'][0]['timeline_id']
+    selected=client.get(path+'/estimate',params={'regenerate_image_scene_ids':scene_id,'regenerate_animation_scene_ids':scene_id}).json()['selected_regeneration']
+    assert selected['image_scenes']==1 and selected['animation_scenes']==1
+    assert selected['animation_estimated_micros'] is None  # No allocation is not a free clip.
     assert client.get(path+'/estimate',params={'regenerate_speech_segment_ids':str(uuid4())}).status_code==400
 
 
