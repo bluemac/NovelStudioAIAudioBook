@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from pydantic import BaseModel, Field, field_validator
 from ..database.db import ROOT, Session
-from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, VoiceCloneAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
+from ..models import Novel, Chapter, Character, Job, UsageReservation, ProviderAttempt, PaidVoicePreviewAttempt, PaidDirectorAttempt, DirectorBatchCache, PaidSoundAttempt, PaidReferenceAttempt, PaidSceneCandidateAttempt, VoiceCloneAttempt, StoryFact, SoundAsset, ImageAsset, CharacterReference, CharacterProfile, CharacterAlias, ContinuityProposal, OverlapDecision, CharacterReferenceItem, PlanRevision, StoryEntity, StoryFactEntity, ReferenceGenerationJob, RecurringOccurrence, RecurringSeries, ProviderPreferences, PlanningRates, CreationReceipt
 from ..schemas import NovelCreate, NovelStyleUpdate, CreationAbandon, CreationResolve, ChapterCreate, ChapterBatchCreate, ChapterSourceUpdate, SyntheticSoundCreate, LocalSoundCreate, SoundMetadataWrite, MusicMetadataWrite, ProviderPreferencesWrite, PlanningRatesWrite, CharacterCreate, CharacterUpdate, CharacterReferenceUpdate, ReferenceItemWrite, CharacterProfileWrite, CharacterAliasWrite, Plan, PlanRevisionWrite, JobCreate, BatchJobCreate, RetryRequest, StoryFactWrite, StoryFactUpdate, OverlapDecisionWrite, StoryEntityCreate, StoryEntityLinkWrite, ProposalAccept
 from ..schemas import MAX_CHAPTER_NUMBER
 from ..providers.director import configured_director, abridge_plan, IndexedAnnotations, validate_indexed_batch, preserves_full_source
@@ -498,6 +498,125 @@ async def upload_image(novel_id: int, file: UploadFile = File(...), name: str = 
         require(db, Novel, novel_id)
         image = ImageAsset(novel_id=novel_id, name=name, path=path)
         db.add(image); db.commit(); return obj(image)
+
+class PaidSceneCandidateRequest(BaseModel):
+    scene_id: UUID
+    expected_revision: int = Field(ge=0)
+    estimate_token: str = Field(pattern=r'^[0-9a-f]{64}$')
+    max_cost: Decimal = Field(ge=0,le=1000000,max_digits=13,decimal_places=6)
+    paid_confirmed: bool = False
+
+
+def paid_scene_candidate_inputs(db,chapter_id,scene_id,revision):
+    chapter=require(db,Chapter,chapter_id)
+    if chapter.plan_revision!=revision:raise HTTPException(409,'The plan changed; save and request a new estimate')
+    if not chapter.plan:raise HTTPException(400,'Save a production plan first')
+    plan=Plan.model_validate_json(chapter.plan)
+    scene=next((item for item in plan.scenes if item.timeline_id==scene_id),None)
+    if not scene:raise HTTPException(404,'Scene not found in the saved plan')
+    prefs=provider_selections(db)
+    try:settings=configured_image_settings(prefs['image'],prefs['local_config']);limit=configured_monthly_limit()
+    except ValueError as exc:raise HTTPException(400,'Check the image provider and monthly budget configuration') from exc
+    if settings.provider not in ('openai','runpod'):raise HTTPException(400,'Select a paid OpenAI or RunPod image provider')
+    if not scene.visual_prompt.strip() or len(scene.visual_prompt)>8000:raise HTTPException(400,'The scene image prompt must contain 1 to 8,000 characters')
+    if settings.provider=='openai' and scene.reference_item_id is not None:raise HTTPException(400,'OpenAI image generation does not support the selected reference conditioning')
+    references=snapshot_references(db,chapter,plan.model_copy(update={'scenes':[scene]}),settings,{0}) if scene.reference_item_id else {}
+    reference=references.get(str(scene_id))
+    binding={'chapter_id':chapter_id,'scene_id':str(scene_id),'plan_revision':revision,'prompt':scene.visual_prompt,
+             'settings':settings.model_dump(mode='json'),'reference':reference,'monthly_limit_micros':limit}
+    token=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    return chapter,settings,binding,token
+
+
+def public_scene_candidate(attempt):
+    return {'token':attempt.token,'chapter_id':attempt.chapter_id,'scene_id':attempt.scene_id,'plan_revision':attempt.plan_revision,
+            'provider':attempt.provider,'status':attempt.status,'asset_id':attempt.asset_id,'remote_id':attempt.remote_id,
+            'estimate_micros':attempt.estimate_micros,'note':'Actual provider charges may differ from the estimate.'}
+
+@app.get('/api/chapters/{chapter_id}/paid-scene-candidates/estimate')
+def estimate_paid_scene_candidate(chapter_id:int,scene_id:UUID,expected_revision:int=Query(ge=0)):
+    with Session() as db:
+        _,settings,binding,token=paid_scene_candidate_inputs(db,chapter_id,scene_id,expected_revision)
+        return {'estimate_token':token,'estimate_micros':settings.price_micros,'monthly_limit_micros':binding['monthly_limit_micros'],
+                'monthly_reserved_micros':monthly_reserved(db),'provider':settings.provider,
+                'note':'This is an estimate; provider and infrastructure charges may differ.'}
+
+@app.get('/api/paid-scene-candidates/{token}')
+def get_paid_scene_candidate(token:UUID):
+    with Session() as db:
+        attempt=db.get(PaidSceneCandidateAttempt,str(token))
+        if not attempt:raise HTTPException(404,'Paid candidate not found')
+        return public_scene_candidate(attempt)
+
+@app.post('/api/chapters/{chapter_id}/paid-scene-candidates',status_code=202)
+def start_paid_scene_candidate(chapter_id:int,data:PaidSceneCandidateRequest,idempotency_key:UUID=Header(alias='Idempotency-Key')):
+    from PIL import Image
+    from ..providers.image import image_provider, ImageSettings
+    token=str(idempotency_key)
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        previous=db.get(PaidSceneCandidateAttempt,token)
+        if previous:
+            if previous.chapter_id!=chapter_id or previous.scene_id!=str(data.scene_id) or previous.plan_revision!=data.expected_revision or previous.estimate_token!=data.estimate_token:
+                raise HTTPException(409,'This recovery key was used for different candidate inputs')
+            return public_scene_candidate(previous)
+        if not data.paid_confirmed:raise HTTPException(400,'Review and explicitly confirm the paid candidate estimate')
+        if not paid_generation_enabled():raise HTTPException(403,'Paid generation is disabled')
+        chapter,settings,binding,estimate=paid_scene_candidate_inputs(db,chapter_id,data.scene_id,data.expected_revision)
+        if estimate!=data.estimate_token:raise HTTPException(409,'Candidate inputs or pricing changed; request a new estimate')
+        if not os.environ.get('OPENAI_API_KEY' if settings.provider=='openai' else 'RUNPOD_API_KEY'):raise HTTPException(400,'Configure the selected image provider credential on the backend')
+        if dollars_to_micros(data.max_cost)<settings.price_micros:raise HTTPException(400,'Candidate limit is below its estimate')
+        if monthly_reserved(db)+settings.price_micros>binding['monthly_limit_micros']:raise HTTPException(400,'Monthly reservation limit is too low')
+        binding['settings']['seed_variant']=idempotency_key.int%1000000000+1
+        attempt=PaidSceneCandidateAttempt(token=token,chapter_id=chapter_id,scene_id=str(data.scene_id),plan_revision=data.expected_revision,
+            provider=settings.provider,estimate_token=estimate,estimate_micros=settings.price_micros,
+            monthly_limit_micros=binding['monthly_limit_micros'],request_json=json.dumps(binding),status='intent')
+        db.add(attempt);db.commit();novel_id=chapter.novel_id
+    parent=ROOT/'scene-candidates';folder=parent/token;folder_owned=False
+    try:
+        parent.mkdir(parents=True,exist_ok=True)
+        if parent.is_symlink():raise RuntimeError('Candidate storage is unavailable')
+        folder.mkdir(exist_ok=False);folder_owned=True
+        temporary=folder/'candidate.tmp.png';settings=ImageSettings.model_validate(binding['settings']);reference=binding['reference']
+        reference_path=None
+        if reference:
+            reference_path=(ROOT/reference['path']).resolve()
+            if not reference_path.is_relative_to(ROOT) or not reference_path.is_file() or hashlib.sha256(reference_path.read_bytes()).hexdigest()!=reference['sha256']:
+                raise RuntimeError('The reference snapshot is unavailable')
+        def submitted(remote_id):
+            with Session() as db:
+                current=db.get(PaidSceneCandidateAttempt,token)
+                if not current or current.remote_id:raise RuntimeError('Candidate submission state changed')
+                current.remote_id=remote_id;current.status='submitted';db.commit()
+        with provider_slot('image'):
+            provider=image_provider(settings)
+            if settings.provider=='runpod':provider.generate(binding['prompt'],temporary,lambda:None,on_submitted=submitted,reference=reference_path)
+            else:provider.generate(binding['prompt'],temporary,lambda:None)
+        raw=temporary.read_bytes()
+        if not raw or len(raw)>20*1024*1024:raise ValueError('Invalid candidate size')
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.format!='PNG' or source.width*source.height>16777216:raise ValueError('Invalid candidate image')
+            source.load();normalized=io.BytesIO();source.convert('RGB').save(normalized,format='PNG');content=normalized.getvalue()
+        dest=ROOT/'novels'/str(novel_id)/'illustrations';dest.mkdir(parents=True,exist_ok=True)
+        if dest.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+        target=dest/(hashlib.sha256(content).hexdigest()+'.png')
+        if target.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+        with tempfile.NamedTemporaryFile(dir=dest,suffix='.tmp',delete=False) as output:temp=Path(output.name);output.write(content)
+        try:temp.replace(target)
+        finally:temp.unlink(missing_ok=True)
+        with Session() as db:
+            current=db.get(PaidSceneCandidateAttempt,token)
+            if not current or current.status not in ('intent','submitted'):raise RuntimeError('Candidate state changed')
+            asset=ImageAsset(novel_id=novel_id,name=f'Paid scene candidate {str(data.scene_id)[:8]}',path=str(target.relative_to(ROOT)))
+            db.add(asset);db.flush();current.asset_id=asset.id;current.status='completed';db.commit();return public_scene_candidate(current)
+    except Exception as exc:
+        logging.warning('Paid scene candidate failed: %s',type(exc).__name__)
+        with Session() as db:
+            current=db.get(PaidSceneCandidateAttempt,token)
+            if current and current.status!='completed':current.status='uncertain';db.commit()
+        raise HTTPException(502,'Candidate request may be billable. Check its recovery record and provider history; it will not be resubmitted automatically.') from exc
+    finally:
+        if folder_owned:(folder/'candidate.tmp.png').unlink(missing_ok=True)
 
 class LocalSceneCandidateRequest(BaseModel):
     scene_id: UUID
@@ -2451,6 +2570,7 @@ def usage():
         directors = list(db.scalars(select(PaidDirectorAttempt).order_by(PaidDirectorAttempt.reviewed_at.is_not(None),PaidDirectorAttempt.created_at.asc()).limit(100)))
         sounds = list(db.scalars(select(PaidSoundAttempt).order_by(PaidSoundAttempt.reviewed_at.is_not(None),PaidSoundAttempt.created_at.asc()).limit(100)))
         references = list(db.execute(select(PaidReferenceAttempt,ReferenceGenerationJob.status).join(ReferenceGenerationJob,ReferenceGenerationJob.id==PaidReferenceAttempt.job_id).order_by(PaidReferenceAttempt.reviewed_at.is_not(None),PaidReferenceAttempt.created_at.asc()).limit(100)))
+        candidates = list(db.scalars(select(PaidSceneCandidateAttempt).order_by(PaidSceneCandidateAttempt.reviewed_at.is_not(None),PaidSceneCandidateAttempt.created_at.asc()).limit(100)))
         clones = list(db.scalars(select(VoiceCloneAttempt).order_by(VoiceCloneAttempt.reviewed_at.is_not(None),VoiceCloneAttempt.created_at.asc()).limit(100)))
         linked_rows = dict(db.execute(select(ProviderAttempt.legacy_reservation_id,ProviderAttempt.id).where(
             ProviderAttempt.legacy_reservation_id.in_([row.id for row in rows]))).all()) if rows else {}
@@ -2469,6 +2589,7 @@ def usage():
         unknown+=int(db.scalar(select(func.count()).select_from(PaidSoundAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(PaidReferenceAttempt)) or 0)
         unknown+=int(db.scalar(select(func.count()).select_from(VoiceCloneAttempt)) or 0)
+        unknown+=int(db.scalar(select(func.count()).select_from(PaidSceneCandidateAttempt)) or 0)
         estimated=int(db.scalar(select(func.coalesce(func.sum(ProviderAttempt.estimate_micros),0)).where(ProviderAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(UsageReservation.amount_micros),0)).where(UsageReservation.created_at>=start,UsageReservation.id.not_in(linked))) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidVoicePreviewAttempt.estimate_micros),0)).where(PaidVoicePreviewAttempt.created_at>=start)) or 0)
@@ -2476,6 +2597,7 @@ def usage():
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidSoundAttempt.estimate_micros),0)).where(PaidSoundAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidReferenceAttempt.estimate_micros),0)).where(PaidReferenceAttempt.created_at>=start)) or 0)
         estimated+=int(db.scalar(select(func.coalesce(func.sum(VoiceCloneAttempt.estimate_micros),0)).where(VoiceCloneAttempt.created_at>=start)) or 0)
+        estimated+=int(db.scalar(select(func.coalesce(func.sum(PaidSceneCandidateAttempt.estimate_micros),0)).where(PaidSceneCandidateAttempt.created_at>=start)) or 0)
         return {'monthly_reserved_micros': monthly_reserved(db), 'monthly_estimated_micros':estimated,
                 'monthly_known_confirmed_micros':known, 'monthly_unknown_charge_count':unknown,
                 'lifetime_known_confirmed_micros':lifetime_known,
@@ -2488,13 +2610,14 @@ def usage():
                                         *({'kind':'director','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in directors),
                                         *({'kind':'sound','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in sounds),
                                         *({'kind':'reference','id':str(a.job_id),'status':status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a,status in references),
-                                        *({'kind':'voice_clone','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in clones)]}
+                                        *({'kind':'voice_clone','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at} for a in clones),
+                                        *({'kind':'scene_candidate','id':a.token,'status':a.status,'estimate_micros':a.estimate_micros,'reviewed_at':a.reviewed_at,'remote_id':a.remote_id} for a in candidates)]}
 
 class ExposureReview(BaseModel):
     checked_provider: Literal[True]
 
 @app.post('/api/usage/exposure/{kind}/{identifier}/review')
-def review_exposure(kind: Literal['attempt','reservation','voice_preview','director','sound','reference'], identifier: str, data: ExposureReview):
+def review_exposure(kind: Literal['attempt','reservation','voice_preview','director','sound','reference','scene_candidate'], identifier: str, data: ExposureReview):
     """Acknowledge a checked estimate without claiming a provider-confirmed charge."""
     with Session() as db:
         db.execute(text('BEGIN IMMEDIATE'))
@@ -2515,12 +2638,12 @@ def review_exposure(kind: Literal['attempt','reservation','voice_preview','direc
         else:
             try: key=str(UUID(identifier))
             except ValueError as exc: raise HTTPException(404,'Exposure not found') from exc
-            model={'voice_preview':PaidVoicePreviewAttempt,'director':PaidDirectorAttempt,'sound':PaidSoundAttempt}[kind]
+            model={'voice_preview':PaidVoicePreviewAttempt,'director':PaidDirectorAttempt,'sound':PaidSoundAttempt,'scene_candidate':PaidSceneCandidateAttempt}[kind]
             record=require(db,model,key)
             if kind=='voice_preview' and record.confirmed_micros is not None: raise HTTPException(409,'This preview already has a provider-reported charge')
             if kind=='voice_preview' and record.recovery_until and record.recovery_until>datetime.now(timezone.utc).replace(tzinfo=None):
                 raise HTTPException(409,'Wait until preview retrieval is inactive before reviewing its exposure')
-            if record.status=='intent' and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
+            if record.status in ('intent','submitted') and record.created_at > datetime.now(timezone.utc).replace(tzinfo=None)-timedelta(hours=24):
                 raise HTTPException(409,'This request may still be running. Check again later before reviewing it.')
         if record.reviewed_at is None:
             record.reviewed_at=datetime.now(timezone.utc).replace(tzinfo=None);db.commit()

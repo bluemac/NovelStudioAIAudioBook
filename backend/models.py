@@ -405,6 +405,24 @@ class PaidReferenceAttempt(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
+class PaidSceneCandidateAttempt(Base):
+    """Durable intent for one explicitly approved standalone image request."""
+    __tablename__ = 'paid_scene_candidate_attempts'
+    token: Mapped[str] = mapped_column(String(36), primary_key=True)
+    chapter_id: Mapped[int] = mapped_column(ForeignKey('chapters.id'), index=True)
+    scene_id: Mapped[str] = mapped_column(String(36))
+    plan_revision: Mapped[int] = mapped_column(Integer)
+    provider: Mapped[str] = mapped_column(String(30))
+    estimate_token: Mapped[str] = mapped_column(String(64))
+    estimate_micros: Mapped[int] = mapped_column(Integer)
+    monthly_limit_micros: Mapped[int] = mapped_column(Integer)
+    request_json: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default='intent')
+    remote_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    asset_id: Mapped[int | None] = mapped_column(ForeignKey('image_assets.id'), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
 class PlanRevision(Base):
     __tablename__ = 'plan_revisions'
     __table_args__ = (UniqueConstraint('chapter_id', 'version', name='uq_plan_revision_version'),)

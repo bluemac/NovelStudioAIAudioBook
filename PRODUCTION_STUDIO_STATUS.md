@@ -1,6 +1,6 @@
 # Production Studio upgrade status
 
-This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. No production database migration is required for the changes below. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
+This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. Migration 0086 adds paid scene-candidate records. It has been tested against an isolated database; the active production database has not been migrated. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
 
 ## Implemented
 
@@ -8,7 +8,7 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 
 - Production Studio offers a chapter and searchable scene browser, a rendered-video preview when a completed job is available, a properties inspector, and scene, animation, speech, sound, music and subtitle lanes. It labels planned timing and stale rendered revisions, and connects the playhead and scene selection to measured playback when the timeline exists.
 - Scene and speech fields, timing offsets and selected asset IDs are edited in the existing plan; inspector selections can request scene images, speech, animation and supported local sound variations; save, discard and in-memory undo/redo are provided. Existing advanced editing and generation controls remain below the workspace.
-- A standalone scene illustration candidate can be generated with local ComfyUI or mock, previewed and explicitly applied; uploads can also be previewed before application. The candidate request retains a recovery token and does not automatically repeat uncertain submissions. Paid OpenAI and RunPod candidate generation is unavailable; use the approved episode workflow for those providers. Scene-level animation regeneration can be selected in the inspector; an approved allocation must include the scene. Existing provider approval and rendering controls remain responsible for subsequent generation.
+- A standalone scene illustration candidate can be generated with local ComfyUI or mock, previewed and explicitly applied; uploads can also be previewed before application. The candidate request retains a recovery token and does not automatically repeat uncertain submissions. OpenAI and RunPod candidates require an estimate and explicit approval; durable intent and monthly reservations are recorded before dispatch, and uncertain requests are not automatically resubmitted. Scene-level animation regeneration can be selected in the inspector; an approved allocation must include the scene. Existing provider approval and rendering controls remain responsible for subsequent generation.
 - Character reference images can be uploaded and a chapter-valid approved reference designated as primary. Existing references are retained; eligible new Autopilot work prefers that primary. Affected-scene inspection uses chapter-scoped character identities and aliases; it does not alter existing media.
 - Completed Autopilot runs link to Production Studio. For paid animation, compatible earlier clips from completed jobs in the same chapter can be reused when their complete request identity, durable provider attempt and cache integrity match. A current attempt, including an uncertain one, takes precedence. The job timeline records prior job IDs; generated media is still probed before use. Estimates can conservatively include the cost of work subsequently reused.
 
@@ -33,7 +33,7 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 | AC-11 | Implemented with explicit two-step authorization | Selected affected scenes can be prepared across chapters atomically, then open the preselected existing-project Autopilot workflow to estimate and queue eligible work. Unchanged completed chapters can be reused. |
 | AC-12 | Partial | Existing reference conditioning and animation pipeline remain; end-to-end replacement workflow needs verification. |
 | AC-13 | Partial | Direct image assignment is implemented; selective animation from it still uses existing advanced production controls and needs integration verification. |
-| AC-14 | Partial | A standalone local or mock illustration candidate can be previewed and applied; scene-level animation, speech and sound regeneration use episode jobs. Standalone paid illustration and animation candidates are unavailable. |
+| AC-14 | Partial | A standalone local or mock illustration candidate can be previewed and applied; scene-level animation, speech and sound regeneration use episode jobs. Standalone OpenAI and RunPod illustration candidates have offline-tested approval and recovery records; standalone animation candidates are unavailable. |
 | AC-15 | Partial; offline verified | Compatible paid animation cache reuse and a conservative scope estimate are available; broader dependency-aware estimates remain. |
 | AC-16 | Existing validation retained | Existing plan and timing validation; end-to-end real media validation pending. |
 | AC-17 | Existing history retained | Prior immutable jobs remain; new editing does not overwrite completed renders. |
@@ -48,8 +48,13 @@ The supplied UI handoff README and all 16 illustrative screens were reviewed. De
 
 ## Verification and limitations
 
-Focused offline verification: 49 tests passed, including character references, identity-aware affected scenes, animation reuse and approvals, local creative-proposal validation, mocked reassembly, Director, voice and RunPod adapter fixtures. The frontend production build passed; Vite reports a large-bundle warning. The full CI suite and GitHub CI for these uncommitted changes have not been run. No actual provider interoperability, audiovisual quality, final playback or character consistency is established by these checks.
+Focused offline verification: 49 tests passed, including character references, identity-aware affected scenes, animation reuse and approvals, local creative-proposal validation, mocked reassembly, Director, voice and RunPod adapter fixtures. The frontend production build passed; Vite reports a large-bundle warning. The full CI suite for the subsequent paid-candidate changes has not been run. GitHub CI passed for commit `b54bf36` before those changes. No actual provider interoperability, audiovisual quality, final playback or character consistency is established by these checks.
 
-Standalone local candidate requests use the API process and are not resumed after a server restart; an uncertain recovery record must be reviewed before another request. No paid provider is dispatched by this candidate path.
+Standalone local candidate requests use the API process and are not resumed after a server restart; an uncertain recovery record must be reviewed before another request. The local path does not dispatch paid providers; the separate paid path requires explicit approval and retains uncertain reservations.
 
 The image conditioning implementation supports at most one reference per scene where the selected provider supports it; other characters need descriptions or a supplied complete scene illustration. A primary reference does not by itself modify existing plans or completed videos. Selected affected scenes can be prepared across chapters; the batch operation saves plan revisions but users must separately start Autopilot and authorize generation. Future live acceptance should use an authorized original story, check approved costs first, and verify playback, lip sync, captions, reference consistency, asset reuse and actual provider charges.
+
+
+The standalone paid candidate feature requires migration `0086` before use. Tests have used isolated databases only. Applying this migration to the active installation and testing provider interoperability require a separate authorized live acceptance step. RunPod remote IDs are retained for manual provider review; the app does not yet retrieve an uncertain candidate from its remote ID.
+
+Paid candidate follow-up: six focused offline checks passed, including the isolated migration, paid approval, monthly reservation visibility, duplicate prevention and RunPod remote-ID retention. No live provider request was made.
