@@ -12,6 +12,22 @@ from backend.services.animation_candidates import snapshot_animation_candidates
 from backend.providers.video import local_http,runpod_hailuo
 
 
+@pytest.fixture(autouse=True)
+def clean_candidate_reservations():
+    # The suite shares one isolated database; synthetic paid attempts must not
+    # consume the monthly budget of unrelated tests that run afterward.
+    from sqlalchemy import delete, select
+    from backend.models import PaidAnimationCandidateAttempt
+    with Session() as db:
+        existing = set(db.scalars(select(PaidAnimationCandidateAttempt.token)))
+    yield
+    with Session() as db:
+        created = set(db.scalars(select(PaidAnimationCandidateAttempt.token))) - existing
+        if created:
+            db.execute(delete(PaidAnimationCandidateAttempt).where(PaidAnimationCandidateAttempt.token.in_(created)))
+            db.commit()
+
+
 def test_paid_animation_candidate_approval_preview_and_exact_reuse(client,monkeypatch):
     for key,value in {'VIDEO_PROVIDER':'runpod_hailuo','MONTHLY_BUDGET_USD':'5','RUNPOD_VIDEO_6S_MAX_COST_USD':'0.20',
         'RUNPOD_VIDEO_10S_MAX_COST_USD':'0.40','NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'fixture'}.items():monkeypatch.setenv(key,value)
