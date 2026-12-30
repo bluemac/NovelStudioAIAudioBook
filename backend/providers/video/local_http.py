@@ -60,7 +60,7 @@ def validate_image(path: Path) -> bytes:
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc: raise ValueError('Video source must be a valid PNG') from exc
     return data
 
-def probe_video(path: Path, expected: float, require_silent: bool = False):
+def probe_video(path: Path, expected: float, require_silent: bool = False, upper_tolerance: float = 0.001):
     import json, math
     try:
         result = subprocess.run([os.environ.get('FFPROBE','ffprobe'), '-v','error','-protocol_whitelist','file,pipe', '-show_entries','format=duration:stream=codec_type,width,height', '-of','json',str(path)],capture_output=True,text=True,check=True,timeout=30)
@@ -71,7 +71,7 @@ def probe_video(path: Path, expected: float, require_silent: bool = False):
         if require_silent and any(stream.get('codec_type')=='audio' for stream in streams):
             raise ValueError('Generated animation must not contain an audio track')
         videos=[stream for stream in streams if stream.get('codec_type')=='video']
-        if not math.isfinite(seconds) or (seconds > expected + 0.001 or seconds < expected - 0.15) or len(videos)!=1 or not 0 < videos[0].get('width',0) <= 4096 or not 0 < videos[0].get('height',0) <= 4096:
+        if not math.isfinite(seconds) or (seconds > expected + upper_tolerance or seconds < expected - 0.15) or len(videos)!=1 or not 0 < videos[0].get('width',0) <= 4096 or not 0 < videos[0].get('height',0) <= 4096:
             raise ValueError('Video dimensions or duration do not match')
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         raise RuntimeError('Video service returned an invalid or incorrectly timed video') from exc

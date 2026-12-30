@@ -499,6 +499,87 @@ async def upload_image(novel_id: int, file: UploadFile = File(...), name: str = 
         image = ImageAsset(novel_id=novel_id, name=name, path=path)
         db.add(image); db.commit(); return obj(image)
 
+class LocalSceneCandidateRequest(BaseModel):
+    scene_id: UUID
+    expected_revision: int = Field(ge=0)
+
+
+def scene_candidate_record(token: UUID):
+    folder=ROOT/'scene-candidates'/str(token);record=folder/'record.json'
+    if folder.is_symlink() or record.is_symlink() or not record.is_file():raise HTTPException(404,'Scene candidate not found')
+    try:
+        data=json.loads(record.read_text(encoding='utf-8'))
+        if data.get('token')!=str(token):raise ValueError('Invalid record')
+        return data
+    except (OSError,ValueError,TypeError) as exc:raise HTTPException(500,'Scene candidate status is unavailable') from exc
+
+@app.get('/api/scene-candidates/{token}')
+def get_scene_candidate(token: UUID):
+    return scene_candidate_record(token)
+
+@app.post('/api/chapters/{chapter_id}/scene-candidates', status_code=201)
+def generate_local_scene_candidate(chapter_id:int,data:LocalSceneCandidateRequest,idempotency_key:UUID=Header(alias='Idempotency-Key')):
+    """Generate one local illustration without rendering or paid submissions."""
+    from PIL import Image
+    from ..providers.image import image_provider
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        if chapter.plan_revision!=data.expected_revision:raise HTTPException(409,'The plan changed; save and reload before generating a candidate')
+        if not chapter.plan:raise HTTPException(400,'Save a production plan first')
+        plan=Plan.model_validate_json(chapter.plan);scene=next((item for item in plan.scenes if item.timeline_id==data.scene_id),None)
+        if not scene:raise HTTPException(404,'Scene not found in the saved plan')
+        prefs=provider_selections(db)
+        try:settings=configured_image_settings(prefs['image'],prefs['local_config'])
+        except ValueError as exc:raise HTTPException(400,'Check image provider configuration') from exc
+        if settings.provider not in ('mock','comfyui'):
+            raise HTTPException(403,'Standalone candidates support mock and local ComfyUI only. Paid image providers require the existing approved episode workflow.')
+        if settings.provider=='mock' and scene.reference_item_id is not None:
+            raise HTTPException(400,'Mock artwork cannot condition on a character reference')
+        references=snapshot_references(db,chapter,plan.model_copy(update={'scenes':[scene]}),settings,{0}) if scene.reference_item_id is not None else {}
+        reference=references.get(str(scene.timeline_id));novel_id=chapter.novel_id
+        prompt=scene.visual_prompt
+    root=ROOT/'scene-candidates';root.mkdir(parents=True,exist_ok=True)
+    if root.is_symlink():raise HTTPException(500,'Candidate storage is unavailable')
+    folder=root/str(idempotency_key)
+    try:folder.mkdir()
+    except FileExistsError as exc:raise HTTPException(409,'This candidate may already have started. Check its status before trying again.') from exc
+    record={'token':str(idempotency_key),'chapter_id':chapter_id,'scene_id':str(data.scene_id),'plan_revision':data.expected_revision,
+            'provider':settings.provider,'status':'running','asset_id':None,'note':'Mock artwork is a placeholder.' if settings.provider=='mock' else 'Local ComfyUI output is unverified until reviewed.'}
+    record_path=folder/'record.json';record_path.write_text(json.dumps(record),encoding='utf-8')
+    generated=folder/'candidate.tmp.png'
+    try:
+        settings=settings.model_copy(update={'seed_variant':idempotency_key.int % 1000000000 + 1})
+        with provider_slot('comfyui' if settings.provider=='comfyui' else 'image'):
+            if reference:
+                reference_path=(ROOT/reference['path']).resolve()
+                if not reference_path.is_relative_to(ROOT) or not reference_path.is_file() or hashlib.sha256(reference_path.read_bytes()).hexdigest()!=reference['sha256']:
+                    raise RuntimeError('The reference snapshot is unavailable')
+                image_provider(settings).generate(prompt,generated,lambda:None,reference=reference_path)
+            else:image_provider(settings).generate(prompt,generated,lambda:None)
+        raw=generated.read_bytes()
+        if not raw or len(raw)>20*1024*1024:raise ValueError('Invalid candidate size')
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.format!='PNG' or source.width*source.height>16777216:raise ValueError('Invalid candidate image')
+            source.load();normalized=io.BytesIO();source.convert('RGB').save(normalized,format='PNG');content=normalized.getvalue()
+        dest_dir=ROOT/'novels'/str(novel_id)/'illustrations';dest_dir.mkdir(parents=True,exist_ok=True)
+        if dest_dir.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+        target=dest_dir/(hashlib.sha256(content).hexdigest()+'.png')
+        if target.is_symlink():raise RuntimeError('Illustration storage is unavailable')
+        with tempfile.NamedTemporaryFile(dir=dest_dir,suffix='.tmp',delete=False) as tmp:
+            temporary=Path(tmp.name);tmp.write(content)
+        try:temporary.replace(target)
+        finally:temporary.unlink(missing_ok=True)
+        with Session() as db:
+            asset=ImageAsset(novel_id=novel_id,name=f'Scene candidate {str(data.scene_id)[:8]}',path=str(target.relative_to(ROOT)))
+            db.add(asset);db.commit();record['asset_id']=asset.id
+        record['status']='completed';record_path.write_text(json.dumps(record),encoding='utf-8');return record
+    except Exception as exc:
+        logging.warning('Local scene candidate failed: %s',type(exc).__name__)
+        record['status']='failed';record['note']='The local request failed or its outcome is uncertain. Check the image library and local service before starting another.'
+        record_path.write_text(json.dumps(record),encoding='utf-8')
+        raise HTTPException(502,record['note']) from exc
+    finally:generated.unlink(missing_ok=True)
+
 @app.get('/api/images/{image_id}/file')
 def image_file(image_id: int):
     with Session() as db:
@@ -1115,6 +1196,16 @@ class PaidDirectorCreate(BaseModel):
 def paid_director_quote(db, chapter, mode, autopilot_context=False):
     novel=require(db,Novel,chapter.novel_id)
     context=context_for_chapter(db,chapter,include_autopilot_proposals=autopilot_context)
+    # Supply only unambiguous, chapter-valid cast names actually mentioned in
+    # this source. This also binds the approved quote to the cast snapshot.
+    from ..agents.continuity.memory import mentions_subject
+    cast_names={c.id:c.name for c in db.scalars(select(Character).where(Character.novel_id==chapter.novel_id))}
+    for alias,ids in name_index(db,chapter.novel_id,chapter.number).items():
+        if len(ids)==1 and mentions_subject(chapter.text,alias):
+            canonical=cast_names.get(next(iter(ids)))
+            if canonical:
+                context.append({'category':'character','subject':alias,'content':'Existing cast member',
+                                'known_cast_canonical':canonical})
     try:
         preferences=provider_selections(db)
         selected=(preferences['director'] or os.environ.get('DIRECTOR_PROVIDER','mock')).lower()
@@ -1288,6 +1379,36 @@ def analyze_chapter(chapter_id: int, mode: Literal['preserve','abridged'] = 'pre
         if mode=='preserve':
             save_director_proposals(db,chapter,getattr(director,'generated_facts',[]));db.commit()
         return plan
+class CreativeEditRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    scene_id: UUID
+    instruction: str = Field(min_length=1, max_length=1000)
+
+@app.post('/api/chapters/{chapter_id}/creative-proposal')
+def creative_proposal(chapter_id:int,data:CreativeEditRequest):
+    from ..services.creative_edit import propose_scene
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        if chapter.plan_revision!=data.expected_revision: raise HTTPException(409,'The plan changed; reload before requesting a suggestion.')
+        if not chapter.plan: raise HTTPException(400,'Save a production plan first.')
+        plan=Plan.model_validate_json(chapter.plan)
+        scene=next((item for item in plan.scenes if item.timeline_id==data.scene_id),None)
+        if scene is None: raise HTTPException(404,'Scene not found in the saved plan.')
+        novel=require(db,Novel,chapter.novel_id);style=novel.style
+        preferences=provider_selections(db)
+        provider=(preferences['director'] or os.environ.get('DIRECTOR_PROVIDER','mock')).lower()
+        if provider not in ('ollama','local_chat'):
+            raise HTTPException(400,'Select and configure an Ollama or local chat Director for creative suggestions. Paid Directors are not supported by this action.')
+        try: director=configured_director(provider,preferences['local_config'])
+        except ValueError as exc: raise HTTPException(400,str(exc)) from exc
+    try:
+        with provider_slot('director'): proposal=propose_scene(director,scene,style,data.instruction)
+    except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+    except Exception as exc:
+        logging.warning('Creative proposal failed: %s',type(exc).__name__)
+        raise HTTPException(502,'The local Director could not create a suggestion; check its configuration and try again.') from exc
+    return {'chapter_id':chapter_id,'scene_id':str(data.scene_id),'plan_revision':data.expected_revision,'proposal':proposal.model_dump(exclude_none=True)}
+
 class AutomaticDialogueRequest(BaseModel):
     expected_revision:int=Field(ge=0,le=9223372036854775806)
     plan:Plan
@@ -1636,7 +1757,106 @@ def chapter_available_references(chapter_id: int):
 def list_character_references(character_id: int):
     with Session() as db:
         require(db, Character, character_id)
-        return [obj(item) for item in db.scalars(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id == character_id).order_by(CharacterReferenceItem.id))]
+        primary=db.get(CharacterReference,character_id)
+        return [{**obj(item),'is_primary':bool(primary and primary.image_asset_id==item.image_asset_id)}
+                for item in db.scalars(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id == character_id).order_by(CharacterReferenceItem.id))]
+
+class PrimaryReferenceWrite(BaseModel):
+    item_id:int=Field(gt=0)
+    expected_revision:int=Field(ge=0)
+
+@app.put('/api/characters/{character_id}/primary-reference')
+def set_primary_reference(character_id:int,data:PrimaryReferenceWrite):
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        character=require(db,Character,character_id)
+        item=require(db,CharacterReferenceItem,data.item_id)
+        if item.character_id!=character.id:raise HTTPException(404,'Reference not found for this character')
+        if item.revision!=data.expected_revision:raise HTTPException(409,'Reference changed; reload before selecting it')
+        if not item.approved or item.start_chapter is None:
+            raise HTTPException(400,'Approve the reference and set its starting chapter first')
+        image=require(db,ImageAsset,item.image_asset_id)
+        if image.novel_id!=character.novel_id:raise HTTPException(400,'Reference image belongs to another project')
+        primary=db.get(CharacterReference,character.id)
+        if primary:primary.image_asset_id=image.id
+        else:db.add(CharacterReference(character_id=character.id,image_asset_id=image.id))
+        db.commit()
+        return {'character_id':character.id,'item_id':item.id,'image_asset_id':image.id}
+
+@app.get('/api/characters/{character_id}/affected-scenes')
+def character_affected_scenes(character_id:int,reference_id:int|None=Query(default=None,gt=0)):
+    with Session() as db:
+        character=require(db,Character,character_id)
+        reference=require(db,CharacterReferenceItem,reference_id) if reference_id is not None else None
+        if reference and reference.character_id!=character.id:raise HTTPException(404,'Reference not found for this character')
+        scenes=[];unavailable=[]
+        for chapter in db.scalars(select(Chapter).where(Chapter.novel_id==character.novel_id).order_by(Chapter.number)):
+            if reference and (reference.start_chapter is None or chapter.number<reference.start_chapter or
+                              (reference.end_chapter is not None and chapter.number>reference.end_chapter)):continue
+            if not chapter.plan:continue
+            try:plan=Plan.model_validate_json(chapter.plan)
+            except ValueError:
+                unavailable.append(chapter.id);continue
+            index=name_index(db,character.novel_id,chapter.number)
+            for scene in plan.scenes:
+                names=[*scene.characters,*[segment.speaker for segment in scene.segments]]
+                if not any(index.get(normalize_name(name))=={character.id} for name in names):continue
+                scenes.append({'chapter_id':chapter.id,'chapter_number':chapter.number,'chapter_title':chapter.title,
+                    'plan_revision':chapter.plan_revision,
+                    'scene_id':str(scene.timeline_id),'description':scene.description,'image_asset_id':scene.image_asset_id,
+                    'reference_item_id':scene.reference_item_id,'animation_planned':bool(scene.animation_priority and scene.animation_prompt)})
+        return {'character_id':character.id,'reference_id':reference_id,'scenes':scenes,'unavailable_chapter_ids':unavailable}
+
+class ReferenceBatchChapter(BaseModel):
+    chapter_id:int=Field(gt=0)
+    expected_revision:int=Field(ge=0)
+    scene_ids:list[UUID]=Field(min_length=1,max_length=100)
+
+class ReferenceBatchPrepare(BaseModel):
+    expected_reference_revision:int=Field(ge=0)
+    chapters:list[ReferenceBatchChapter]=Field(min_length=1,max_length=100)
+    replace_existing:bool=False
+
+@app.post('/api/characters/{character_id}/references/{reference_id}/prepare-batch')
+def prepare_reference_batch(character_id:int,reference_id:int,data:ReferenceBatchPrepare):
+    """Atomically prepare selected plans; paid generation is authorized separately."""
+    with Session() as db:
+        db.execute(text('BEGIN IMMEDIATE'))
+        character=require(db,Character,character_id);ref=require(db,CharacterReferenceItem,reference_id)
+        if ref.character_id!=character.id:raise HTTPException(404,'Reference not found for this character')
+        if ref.revision!=data.expected_reference_revision:raise HTTPException(409,'Reference changed; reload it before preparing scenes')
+        if not ref.approved or ref.start_chapter is None:raise HTTPException(400,'Approve the reference and set its starting chapter first')
+        prefs=provider_selections(db);image_provider=(prefs['image'] or os.environ.get('IMAGE_PROVIDER','mock')).lower()
+        if image_provider not in ('comfyui','runpod'):raise HTTPException(400,'Reference conditioning requires ComfyUI or compatible RunPod image generation')
+        chapter_ids=[item.chapter_id for item in data.chapters]
+        if len(set(chapter_ids))!=len(chapter_ids):raise HTTPException(400,'Each chapter must occur once')
+        prepared=[]
+        for selected in data.chapters:
+            chapter=require(db,Chapter,selected.chapter_id)
+            if chapter.novel_id!=character.novel_id:raise HTTPException(404,'Chapter not found in this novel')
+            if chapter.plan_revision!=selected.expected_revision:raise HTTPException(409,'A chapter plan changed; find affected scenes again')
+            if not chapter.plan:raise HTTPException(400,'A selected chapter has no plan')
+            if chapter.number<ref.start_chapter or (ref.end_chapter is not None and chapter.number>ref.end_chapter):raise HTTPException(400,'Reference is outside a selected chapter range')
+            if len(set(selected.scene_ids))!=len(selected.scene_ids):raise HTTPException(400,'Scene IDs must be distinct')
+            plan=Plan.model_validate_json(chapter.plan);by_id={scene.timeline_id:scene for scene in plan.scenes}
+            index=name_index(db,character.novel_id,chapter.number)
+            for scene_id in selected.scene_ids:
+                scene=by_id.get(scene_id)
+                if not scene or not any(index.get(normalize_name(name))=={character.id} for name in [*scene.characters,*[segment.speaker for segment in scene.segments]]):
+                    raise HTTPException(409,'A selected scene no longer identifies this character; refresh the selection')
+                if scene.parallax_mask_asset_id is not None:raise HTTPException(400,'Remove the parallax mask before replacing its illustration')
+                if (scene.image_asset_id is not None or (scene.reference_item_id is not None and scene.reference_item_id!=ref.id)) and not data.replace_existing:
+                    raise HTTPException(409,'A selected scene has a manual illustration or reference; explicitly confirm replacement')
+                if scene.reference_item_id==ref.id and scene.image_asset_id is None:
+                    raise HTTPException(400,'A selected scene already uses this reference. Use scene regeneration for a fresh variation.')
+                scene.reference_item_id=ref.id;scene.image_asset_id=None
+            serialized=plan.model_dump_json();chapter.plan=serialized;chapter.plan_revision+=1;chapter.status='review'
+            db.add(PlanRevision(chapter_id=chapter.id,version=chapter.plan_revision,plan_json=serialized))
+            prepared.append({'chapter_id':chapter.id,'plan_revision':chapter.plan_revision,'scene_ids':[str(item) for item in selected.scene_ids]})
+        try:db.commit()
+        except IntegrityError as exc:
+            db.rollback();raise HTTPException(409,'A chapter changed while preparing the batch') from exc
+        return {'character_id':character.id,'reference_id':ref.id,'chapters':prepared,'note':'Plans prepared; start Autopilot for the existing project and review its estimates and authorization. No generation was started.'}
 
 def save_reference_item(db, character, data, item=None):
     image = db.get(ImageAsset, data.image_asset_id)
@@ -2368,7 +2588,13 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         if data.expected_plan_revision != chapter.plan_revision or data.animation_estimate_token != token:
             raise HTTPException(409, 'Review and approve the current local animation allocation before generation')
         if not allocation['allocations']: raise HTTPException(400, 'No animation was allocated under the approved limit')
-        animation_snapshot = json.dumps({'settings':video_settings.model_dump(), 'mode':data.animation_mode, 'allocations':allocation['allocations']})
+        allocated_ids = {str(item['scene_id']) for item in allocation['allocations']}
+        if any(str(item) not in allocated_ids for item in data.regenerate_animation_scene_ids):
+            raise HTTPException(400, 'A selected animation scene has no approved allocation; adjust the animation priorities or limits')
+        animation_snapshot = json.dumps({'settings':video_settings.model_dump(), 'mode':data.animation_mode, 'allocations':allocation['allocations'],
+            'regenerate_scene_ids':[str(item) for item in data.regenerate_animation_scene_ids]})
+    elif data.regenerate_animation_scene_ids:
+        raise HTTPException(400, 'Choose and approve an animation allocation before regenerating a scene')
     if data.lip_sync:
         if not data.lip_sync_authorized: raise HTTPException(400, 'Confirm authorization for the synthetic voices and visual assets before using lip sync')
         if not animation_snapshot: raise HTTPException(400, 'Lip sync requires an approved local animation allocation')
@@ -2782,6 +3008,35 @@ def scene_preview(job_id: int, index: int):
     path = episode_output_path(job_id, f'scene-{index:04}.mp4')
     if path is None: raise HTTPException(404, 'Scene preview not found')
     return FileResponse(path, filename=f'scene-{index+1}.mp4', media_type='video/mp4', content_disposition_type='inline')
+
+@app.get('/api/jobs/{job_id}/scenes/{index}/artwork')
+def scene_artwork(job_id:int,index:int):
+    """Serve only verified existing artwork from a completed job; never generate it."""
+    if index<0:raise HTTPException(404,'Scene artwork not found')
+    timeline=job_timeline(job_id)
+    scenes=timeline.get('scenes') if isinstance(timeline,dict) else None
+    if not isinstance(scenes,list) or index>=len(scenes) or not isinstance(scenes[index],dict):raise HTTPException(404,'Scene artwork not found')
+    provenance=scenes[index].get('image_provenance') or {}
+    if not isinstance(provenance,dict):raise HTTPException(404,'Scene artwork not found')
+    with Session() as db:
+        job=require(db,Job,job_id);chapter=require(db,Chapter,job.chapter_id)
+        if provenance.get('source')=='upload':
+            asset_id=provenance.get('asset_id')
+            asset=db.get(ImageAsset,asset_id) if isinstance(asset_id,int) and not isinstance(asset_id,bool) else None
+            if not asset or asset.novel_id!=chapter.novel_id:raise HTTPException(404,'Scene artwork not found')
+            path=ROOT/asset.path
+            if path.is_symlink() or not path.resolve().is_relative_to(ROOT.resolve()) or not path.is_file():raise HTTPException(404,'Scene artwork not found')
+        elif provenance.get('source')=='generated':
+            key=provenance.get('cache_key')
+            if not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{64}',key):raise HTTPException(404,'Scene artwork not found')
+            folder=ROOT/'cache';path=folder/(key+'.png');sidecar=path.with_name(path.name+'.sha256')
+            if folder.is_symlink() or path.is_symlink() or sidecar.is_symlink() or not path.is_file() or not sidecar.is_file():raise HTTPException(404,'Scene artwork not found')
+            try:
+                if path.stat().st_size>25*1024*1024 or hashlib.sha256(path.read_bytes()).hexdigest()+'\n'!=sidecar.read_text(encoding='ascii'):
+                    raise ValueError('Changed cache')
+            except (OSError,UnicodeError,ValueError) as exc:raise HTTPException(409,'Cached scene artwork is unavailable or changed') from exc
+        else:raise HTTPException(404,'Scene artwork not found')
+    return FileResponse(path,media_type='image/png',filename=f'scene-{index+1}.png',content_disposition_type='inline')
 @app.websocket('/api/ws/jobs/{job_id}')
 async def job_socket(ws: WebSocket, job_id: int):
     origin = ws.headers.get('origin')

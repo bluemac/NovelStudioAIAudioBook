@@ -12,10 +12,10 @@ import re
 import os
 from uuid import UUID, uuid5
 from types import SimpleNamespace
-from sqlalchemy import select, update
+from sqlalchemy import select, update, case
 from fastapi import HTTPException
 from ...database.db import ROOT, Session
-from ...models import AutopilotRun, Chapter, Character, CharacterReferenceItem, SoundAsset, Job, Novel, PaidDirectorAttempt, PaidReferenceAttempt, ReferenceGenerationJob, ProviderAttempt
+from ...models import AutopilotRun, Chapter, Character, CharacterReference, CharacterReferenceItem, SoundAsset, Job, Novel, PaidDirectorAttempt, PaidReferenceAttempt, ReferenceGenerationJob, ProviderAttempt
 from ...schemas import Plan, SoundCue
 from ...providers.director import OfflineDirector, preserves_full_source
 from ...schemas import JobCreate
@@ -123,6 +123,17 @@ def reusable_jobs_by_chapter(db, novel_id, settings):
             result[chapter.id]=job
             remaining-=seconds
     return result
+
+def preferred_character_reference(db, character, chapter):
+    """Prefer an explicitly selected, chapter-valid reference without deleting alternatives."""
+    primary=db.get(CharacterReference,character.id)
+    query=select(CharacterReferenceItem).where(CharacterReferenceItem.character_id==character.id,
+        (CharacterReferenceItem.approved==1)|(CharacterReferenceItem.autopilot_authorized==1),
+        CharacterReferenceItem.start_chapter.is_not(None),CharacterReferenceItem.start_chapter<=chapter.number,
+        (CharacterReferenceItem.end_chapter.is_(None))|(CharacterReferenceItem.end_chapter>=chapter.number))
+    if primary:query=query.order_by(case((CharacterReferenceItem.image_asset_id==primary.image_asset_id,0),else_=1),CharacterReferenceItem.id)
+    else:query=query.order_by(CharacterReferenceItem.id)
+    return db.scalar(query)
 
 def characters_requiring_references(db, novel_id, settings):
     """Only prepare references for unillustrated scenes in episodes needing work."""
@@ -418,7 +429,7 @@ def _step(run_id):
                         for name in [*scene.characters,*[seg.speaker for seg in scene.segments if seg.speaker.casefold()!='narrator']]:
                             character=characters.get(name.casefold())
                             if not character: continue
-                            ref=db.scalar(select(CharacterReferenceItem).where(CharacterReferenceItem.character_id==character.id, ((CharacterReferenceItem.approved==1) | (CharacterReferenceItem.autopilot_authorized==1)), CharacterReferenceItem.start_chapter.is_not(None), CharacterReferenceItem.start_chapter<=chapter.number, (CharacterReferenceItem.end_chapter.is_(None) | (CharacterReferenceItem.end_chapter>=chapter.number))).order_by(CharacterReferenceItem.id))
+                            ref=preferred_character_reference(db,character,chapter)
                             if ref: scene.reference_item_id=ref.id; break
                     if not scene.sound_cues:
                         for effect in scene.sound_effects[:2]:

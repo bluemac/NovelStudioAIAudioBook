@@ -15,11 +15,25 @@ def source(path):
     return path
 
 
-def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monkeypatch,tmp_path):
+def test_runpod_duration_tolerance_accepts_small_padding_only(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    from backend.providers.video import local_http
+    def result(seconds):
+        return SimpleNamespace(stdout=json.dumps({'format':{'duration':str(seconds)},
+            'streams':[{'codec_type':'video','width':1152,'height':768}]}))
+    monkeypatch.setattr(local_http.subprocess,'run',lambda *args,**kwargs:result(10.125))
+    local_http.probe_video(tmp_path/'clip.mp4',10,upper_tolerance=0.15)
+    with pytest.raises(RuntimeError): local_http.probe_video(tmp_path/'clip.mp4',10)
+    monkeypatch.setattr(local_http.subprocess,'run',lambda *args,**kwargs:result(10.2))
+    with pytest.raises(RuntimeError): local_http.probe_video(tmp_path/'clip.mp4',10,upper_tolerance=0.15)
+
+
+@pytest.mark.parametrize('asset_host',['video.runpod.ai','image.runpod.ai'])
+def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monkeypatch,tmp_path,asset_host):
     from backend.providers.video import runpod_hailuo as module
     monkeypatch.setattr(module,'paid_generation_enabled',lambda:True)
     monkeypatch.setenv('RUNPOD_API_KEY','fixture-key')
-    monkeypatch.setattr(module,'probe_video',lambda path,duration:None)
+    monkeypatch.setattr(module,'probe_video',lambda path,duration,**kwargs:None)
     original=httpx.Client;calls=[];submitted=[];responses=[];approved=[]
     def handler(request):
         calls.append(request)
@@ -28,8 +42,8 @@ def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monke
             assert base64.b64decode(payload['image']).startswith(b'\x89PNG')
             return httpx.Response(200,json={'id':'remote-123'})
         if '/status/' in request.url.path:
-            return httpx.Response(200,json={'status':'COMPLETED','output':{'result':'https://video.runpod.ai/test/out.mp4?sig=private','cost':0.19}})
-        assert request.url.host=='video.runpod.ai' and 'authorization' not in request.headers
+            return httpx.Response(200,json={'status':'COMPLETED','output':{'result':f'https://{asset_host}/test/out.mp4?sig=private','cost':0.19}})
+        assert request.url.host==asset_host and 'authorization' not in request.headers
         return httpx.Response(200,content=b'\x00\x00\x00\x18ftyp'+b'synthetic')
     monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
     output=tmp_path/'out.mp4'
@@ -53,6 +67,8 @@ def test_video_resume_only_polls_and_rejects_unsafe_url(monkeypatch,tmp_path):
     assert len(calls)==1 and responses==[{'cost':0.2}]
     assert not safe_video_url('https://video.runpod.ai.evil.example/out.mp4')
     assert not safe_video_url('https://video.runpod.ai:444/out.mp4')
+    assert safe_video_url('https://image.runpod.ai/video/result.mp4')
+    assert not safe_video_url('https://image.runpod.ai.evil.example/out.mp4')
 
 
 def test_video_does_not_submit_without_approval_or_retry_timeout(monkeypatch,tmp_path):

@@ -30,11 +30,28 @@ ENDPOINT='minimax-hailuo-2-3-fast'
 logging.getLogger('httpx').setLevel(logging.WARNING)
 
 
+class RunpodVideoError(RuntimeError):
+    """Fixed diagnostics safe to persist without provider payloads or signed URLs."""
+    MESSAGES={
+        'invalid_result':'RunPod returned an invalid video result',
+        'unsupported_location':'RunPod returned an unsupported video location',
+        'download_failed':'RunPod video download failed',
+        'invalid_media':'RunPod returned an invalid MP4',
+        'video_validation':'RunPod video failed local duration or media validation',
+    }
+    def __init__(self,code):
+        self.code=code if code in self.MESSAGES else 'invalid_result'
+        super().__init__(self.MESSAGES[self.code])
+
+
 def safe_video_url(value: str) -> bool:
     if not isinstance(value,str) or len(value)>8192:return False
     try:
         url=urlsplit(value)
-        return (url.scheme=='https' and url.hostname=='video.runpod.ai' and url.port in (None,443)
+        # The model API currently returns image.runpod.ai for some MP4s even
+        # though its examples show video.runpod.ai. Allow only exact RunPod
+        # asset hosts; redirects and credentials remain disallowed.
+        return (url.scheme=='https' and url.hostname in ('video.runpod.ai','image.runpod.ai') and url.port in (None,443)
                 and not url.username and not url.password and not url.fragment and url.path.startswith('/')
                 and not url.path.startswith('//'))
     except ValueError:return False
@@ -87,28 +104,33 @@ class RunpodHailuoProvider:
                     state=status.get('status')
                     if state=='COMPLETED':
                         completed=True;result=status.get('output')
-                        if not isinstance(result,dict):raise RuntimeError('RunPod returned an invalid video result')
+                        if not isinstance(result,dict):raise RunpodVideoError('invalid_result')
                         cost=result.get('cost')
                         if isinstance(cost,bool) or not isinstance(cost,(int,float)) or not math.isfinite(cost) or not 0<=cost<=1_000_000:cost=None
                         # Signed asset URLs are never passed to persistence or logs.
                         on_response({'cost':cost})
                         url=result.get('result')
-                        if not safe_video_url(url):raise RuntimeError('RunPod returned an unsupported video location')
-                        with client.stream('GET',url,headers={'Accept-Encoding':'identity'}) as download:
-                            download.raise_for_status();require_identity_encoding(download,'RunPod video')
-                            chunks=[];size=0
-                            for chunk in download.iter_bytes():
-                                check_cancel();size+=len(chunk)
-                                if size>MAX_VIDEO_BYTES:raise RuntimeError('RunPod video exceeds the size limit')
-                                chunks.append(chunk)
+                        if not safe_video_url(url):raise RunpodVideoError('unsupported_location')
+                        try:
+                            with client.stream('GET',url,headers={'Accept-Encoding':'identity'}) as download:
+                                download.raise_for_status();require_identity_encoding(download,'RunPod video')
+                                chunks=[];size=0
+                                for chunk in download.iter_bytes():
+                                    check_cancel();size+=len(chunk)
+                                    if size>MAX_VIDEO_BYTES:raise RunpodVideoError('invalid_media')
+                                    chunks.append(chunk)
+                        except httpx.HTTPError as exc:
+                            raise RunpodVideoError('download_failed') from exc
                         data=b''.join(chunks)
-                        if len(data)<12 or data[4:8]!=b'ftyp':raise RuntimeError('RunPod returned an invalid MP4')
+                        if len(data)<12 or data[4:8]!=b'ftyp':raise RunpodVideoError('invalid_media')
                         # Never overwrite an existing file or follow an output symlink.
                         created=False
                         try:
                             with output.open('xb') as destination:
                                 created=True;destination.write(data)
-                            probe_video(output,duration);check_cancel()
+                            try: probe_video(output,duration,upper_tolerance=0.15)
+                            except RuntimeError as exc: raise RunpodVideoError('video_validation') from exc
+                            check_cancel()
                         except BaseException:
                             if created:output.unlink(missing_ok=True)
                             raise

@@ -20,13 +20,15 @@ from pydantic import ValidationError
 from sqlalchemy import select, update, case, text, exists
 from sqlalchemy.orm import aliased
 from ..database.db import ROOT, Session
-from ..models import Chapter, Character, Job, Novel, ReferenceGenerationJob, PaidReferenceAttempt, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence, VideoTranscription
+from ..models import Chapter, Character, Job, Novel, ProviderAttempt, ReferenceGenerationJob, PaidReferenceAttempt, CharacterReferenceItem, ImageAsset, RecurringSeries, RecurringOccurrence, VideoTranscription
 from ..services.transcription import claim_transcription, execute_transcription
 from ..providers import media
 from ..providers.voice import VoiceSettings, effective_piper_revision, voice_provider
+from ..providers.openai_realtime_speech import OpenAIRealtimeError
 from ..providers.image import ImageSettings, image_provider, comfy_seed
 from ..providers.video.local_http import LocalVideoSettings, LocalHTTPVideoProvider, probe_video
 from ..providers.video.runway_kling import RunwayOutputHostError
+from ..providers.video.runpod_hailuo import RunpodVideoError
 from ..providers.video.lip_sync import LocalLipSyncSettings, LocalLipSyncProvider
 from ..providers.video.comfy_svd import ComfySVDSettings, ComfySVDProvider
 from ..schemas import Plan
@@ -60,6 +62,37 @@ _active_job: ContextVar[int | None] = ContextVar('active_job', default=None)
 _active_lease: ContextVar[str | None] = ContextVar('active_lease', default=None)
 INPUT_COPY_MARKER = '.novelstudio-input-copy-v1'
 ATTEMPT_MARKER = '.novelstudio-render-attempt-v1'
+
+def compatible_paid_animation(cache, identity, item_key, check_cancel):
+    """Find an identical, completed animation from an earlier job of this chapter.
+
+    Keep the historical job-specific request hashes intact. An existing attempt
+    in the current job always takes precedence, including an uncertain attempt.
+    """
+    job_id = identity['job']
+    with Session() as db:
+        current = db.get(Job, job_id)
+        if not current or db.scalar(select(ProviderAttempt.id).where(
+                ProviderAttempt.job_id == job_id, ProviderAttempt.category == 'video',
+                ProviderAttempt.item_key == item_key).limit(1)):
+            return None
+        prior = list(db.execute(select(Job.id, ProviderAttempt.request_hash).join(
+            ProviderAttempt, ProviderAttempt.job_id == Job.id).where(
+            Job.chapter_id == current.chapter_id, Job.id != job_id, Job.status == 'completed',
+            ProviderAttempt.category == 'video', ProviderAttempt.item_key == item_key,
+            ProviderAttempt.status.in_(['response_received', 'confirmed'])).order_by(Job.id.desc())))
+    for prior_id, request_hash in prior:
+        previous_identity = {**identity, 'job': prior_id}
+        digest = hashlib.sha256(json.dumps(previous_identity, sort_keys=True).encode()).hexdigest()
+        if digest != request_hash: continue
+        candidate = cache / ('video-' + digest + '.mp4')
+        if not candidate.exists() and not candidate.is_symlink(): continue
+        sidecar = candidate.with_name(candidate.name + '.sha256')
+        if not sidecar.is_file() or sidecar.is_symlink(): continue
+        with cache_lock(candidate, check_cancel):
+            ensure_cache_integrity(candidate, 'animation', check_cancel)
+        return candidate, prior_id
+    return None
 
 class PaidVoiceSubmissionUncertain(RuntimeError):
     pass
@@ -134,6 +167,12 @@ def provider_failure_boundary(category: str):
     try:
         yield
     except (InterruptedError, SoundSubmissionUncertain, SoundCacheDamaged, PaidVoiceSubmissionUncertain, RunpodVoiceSubmissionUncertain, PaidReferenceSubmissionUncertain, RunwayOutputHostError):
+        raise
+    except OpenAIRealtimeError as exc:
+        logging.warning('OpenAI Realtime speech failed: %s', exc.code)
+        raise
+    except RunpodVideoError as exc:
+        logging.warning('RunPod video failed after submission: %s', exc.code)
         raise
     except Exception as exc:
         logging.warning('%s provider failed: %s', category, type(exc).__name__)
@@ -569,6 +608,14 @@ def produce_with_inputs(job_id, input_dir):
             run(inputs + ['-filter_complex', ';'.join(filters), '-map', '[a]', '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(mixed_audio)])
             scene_audio = mixed_audio
             d = duration(scene_audio)
+        # Give the video encoder a few frames of trailing silence. Container
+        # rounding and AAC priming can otherwise make a clip end just before
+        # the measured last spoken sample, especially at scene boundaries.
+        padded_audio = folder / f'scene-{si:04}-render-padding.wav'
+        run([FFMPEG, '-loglevel', 'error', '-y', '-i', str(scene_audio),
+             '-af', 'apad=pad_dur=0.125', '-c:a', 'pcm_s16le', str(padded_audio)])
+        scene_audio = padded_audio
+        d = duration(scene_audio)
         for cue in scene.music_clips:
             if cue.offset >= d:
                 raise RuntimeError(f'Scene {si + 1} music clip starts outside the measured scene duration')
@@ -585,6 +632,7 @@ def produce_with_inputs(job_id, input_dir):
         animation_status = 'economy'
         animation_partial = False
         animation_failure_reason = None
+        animation_reused_jobs = []
         covered = 0.0
         paid_animation = bool(video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'))
         if animation and not scene.visual_cuts and not scene.visual_effects and (paid_animation or d <= animation['allocated_seconds']):
@@ -628,9 +676,19 @@ def produce_with_inputs(job_id, input_dir):
                     if paid_video and (temp_video.exists() or temp_video.is_symlink()):
                         raise RuntimeError('A previous temporary animation file needs review before retrying')
                     try:
+                        if (paid_video and si not in regenerated and str(scene.timeline_id) not in animation_snapshot.get('regenerate_scene_ids', [])
+                                and not clip_path.exists() and not clip_path.is_symlink()
+                                and not marker.exists() and not marker.is_symlink()):
+                            item='scene:'+str(scene.timeline_id)+(f':clip:{clip_index}' if clip_index else '')
+                            previous=compatible_paid_animation(cache, video_identity, item, check_asset_cancel)
+                            if previous:
+                                clip_path, prior_job_id = previous
+                                animation_reused_jobs.append(prior_job_id)
                         if clip_path.exists() or clip_path.is_symlink():
                             ensure_cache_integrity(clip_path, 'animation', check_asset_cancel)
-                            probe_video(clip_path, clip_duration, require_silent=True) if video_settings.provider=='runway_kling' else probe_video(clip_path, clip_duration)
+                            if video_settings.provider=='runway_kling': probe_video(clip_path,clip_duration,require_silent=True)
+                            elif video_settings.provider=='runpod_hailuo': probe_video(clip_path,clip_duration,upper_tolerance=0.15)
+                            else: probe_video(clip_path,clip_duration)
                             marker.unlink(missing_ok=True)
                         else:
                             ensure_missing_cache_may_be_created(clip_path, 'animation')
@@ -726,13 +784,15 @@ def produce_with_inputs(job_id, input_dir):
                 filters=[]
                 for clip_index,path in enumerate(animation_paths):
                     inputs += ['-protocol_whitelist','file,pipe','-i',str(path)]
-                    filters.append(f'[{clip_index}:v]fps=24,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{clip_index}]')
+                    trim = f'trim=duration={durations[clip_index]},' if paid_animation else ''
+                    filters.append(f'[{clip_index}:v]{trim}fps=24,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{clip_index}]')
                 inputs += ['-protocol_whitelist','file,pipe','-i',str(scene_audio)]
                 tracks=''.join(f'[v{index}]' for index in range(len(animation_paths)))
                 filters.append(f'{tracks}concat=n={len(animation_paths)}:v=1:a=0,tpad=stop_mode=clone:stop_duration={d+0.15:.3f},'+transition_filter(scene.transition,d)+'[v]')
                 run(inputs+['-filter_complex',';'.join(filters),'-map','[v]','-map',f'{len(animation_paths)}:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
             else:
-                filters = f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
+                trim = f'trim=duration={durations[0]},setpts=PTS-STARTPTS,' if paid_animation else ''
+                filters = trim + f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
                 run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
         elif scene.parallax_mask_asset_id is not None:
             relative = image_paths.get(str(scene.parallax_mask_asset_id))
@@ -790,6 +850,8 @@ def produce_with_inputs(job_id, input_dir):
         # scene's subtitles on those measured durations rather than raw speech totals.
         clip_duration = duration(clip)
         if any(end > clip_duration + 0.001 for _, end, _ in scene_subtitles):
+            logging.warning('Scene %s duration mismatch: rendered %.3fs, last speech ends %.3fs',
+                            si + 1, clip_duration, max(end for _, end, _ in scene_subtitles))
             raise RuntimeError(f'Scene {si+1} rendered shorter than its measured speech; retry rendering')
         outgoing_overlap = scene.overlap_to_next
         if incoming_overlap + outgoing_overlap >= clip_duration:
@@ -809,7 +871,7 @@ def produce_with_inputs(job_id, input_dir):
             'start':offset, 'duration':clip_duration,
             'image_provenance': image_provenance,
             'parallax_mask_asset_id':scene.parallax_mask_asset_id,
-            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'fallback_reason':animation_failure_reason, 'partial':animation_partial, 'clip_count':len(animation_paths), 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
+            'animation': {'status':animation_status, 'allocated_seconds':animation['allocated_seconds'] if animation else 0, 'measured_seconds':d, 'generated_seconds':min(covered,d) if animation_path else 0, 'fallback_reason':animation_failure_reason, 'partial':animation_partial, 'clip_count':len(animation_paths), 'reused_from_job_ids':animation_reused_jobs, 'provider':animation_status if animation_status in ('local_http','comfyui_svd','runpod_hailuo','runway_kling') else None, 'lip_sync':lip_status},
             'speech':[{'id':str(segment.id), 'index':index, 'kind':segment.kind, 'speaker':segment.speaker,
                        'voice_provider':voice_overrides.get(segment.speaker, voice_settings).provider,
                        'voice_id':voices.get(segment.speaker, 'en-us'),

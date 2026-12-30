@@ -26,7 +26,10 @@ def test_openai_director_requires_approval_and_saves_validated_plan(client,monke
         assert request.url.host=='api.openai.com' and request.url.path=='/v1/chat/completions'
         assert request.headers['authorization']=='Bearer fixture-backend-secret'
         assert payload['max_completion_tokens']==512 and 'temperature' not in payload
-        assert payload['response_format']=={'type':'json_object'}
+        schema=payload['response_format']['json_schema']
+        assert schema['strict'] is True
+        scene_schema=schema['schema']['properties']['scenes']['items']
+        assert {'index','description','visual_prompt','segments'} <= set(scene_schema['required'])
         source=json.loads(payload['messages'][1]['content'])
         scenes=[{'index':scene['index'],'description':'A gate opens','visual_prompt':'A gate',
                  'segments':[{'index':segment['index']} for segment in scene['segments']],
@@ -62,3 +65,39 @@ def test_openai_director_standard_analysis_never_submits_paid_work(client,monkey
     from backend.providers import openai_director
     monkeypatch.setattr(openai_director.httpx,'Client',lambda **kwargs:pytest.fail('Unapproved request must not contact a provider'))
     assert client.post(f"/api/chapters/{openai_chapter['id']}/analyze").status_code==502
+
+
+def test_paid_director_uses_known_cast_for_unquoted_transcript_offline(client,monkeypatch,openai_chapter):
+    from backend.providers import openai_director
+    from backend.providers.director import preserves_full_source
+    from backend.schemas import Plan
+    novel=client.post('/api/novels',json={'title':'Unquoted cast fixture'}).json()
+    for name in ('Mira','Rowan'):
+        assert client.post(f"/api/novels/{novel['id']}/characters",json={'name':name}).status_code==201
+    lines=['Mira and Rowan watched the rain from the old bridge.' for _ in range(30)]
+    lines[5]='We should leave before the storm arrives.'
+    lines[12]='I will follow the river to the gate.'
+    source='\n'.join(lines)
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'number':1,'title':'One','text':source}).json()
+    original=httpx.Client
+    def handler(request):
+        payload=json.loads(request.content); data=json.loads(payload['messages'][1]['content'])
+        assert {'Mira','Rowan'} <= {x.get('known_cast_canonical') for x in data['story_context']}
+        scenes=[]
+        for scene in data['scenes']:
+            segments=[]
+            for segment in scene['segments']:
+                value=segment['text']; speaker='Mira' if value==lines[5] else 'Rowan' if value==lines[12] else 'Narrator'
+                segments.append({'index':segment['index'],'speaker':speaker,'kind':'dialogue' if speaker!='Narrator' else 'narration'})
+            scenes.append({'index':scene['index'],'description':'A storm','visual_prompt':'A bridge','segments':segments})
+        return httpx.Response(200,json={'choices':[{'message':{'content':json.dumps({'scenes':scenes})}}]})
+    monkeypatch.setattr(openai_director.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
+    path=f"/api/chapters/{chapter['id']}/paid-analysis";quote=client.get(path+'/estimate').json()
+    body={'estimate_token':quote['estimate_token'],'expected_revision':quote['plan_revision'],'max_cost':'1','paid_confirmed':True}
+    response=client.post(path,headers={'Idempotency-Key':str(uuid4())},json=body)
+    assert response.status_code==200,response.text
+    saved=client.get(f"/api/chapters/{chapter['id']}/plan-revisions").json()['plan']
+    plan=Plan.model_validate(saved)
+    assert preserves_full_source(source,plan)
+    dialogue=[s for scene in plan.scenes for s in scene.segments if s.kind=='dialogue']
+    assert [(s.speaker,s.speaker_needs_review) for s in dialogue]==[('Mira',True),('Rowan',True)]

@@ -22,6 +22,23 @@ MAX_EVENT_BYTES=2*1024*1024
 DEFAULT_VOICE_MAP=dict(zip(media.VOICES,('alloy','ash','ballad','coral','echo','sage')))
 DIRECT_PREFIX='openai:'
 
+class OpenAIRealtimeError(RuntimeError):
+    """Only fixed, locally defined diagnostics may pass into job history."""
+
+    MESSAGES = {
+        'provider_error': 'OpenAI Realtime reported an error. Check provider usage and account settings before retrying.',
+        'incomplete': 'OpenAI Realtime returned an incomplete speech response. Check provider usage before retrying.',
+        'invalid_audio': 'OpenAI Realtime returned incomplete or invalid audio. Check provider usage before retrying.',
+        'transcript_mismatch': 'OpenAI Realtime changed or omitted words in its transcript. The audio was rejected; check provider usage before retrying.',
+        'invalid_event': 'OpenAI Realtime returned an invalid response. Check provider usage before retrying.',
+        'audio_limit': 'OpenAI Realtime audio exceeded the permitted size. Check provider usage before retrying.',
+        'timeout': 'OpenAI Realtime timed out. Check provider usage before retrying.',
+    }
+
+    def __init__(self, code):
+        self.code = code if code in self.MESSAGES else 'invalid_event'
+        super().__init__(self.MESSAGES[self.code])
+
 def resolve_voice_id(voice, voice_map):
     if voice.startswith(DIRECT_PREFIX):
         value=voice[len(DIRECT_PREFIX):]
@@ -72,33 +89,33 @@ class OpenAIRealtimeSpeech:
                 check_cancel()
                 try:raw=socket.recv(timeout=1)
                 except TimeoutError:continue
-                if not isinstance(raw,str) or len(raw)>MAX_EVENT_BYTES:raise RuntimeError('Invalid Realtime event')
+                if not isinstance(raw,str) or len(raw)>MAX_EVENT_BYTES:raise OpenAIRealtimeError('invalid_event')
                 event=json.loads(raw)
-                if not isinstance(event,dict):raise RuntimeError('Invalid Realtime event')
+                if not isinstance(event,dict):raise OpenAIRealtimeError('invalid_event')
                 kind=event.get('type')
-                if kind=='error':raise RuntimeError('OpenAI Realtime request failed')
+                if kind=='error':raise OpenAIRealtimeError('provider_error')
                 if kind=='session.updated' and not session_ready:
                     session_ready=True
                     socket.send(json.dumps({'type':'conversation.item.create','item':{'type':'message','role':'user','content':[{'type':'input_text','text':text}]}}))
                     socket.send(json.dumps({'type':'response.create','response':{'output_modalities':['audio']}}))
                 elif kind=='response.output_audio.delta':
                     chunk=base64.b64decode(event.get('delta',''),validate=True)
-                    if len(audio)+len(chunk)>MAX_AUDIO_BYTES:raise RuntimeError('Realtime audio exceeds the size limit')
+                    if len(audio)+len(chunk)>MAX_AUDIO_BYTES:raise OpenAIRealtimeError('audio_limit')
                     audio.extend(chunk)
                 elif kind=='response.output_audio_transcript.done':
-                    if transcript is not None or not isinstance(event.get('transcript'),str):raise RuntimeError('Invalid Realtime transcript')
+                    if transcript is not None or not isinstance(event.get('transcript'),str):raise OpenAIRealtimeError('invalid_event')
                     transcript=event['transcript']
                 elif kind=='response.done':
                     response=event.get('response')
-                    if not isinstance(response,dict) or response.get('status')!='completed':raise RuntimeError('Realtime response was incomplete')
-                    if not session_ready or not audio or len(audio)%2 or transcript is None or normalized(transcript)!=normalized(text):
-                        raise RuntimeError('Realtime transcript does not match the requested text; review before retrying')
+                    if not isinstance(response,dict) or response.get('status')!='completed':raise OpenAIRealtimeError('incomplete')
+                    if not session_ready or not audio or len(audio)%2 or transcript is None:raise OpenAIRealtimeError('invalid_audio')
+                    if normalized(transcript)!=normalized(text):raise OpenAIRealtimeError('transcript_mismatch')
                     check_cancel()
                     with output.open('xb') as stream:
                         with wave.open(stream,'wb') as wav:
                             wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000);wav.writeframes(audio)
                     return
-            raise TimeoutError('Realtime speech timed out; the request may be billable')
+            raise OpenAIRealtimeError('timeout')
 
 class OpenAIRealtimeVoiceProvider:
     def __init__(self,voice_map,authorize):

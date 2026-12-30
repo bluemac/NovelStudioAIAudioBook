@@ -154,9 +154,29 @@ def split_quoted_parts(text: str) -> list[str]:
     return parts
 
 
+def transcript_scenes(paragraphs: list[str]) -> list[str]:
+    """Group long single-line-break transcripts into manageable visual scenes."""
+    result=[]
+    for para in paragraphs:
+        if len(para) <= 1200 or para.count('\n') < 2:
+            result.append(para)
+            continue
+        current=[]; size=0
+        for line in para.splitlines():
+            if current and size + len(line) + 1 > 900:
+                result.append('\n'.join(current)); current=[]; size=0
+            current.append(line); size+=len(line)+1
+        if current: result.append('\n'.join(current))
+    return result
+
+
 def analyze(chapter_id: int, text: str, style: str) -> Plan:
+    # ASR transcripts commonly use single newlines for utterances without
+    # quotation marks. Give the indexed Director individual source boundaries.
+    unquoted_transcript = len(text) > 1200 and text.count('\n') >= 3 and not re.search(r'[“”"]', text)
     paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
     if not paragraphs: paragraphs = [text.strip()]
+    paragraphs = transcript_scenes(paragraphs)
     # Keep long chapters within the validated scene limit without dropping text.
     if len(paragraphs) > 100:
         group_size = math.ceil(len(paragraphs) / 100)
@@ -166,12 +186,12 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
     for i, para in enumerate(paragraphs):
         # Scan once so malformed or densely repeated quote marks cannot
         # rewrite the source or cause repeated rescans of untrusted text.
-        parts = split_quoted_parts(para)
+        parts = para.splitlines() if unquoted_transcript else split_quoted_parts(para)
         segments = []
         for index, part in enumerate(parts):
             part = part.strip()
             if not part: continue
-            if index % 2 == 1 and part[1:-1].strip():
+            if not unquoted_transcript and index % 2 == 1 and part[1:-1].strip():
                 before=parts[index - 1] if index else ''
                 after=parts[index + 1] if index + 1 < len(parts) else ''
                 thought=adjacent_thought(before,after)

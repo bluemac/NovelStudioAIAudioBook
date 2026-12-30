@@ -20,7 +20,7 @@ export default function PaidDirectorAnalysis({chapterId,revision,mode,disabled,p
  function useRecent(item:Attempt){try{if(localStorage.getItem(storageKey))throw new Error('An existing request needs review.');localStorage.setItem(storageKey,item.token);if(localStorage.getItem(storageKey)!==item.token)throw new Error('Browser storage is unavailable.');announceRecovery(storageKey);setToken(item.token);setAttempt(item);setRecent([])}catch(e){setError(e instanceof Error?e.message:'Could not retain recovery record.')}}
  async function generate(){
   if(!quote||token||disabled||!paidEnabled)return;
-  if(!window.confirm(`Start paid analysis estimated at ${money(quote.estimated_micros)} across ${quote.request_count} requests? Provider charges may differ.`))return;
+  if(!window.confirm(`Start paid analysis estimated at ${money(quote.estimated_micros)} across ${quote.request_count} requests? This replaces the current saved plan with a new revision; review suggested dialogue and speaker assignments. Provider charges may differ.`))return;
   setBusy(true);setError('');try{
    await withOptionalCreationLock(`novelstudio.paid-analysis:${chapterId}`,async()=>{
     let key:string;

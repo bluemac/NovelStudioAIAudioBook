@@ -280,6 +280,9 @@ class OllamaDirector:
         # Source text is never taken from model output. The model annotates the
         # deterministic segmentation by index, so it cannot rewrite narration.
         plan = OfflineDirector().analyze(chapter_id, text, style, context)
+        unquoted_transcript = len(text)>1200 and text.count('\n')>=3 and not any(q in text for q in ('“','”','"'))
+        known_cast = {matching_text(str(entry.get('subject',''))):entry['known_cast_canonical']
+                      for entry in (context or []) if entry.get('known_cast_canonical')}
         self.generated_facts = []
         fact_keys = set()
         seen_scenes = set()
@@ -307,25 +310,41 @@ class OllamaDirector:
                     seen_segments.add(segment.index)
                     target = scene.segments[segment.index]
                     proposed = segment.speaker.strip() or 'Narrator'
+                    known_speaker = known_cast.get(matching_text(proposed))
                     annotation_key=(item.index,segment.index)
                     previous=seen_segment_annotations.get(annotation_key)
                     if previous is not None and matching_text(previous) != matching_text(proposed) and target.kind in ('dialogue','thought'):
                         target.speaker_needs_review = True
                     if previous is None: seen_segment_annotations[annotation_key]=proposed
-                    if target.kind == 'narration' and segment.kind == 'thought':
+                    if target.kind == 'narration' and segment.kind == 'thought' and (not unquoted_transcript or known_speaker):
                         # An indexed model may identify an unquoted internal thought,
                         # but segment boundaries and attribution still need review.
                         target.kind = 'thought'
                         target.speaker_needs_review = True
+                        if unquoted_transcript: target.speaker = known_speaker
                     elif target.kind == 'narration' and segment.kind == 'dialogue' and target.text.lstrip().startswith(('—','–')):
                         # A leading dash can introduce speech in fiction. Keep
                         # the exact text and ask the user to review boundaries;
                         # the same segment can also contain an attribution tag.
                         target.kind = 'dialogue'
                         target.speaker_needs_review = True
+                    elif (unquoted_transcript and target.kind == 'narration' and segment.kind == 'dialogue'
+                          and known_speaker and '\n' not in target.text):
+                        # Model-derived boundaries and names are suggestions,
+                        # never verified facts. Text is still the exact source.
+                        target.kind = 'dialogue'
+                        target.speaker = known_speaker
+                        target.speaker_needs_review = True
+                    elif (unquoted_transcript and target.kind == 'narration'
+                          and segment.kind in ('dialogue','thought')):
+                        # Preserve uncertain speech as narration but surface it
+                        # for review; never invent or auto-create a speaker.
+                        target.director_needs_review = True
                     # Preserve a source-adjacent attribution and do not assign character
                     # voices to narration. An ungrounded model-invented name is not evidence.
-                    if target.kind in ('dialogue','thought') and (target.speaker == 'Narrator' or target.speaker_needs_review) and matching_text(proposed) != 'narrator' and not is_pronoun(proposed):
+                    if (target.kind in ('dialogue','thought') and (target.speaker == 'Narrator' or target.speaker_needs_review)
+                        and matching_text(proposed) != 'narrator' and not is_pronoun(proposed)
+                        and not (unquoted_transcript and known_speaker and target.speaker == known_speaker)):
                         before = scene.segments[segment.index - 1].text if segment.index else ''
                         after = scene.segments[segment.index + 1].text if segment.index + 1 < len(scene.segments) else ''
                         if conflicting_speaker_tags(before, after):
@@ -372,6 +391,21 @@ class OllamaDirector:
                     if key not in fact_keys:self.generated_facts.append(candidate);fact_keys.add(key)
             if not set(allowed).issubset(seen_in_batch):
                 raise ValueError('Director omitted one or more scenes')
+        if unquoted_transcript:
+            # Consecutive lines with the same delivery can share one speech
+            # request; do not merge across scene or speaker boundaries.
+            for scene in plan.scenes:
+                merged=[]
+                for segment in scene.segments:
+                    if (merged and merged[-1].kind==segment.kind and merged[-1].speaker==segment.speaker
+                        and merged[-1].emotion==segment.emotion and len(merged[-1].text)+len(segment.text)+1<=4000):
+                        previous=merged[-1]
+                        previous.text += '\n' + segment.text
+                        previous.pause_after=segment.pause_after
+                        previous.speaker_needs_review |= segment.speaker_needs_review
+                        previous.director_needs_review |= segment.director_needs_review
+                    else: merged.append(segment)
+                scene.segments=merged
         return Plan.model_validate(plan.model_dump())
 
     def annotate(self, inputs, style, context) -> IndexedAnnotations:

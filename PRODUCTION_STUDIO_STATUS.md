@@ -1,0 +1,55 @@
+# Production Studio upgrade status
+
+This is an in-progress upgrade. The existing Autopilot and advanced episode editors remain available. No production database migration is required for the changes below. Provider calls, inference, media rendering and real playback were not performed during this upgrade.
+
+## Implemented
+
+The supplied UI handoff README and all 16 illustrative screens were reviewed. Desktop creative workspaces use its blue-gray palette, top navigation, three-panel scene layout and color-coded timeline; example story content, prices and provider selections are not hardcoded.
+
+- Production Studio offers a chapter and searchable scene browser, a rendered-video preview when a completed job is available, a properties inspector, and scene, animation, speech, sound, music and subtitle lanes. It labels planned timing and stale rendered revisions, and connects the playhead and scene selection to measured playback when the timeline exists.
+- Scene and speech fields, timing offsets and selected asset IDs are edited in the existing plan; inspector selections can request scene images, speech, animation and supported local sound variations; save, discard and in-memory undo/redo are provided. Existing advanced editing and generation controls remain below the workspace.
+- A standalone scene illustration candidate can be generated with local ComfyUI or mock, previewed and explicitly applied; uploads can also be previewed before application. The candidate request retains a recovery token and does not automatically repeat uncertain submissions. Paid OpenAI and RunPod candidate generation is unavailable; use the approved episode workflow for those providers. Scene-level animation regeneration can be selected in the inspector; an approved allocation must include the scene. Existing provider approval and rendering controls remain responsible for subsequent generation.
+- Character reference images can be uploaded and a chapter-valid approved reference designated as primary. Existing references are retained; eligible new Autopilot work prefers that primary. Affected-scene inspection uses chapter-scoped character identities and aliases; it does not alter existing media.
+- Completed Autopilot runs link to Production Studio. For paid animation, compatible earlier clips from completed jobs in the same chapter can be reused when their complete request identity, durable provider attempt and cache integrity match. A current attempt, including an uncertain one, takes precedence. The job timeline records prior job IDs; generated media is still probed before use. Estimates can conservatively include the cost of work subsequently reused.
+
+- Character reference affected-scene selection can atomically prepare selected scene plans across chapters; Autopilot can then estimate and queue work for the existing project after the user authorizes it. The user reviews the modified plan and existing estimate and approval controls before generation.
+- Completed Autopilot runs can queue local reassembly with an explicitly selected completed episode for every chapter; chapter order and compatible settings are checked, and the original output is preserved.
+- A local Director can propose changes to one saved scene; proposals are validated, displayed, and applied only on request. Paid Directors are unavailable for this action.
+
+## Acceptance-criteria map
+
+| Criterion | Status | Evidence or remaining work |
+| --- | --- | --- |
+| AC-01 | Existing workflow retained; not live verified | Autopilot remains separate and editing optional. |
+| AC-02 | Implemented; offline UI build | Autopilot link and project/chapter selector. |
+| AC-03 | Implemented; offline UI build | ProductionStudio workspace. |
+| AC-04 | Partial | Lanes use plan and measured manifest data with scene artwork and fallback indicators; some clip details remain in advanced panels. |
+| AC-05 | Implemented; live playback pending | Video time events and scene seeking; no playback test performed. |
+| AC-06 | Implemented; offline UI build | Measured timing only for matching revision; otherwise explicitly planned. |
+| AC-07 | Partial | Animation, scene reference, speech, subtitle, sound and music controls are available in context; other properties remain in existing advanced panels. |
+| AC-08 | Implemented; offline verified | Existing reference library and image upload. |
+| AC-09 | Implemented; offline verified | Primary pointer and chapter-valid Autopilot selection; actual conditioning depends on provider. |
+| AC-10 | Partial; offline verified | Affected scenes use identities and chapter validity; detailed dependency and regeneration estimates remain. |
+| AC-11 | Implemented with explicit two-step authorization | Selected affected scenes can be prepared across chapters atomically, then open the preselected existing-project Autopilot workflow to estimate and queue eligible work. Unchanged completed chapters can be reused. |
+| AC-12 | Partial | Existing reference conditioning and animation pipeline remain; end-to-end replacement workflow needs verification. |
+| AC-13 | Partial | Direct image assignment is implemented; selective animation from it still uses existing advanced production controls and needs integration verification. |
+| AC-14 | Partial | A standalone local or mock illustration candidate can be previewed and applied; scene-level animation, speech and sound regeneration use episode jobs. Standalone paid illustration and animation candidates are unavailable. |
+| AC-15 | Partial; offline verified | Compatible paid animation cache reuse and a conservative scope estimate are available; broader dependency-aware estimates remain. |
+| AC-16 | Existing validation retained | Existing plan and timing validation; end-to-end real media validation pending. |
+| AC-17 | Existing history retained | Prior immutable jobs remain; new editing does not overwrite completed renders. |
+| AC-18 | Existing authorization retained; estimates conservative | Existing paid controls and uncertain-submission handling remain; no paid calls performed. |
+| AC-19 | Partial; offline verified | Review-only local Ollama and local-chat suggestions can be applied to the selected scene. Paid Director suggestions are not supported; live local inference has not been tested. |
+| AC-20 | Partial | Plan-only view is labeled; comprehensive missing-asset indicators remain. |
+| AC-21 | Implemented; offline verified | Select an explicit completed revision for each chapter and queue packaging through the existing Autopilot worker. Real assembly and playback remain unverified. |
+| AC-22 | Implemented; real output pending verification | Existing episode exports and revised multi-chapter Autopilot packaging are available; actual rendering was not tested. |
+| AC-23 | Partial; offline verified | Isolated regression checks pass; full regression and existing-data live acceptance remain. |
+| AC-24 | Partial | Main workspace implemented; usability and accessibility have not been comprehensively verified. |
+| AC-25 | Partial | Focused backend tests and frontend build pass; full CI and real playback are not verified in this session. |
+
+## Verification and limitations
+
+Focused offline verification: 49 tests passed, including character references, identity-aware affected scenes, animation reuse and approvals, local creative-proposal validation, mocked reassembly, Director, voice and RunPod adapter fixtures. The frontend production build passed; Vite reports a large-bundle warning. The full CI suite and GitHub CI for these uncommitted changes have not been run. No actual provider interoperability, audiovisual quality, final playback or character consistency is established by these checks.
+
+Standalone local candidate requests use the API process and are not resumed after a server restart; an uncertain recovery record must be reviewed before another request. No paid provider is dispatched by this candidate path.
+
+The image conditioning implementation supports at most one reference per scene where the selected provider supports it; other characters need descriptions or a supplied complete scene illustration. A primary reference does not by itself modify existing plans or completed videos. Selected affected scenes can be prepared across chapters; the batch operation saves plan revisions but users must separately start Autopilot and authorize generation. Future live acceptance should use an authorized original story, check approved costs first, and verify playback, lip sync, captions, reference consistency, asset reuse and actual provider charges.

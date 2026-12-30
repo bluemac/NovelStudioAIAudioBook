@@ -439,6 +439,7 @@ class JobCreate(BaseModel):
     narrator_volume: float = Field(default=1.0, ge=0, le=2, allow_inf_nan=False)
     regenerate_images: list[int] = Field(default_factory=list, max_length=100)
     regenerate_image_scene_ids: list[UUID] = Field(default_factory=list, max_length=100)
+    regenerate_animation_scene_ids: list[UUID] = Field(default_factory=list, max_length=100)
     regenerate_speech: list[SpeechSelection] = Field(default_factory=list, max_length=1000)
     regenerate_speech_ids: list[UUID] = Field(default_factory=list, max_length=1000)
     regenerate_sound_ids: list[UUID] = Field(default_factory=list, max_length=800)
@@ -453,6 +454,12 @@ class JobCreate(BaseModel):
     @classmethod
     def validate_image_scene_ids(cls, values):
         if len(set(values)) != len(values): raise ValueError('Image scene IDs must be distinct')
+        return values
+
+    @field_validator('regenerate_animation_scene_ids')
+    @classmethod
+    def validate_animation_scene_ids(cls, values):
+        if len(set(values)) != len(values): raise ValueError('Animation scene IDs must be distinct')
         return values
 
     @field_validator('regenerate_speech_ids')
@@ -485,7 +492,7 @@ class BatchJobCreate(JobCreate):
     def validate_batch(self):
         if any(chapter_id < 1 for chapter_id in self.chapter_ids) or len(set(self.chapter_ids)) != len(self.chapter_ids):
             raise ValueError('Chapter IDs must be distinct positive integers')
-        if self.regenerate_images or self.regenerate_image_scene_ids or self.regenerate_speech or self.regenerate_speech_ids or self.regenerate_sound_ids:
+        if self.regenerate_images or self.regenerate_image_scene_ids or self.regenerate_animation_scene_ids or self.regenerate_speech or self.regenerate_speech_ids or self.regenerate_sound_ids:
             raise ValueError('Select asset regeneration separately for each episode')
         return self
 

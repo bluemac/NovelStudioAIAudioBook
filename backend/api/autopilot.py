@@ -69,6 +69,39 @@ async def create_run(title: str = Form(''), text: str = Form(''), novel_id: int 
         run=AutopilotRun(novel_id=novel.id,source_text=text,source_hash=hashlib.sha256(text.encode()).hexdigest(),settings_json=json.dumps(settings),state_json=json.dumps(state,ensure_ascii=False),stage='importing',status='queued',progress=0,cancel_requested=0)
         db.add(run);db.commit();return public(run,db)
 
+class ReassembleRequest(BaseModel):
+    job_ids: list[int] = Field(min_length=1, max_length=500)
+
+@router.post('/runs/{run_id}/reassemble', status_code=202)
+def reassemble_run(run_id:int, data:ReassembleRequest):
+    """Queue packaging of explicitly selected completed episode revisions."""
+    from ..api.main import episode_output_path
+    with Session() as db:
+        old=db.get(AutopilotRun,run_id)
+        if not old: raise HTTPException(404,'Production run not found.')
+        old_settings=json.loads(old.settings_json);old_state=json.loads(old.state_json or '{}')
+        if old_settings.get('simulate') or old.status not in ('completed','completed_with_warnings'):
+            raise HTTPException(400,'Choose a completed non-simulated production.')
+        chapters=list(db.scalars(select(Chapter).where(Chapter.novel_id==old.novel_id).order_by(Chapter.number)))
+        if not chapters or old_state.get('chapter_ids') != [chapter.id for chapter in chapters]:
+            raise HTTPException(409,'The project chapter list changed; create a new production to review its contents.')
+        if len(data.job_ids)!=len(chapters) or len(set(data.job_ids))!=len(data.job_ids):
+            raise HTTPException(400,'Choose one distinct completed episode for every chapter.')
+        jobs=[db.get(Job,job_id) for job_id in data.job_ids]
+        if any(not job or job.chapter_id!=chapter.id or job.status!='completed' for job,chapter in zip(jobs,chapters)):
+            raise HTTPException(400,'Every selected episode must be completed and belong to the corresponding chapter.')
+        if any(not episode_output_path(job.id,'episode.mp4') or not episode_output_path(job.id,'episode.srt') for job in jobs):
+            raise HTTPException(400,'A selected episode video or subtitle file is unavailable.')
+        if len({(job.resolution,job.aspect_ratio,job.video_encoder) for job in jobs}) != 1:
+            raise HTTPException(400,'Selected episodes must use the same resolution, aspect ratio, and video encoder for assembly.')
+        settings={**old_settings,'output':'single','simulate':False,'resolution':jobs[0].resolution}
+        metadata=old_state.get('youtube_metadata') or {'suggested_title':db.get(Novel,old.novel_id).title,'suggested_description':'','tags':[]}
+        state={'chapter_ids':[chapter.id for chapter in chapters], 'job_ids':data.job_ids, 'youtube_metadata':metadata,
+               'warnings':['Reassembled using explicitly selected episode revisions; metadata and source hash refer to the original production.'], 'reassembled_from_run_id':old.id}
+        run=AutopilotRun(novel_id=old.novel_id,source_text=old.source_text,source_hash=old.source_hash,
+            settings_json=json.dumps(settings),state_json=json.dumps(state,ensure_ascii=False),stage='packaging',status='queued',progress=90,cancel_requested=0)
+        db.add(run);db.commit();return public(run,db)
+
 @router.get('/runs')
 def list_runs():
     with Session() as db:

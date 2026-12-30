@@ -28,9 +28,17 @@ def test_realtime_speech_requires_approval_and_validates_transcript(monkeypatch,
     assert 'surprised delivery' in socket.sent[0]['session']['instructions']
     assert socket.sent[1]['item']['content'][0]['text']=='Hello there.'
     mismatch=Socket('Different words.')
-    with pytest.raises(RuntimeError,match='does not match'):
+    with pytest.raises(RuntimeError,match='changed or omitted'):
         provider.synthesize('Hello there.','coral',tmp_path/'mismatch.wav',lambda:None,authorize=lambda:True,connector=lambda *args,**kwargs:mismatch)
     assert not (tmp_path/'mismatch.wav').exists()
+
+def test_realtime_diagnostics_are_safe_and_reach_worker_history():
+    from backend.jobs.worker import provider_failure_boundary
+    from backend.providers.openai_realtime_speech import OpenAIRealtimeError
+    with pytest.raises(OpenAIRealtimeError, match='changed or omitted'):
+        with provider_failure_boundary('voice'):
+            raise OpenAIRealtimeError('transcript_mismatch')
+    assert 'private' not in str(OpenAIRealtimeError('private-provider-response'))
 
 def test_realtime_speech_disabled_never_connects(monkeypatch,tmp_path):
     monkeypatch.delenv('NOVELSTUDIO_ENABLE_PAID_GENERATION',raising=False)

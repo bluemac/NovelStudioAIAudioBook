@@ -27,6 +27,22 @@ class OpenAIDirector(RunpodDirector):
         payload=super().request_payload(inputs,style,context)
         payload.pop('temperature',None)
         payload['max_completion_tokens']=payload.pop('max_tokens')
+        # JSON mode alone does not specify the required annotation keys.  Use a
+        # strict, compact schema so a successful response can be validated.
+        def obj(properties):
+            return {'type':'object','properties':properties,'required':list(properties),'additionalProperties':False}
+        string={'type':'string'}
+        segment=obj({'index':{'type':'integer'},'speaker':string,'emotion':string,
+                     'kind':{'type':'string','enum':['narration','dialogue','thought']}})
+        fact=obj({'category':{'type':'string','enum':['character','relationship','appearance','clothing','injury','personality','development','ability','weapon','creature','location','object','event']},
+                  'subject':string,'content':string,'excerpt':string})
+        scene=obj({'index':{'type':'integer'},'description':string,'location':string,
+                   'characters':{'type':'array','items':string},'visual_prompt':string,'music_mood':string,
+                   'animation_prompt':string,'camera':string,'sound_effects':{'type':'array','items':string},
+                   'animation_priority':{'type':'integer'},'segments':{'type':'array','items':segment},
+                   'facts':{'type':'array','items':fact}})
+        payload['response_format']={'type':'json_schema','json_schema':{'name':'director_annotations','strict':True,
+            'schema':obj({'scenes':{'type':'array','items':scene}})}}
         return payload
 
     def annotate(self, inputs, style, context) -> IndexedAnnotations:

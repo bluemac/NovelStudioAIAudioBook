@@ -89,6 +89,11 @@ def test_multi_character_episode_worker_uses_saved_voices_without_rendering(clie
     assert spoken['Go,']==resolve_voice_id(assigned['Aria'],DEFAULT_VOICE_MAP)
     assert spoken['Stay,']==resolve_voice_id(assigned['Bram'],DEFAULT_VOICE_MAP)
     assert spoken['Go,']!=spoken['Stay,']
+    timeline=json.loads((tmp_path/'episodes'/str(job_id)/'timeline.json').read_text())
+    dialogue=[item for scene in timeline['scenes'] for item in scene['speech'] if item['kind']=='dialogue']
+    assert [item['speaker'] for item in dialogue]==['Aria','Bram']
+    assert all(item['start'] < item['end'] for item in dialogue)
+    assert dialogue[0]['end'] <= dialogue[1]['start']
     with Session() as db:
         attempts=list(db.scalars(select(ProviderAttempt).where(ProviderAttempt.job_id==job_id,ProviderAttempt.category=='voice')))
         assert len(attempts)==len(calls) and all(item.status=='response_received' for item in attempts)
