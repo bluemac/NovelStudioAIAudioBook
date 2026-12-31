@@ -63,6 +63,24 @@ export function installErrorNavigation(root:HTMLElement):()=>void {
   }
   function go(element:HTMLElement,kind:ErrorTarget['kind']){
     const target=destination(element,kind);if(!target)return;
+    if(kind==='settings' && target.closest('[hidden]')){
+      document.dispatchEvent(new CustomEvent('novelstudio:settings-tab',{detail:'providers'}));
+      window.requestAnimationFrame(()=>window.requestAnimationFrame(()=>{
+        const revealed=destination(element,kind);if(!revealed||revealed.closest('[hidden]'))return;
+        openDetails(revealed);revealed.scrollIntoView({behavior:'smooth',block:'center'});
+        revealed.querySelector<HTMLElement>('input:not([disabled]),select:not([disabled]),button:not([disabled])')?.focus({preventScroll:true});
+      }));return;
+    }
+    if(target.closest('[hidden]') && ['animation','cost','plan','scene'].includes(kind)){
+      const tab=kind==='animation'||kind==='cost'?'render':'edit';
+      document.dispatchEvent(new CustomEvent('novelstudio:studio-tab',{detail:tab}));
+      window.requestAnimationFrame(()=>window.requestAnimationFrame(()=>{
+        const revealed=destination(element,kind);if(!revealed||revealed.closest('[hidden]'))return;
+        openDetails(revealed);revealed.scrollIntoView({behavior:'smooth',block:'center'});
+        const focus=revealed.matches('input,select,textarea,button,a,summary')?revealed:revealed.querySelector<HTMLElement>('summary,input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled])');
+        (focus||revealed).focus({preventScroll:true});
+      }));return;
+    }
     openDetails(target);
     target.scrollIntoView({behavior:'smooth',block:'center'});
     const focus=target.matches('input,select,textarea,button,a,summary')?target:target.querySelector<HTMLElement>('summary,input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled])');

@@ -35,14 +35,16 @@ def configured_runway_kling():
         output_host=os.environ.get('RUNWAY_OUTPUT_HOST') or 'dnznrvs05pmza.cloudfront.net')
 
 
-def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,max_cost_micros:int,settings:HailuoVideoSettings | RunwayKlingSettings):
+def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,max_cost_micros:int,settings:HailuoVideoSettings | RunwayKlingSettings, preferred_scene_ids=None):
     if mode not in ('economy','cinematic','full'):raise ValueError('Unsupported animation mode')
     if isinstance(max_seconds,bool) or not isinstance(max_seconds,(int,float)) or not 0<=max_seconds<=3600:raise ValueError('Invalid animation seconds limit')
     if isinstance(max_cost_micros,bool) or not isinstance(max_cost_micros,int) or not 0<=max_cost_micros<=1_000_000_000_000:raise ValueError('Invalid animation budget')
     seconds_left=Decimal(str(max_seconds));budget_left=max_cost_micros;allocations=[];skipped=[]
-    candidates=sorted(enumerate(plan.scenes),key=lambda pair:(-pair[1].animation_priority,pair[0]))
+    preferred_ids={str(item) for item in (preferred_scene_ids or ())}
+    if not preferred_ids.issubset({str(scene.timeline_id) for scene in plan.scenes}):raise ValueError('A selected animation scene is not in the saved plan')
+    candidates=sorted(enumerate(plan.scenes),key=lambda pair:(str(pair[1].timeline_id) not in preferred_ids,-pair[1].animation_priority,pair[0]))
     if mode=='economy':candidates=[]
-    if mode=='cinematic':candidates=[pair for pair in candidates if pair[1].animation_priority>0]
+    if mode=='cinematic':candidates=[pair for pair in candidates if pair[1].animation_priority>0 or str(pair[1].timeline_id) in preferred_ids]
     for index,scene in candidates:
         desired=scene_seconds(scene)
         if not scene.animation_prompt.strip() or scene.parallax_mask_asset_id is not None or scene.visual_cuts or scene.visual_effects:
@@ -69,6 +71,7 @@ def estimate_hailuo(plan,chapter_id:int,revision:int,mode:str,max_seconds:float,
     binding={'chapter_id':chapter_id,'revision':revision,'plan':plan.model_dump(mode='json'),'mode':mode,
              'max_seconds':max_seconds,'max_cost_micros':max_cost_micros,'settings':settings.model_dump(),
              'monthly_limit':configured_monthly_limit(),'allocations':allocations}
+    if preferred_ids:binding['preferred_scene_ids']=sorted(preferred_ids)
     token=hashlib.sha256(json.dumps(binding,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return {'mode':mode,'plan_revision':revision,'estimate_token':token,'allocations':allocations,'skipped_scene_ids':skipped,
         'estimated_seconds':sum(item['allocated_seconds'] for item in allocations),

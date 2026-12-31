@@ -56,3 +56,9 @@ export async function analyzePlanOperation(
     throw new Error('Analysis completed, but your newer edits were kept. Copy your draft before reloading the new saved plan.');
   await reload();
 }
+
+/** Reuse a clean revision so estimate review does not invalidate its allocation. */
+export async function revisionForEpisodeEstimate(dirty:boolean, invalid:boolean, revision:number, save:()=>Promise<number>):Promise<number> {
+  if(invalid)throw new Error('Complete or discard the unfinished timeline number before estimating.');
+  return dirty ? await save() : revision;
+}

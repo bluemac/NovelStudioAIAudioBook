@@ -9,7 +9,11 @@ test('plan operations preserve edits and block generation when selection changes
  const target=fileURLToPath(new URL('./.plan-operations-test.cjs',import.meta.url));
  try{
   await build({entryPoints:[fileURLToPath(new URL('../src/planOperations.ts',import.meta.url))],outfile:target,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
-  const {savePlanOperation,reloadPlanOperation,analyzePlanOperation}=createRequire(import.meta.url)(target);
+  const {savePlanOperation,reloadPlanOperation,analyzePlanOperation,revisionForEpisodeEstimate}=createRequire(import.meta.url)(target);
+  let saves=0;const saveForEstimate=async()=>{saves++;return 8};
+  assert.equal(await revisionForEpisodeEstimate(false,false,7,saveForEstimate),7);assert.equal(saves,0);
+  assert.equal(await revisionForEpisodeEstimate(true,false,7,saveForEstimate),8);assert.equal(saves,1);
+  await assert.rejects(revisionForEpisodeEstimate(false,true,7,saveForEstimate),/unfinished timeline/);assert.equal(saves,1);
   let selected=1,text='before',revision=3,applied=null,resolveRequest,selection=0,invalidDraft=false;
   const current={chapterId:()=>selected,text:()=>text,selection:()=>selection,hasInvalidDraft:()=>invalidDraft};
   const deferred=()=>new Promise(resolve=>{resolveRequest=resolve});

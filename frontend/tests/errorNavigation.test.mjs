@@ -27,7 +27,7 @@ test('clicking the allocation error opens and focuses the planner without starti
   await build({entryPoints:[fileURLToPath(new URL('../src/errorNavigation.ts',import.meta.url))],outfile,bundle:true,platform:'node',format:'cjs',logLevel:'silent'});
   let focused=false,scrolled=false,observed=false;const attrs=new Map([['role','alert']]);
   const summary={focus:()=>{focused=true}};
-  class FakeDetails {constructor(){this.open=false;this.parentElement=null}scrollIntoView(){scrolled=true}matches(){return false}querySelector(){return summary}}
+  class FakeDetails {constructor(){this.open=false;this.parentElement=null}scrollIntoView(){scrolled=true}matches(){return false}closest(){return null}querySelector(){return summary}}
   const planner=new FakeDetails();
   const error={textContent:'Choose and approve an animation allocation before regenerating a scene',dataset:{},parentElement:null,
    closest(selector){return selector==='.error,[role="alert"]'?this:null},matches(){return false},

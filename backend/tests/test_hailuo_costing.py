@@ -41,3 +41,19 @@ def test_full_allocation_respects_duration_budget_and_clip_limit(monkeypatch):
     allocation=result['allocations'][0]
     assert len(allocation['clips'])==20 and allocation['allocated_seconds']==200 and allocation['partial']
     assert result['estimated_cost_micros']==4000000
+
+
+def test_selected_scene_is_allocated_first_without_changing_priority(monkeypatch):
+    monkeypatch.setenv('MONTHLY_BUDGET_USD','5')
+    plan=analyze(1,'First scene.\n\nSecond scene.','fantasy')
+    for scene in plan.scenes:
+        scene.animation_prompt='Motion';scene.estimated_duration=10
+    plan.scenes[0].animation_priority=9;plan.scenes[1].animation_priority=0
+    settings=HailuoVideoSettings(price_6s_micros=100000,price_10s_micros=200000)
+    legacy=estimate_hailuo(plan,1,1,'cinematic',10,200000,settings)
+    selected=estimate_hailuo(plan,1,1,'cinematic',10,200000,settings,[plan.scenes[1].timeline_id])
+    assert legacy['allocations'][0]['scene_index']==0
+    assert selected['allocations'][0]['scene_index']==1
+    assert selected['estimated_cost_micros']<=200000 and selected['estimated_seconds']<=10
+    assert selected['estimate_token']!=legacy['estimate_token']
+    assert plan.scenes[1].animation_priority==0

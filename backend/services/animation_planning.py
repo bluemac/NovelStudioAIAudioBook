@@ -4,6 +4,7 @@ import json
 import math
 from decimal import Decimal, ROUND_CEILING
 from typing import Literal
+from uuid import UUID
 from pydantic import BaseModel, Field
 from ..schemas import Plan
 
@@ -13,6 +14,7 @@ class AnimationEstimateRequest(BaseModel):
     max_cost_micros: int = Field(default=0, ge=0, le=1000000000000)
     price_per_second_micros: int = Field(default=0, ge=0, le=1000000000)
     expected_plan_revision: int = Field(ge=0)
+    preferred_scene_ids: list[UUID] = Field(default_factory=list, max_length=100)
 
 
 def scene_seconds(scene) -> float:
@@ -29,8 +31,10 @@ def estimate(plan: Plan, chapter_id: int, revision: int, request: AnimationEstim
     budget_left = Decimal(request.max_cost_micros)
     allocations = []
     # A zero price is explicitly an assumed local service, never proof that a service is free.
-    candidates = sorted(enumerate(plan.scenes), key=lambda pair: (-pair[1].animation_priority, pair[0]))
-    if request.mode == 'cinematic': candidates = [pair for pair in candidates if pair[1].animation_priority > 0]
+    preferred = set(request.preferred_scene_ids)
+    if not preferred.issubset({scene.timeline_id for scene in plan.scenes}): raise ValueError('A selected animation scene is not in the saved plan')
+    candidates = sorted(enumerate(plan.scenes), key=lambda pair: (pair[1].timeline_id not in preferred, -pair[1].animation_priority, pair[0]))
+    if request.mode == 'cinematic': candidates = [pair for pair in candidates if pair[1].animation_priority > 0 or pair[1].timeline_id in preferred]
     if request.mode == 'economy': candidates = []
     for index, scene in candidates:
         desired = Decimal(str(scene_seconds(scene)))
@@ -46,7 +50,9 @@ def estimate(plan: Plan, chapter_id: int, revision: int, request: AnimationEstim
                             'estimated_cost_micros':cost, 'partial':available < desired})
         seconds_left -= available; budget_left -= cost
     allocations.sort(key=lambda x:x['scene_index'])
-    payload={'chapter_id':chapter_id,'plan_revision':revision,'plan':plan.model_dump(mode='json'), 'request':request.model_dump(mode='json')}
+    request_data=request.model_dump(mode='json',exclude={'preferred_scene_ids'})
+    if preferred: request_data['preferred_scene_ids']=sorted(str(item) for item in preferred)
+    payload={'chapter_id':chapter_id,'plan_revision':revision,'plan':plan.model_dump(mode='json'), 'request':request_data}
     token=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return {'mode':request.mode, 'plan_revision':revision, 'estimate_token':token, 'allocations':allocations,
             'estimated_seconds':sum(item['allocated_seconds'] for item in allocations),

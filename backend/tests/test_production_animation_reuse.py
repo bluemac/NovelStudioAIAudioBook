@@ -108,3 +108,41 @@ def test_selected_animation_is_saved_only_for_approved_allocation(client, monkey
     with Session() as db:
         assert json.loads(db.get(Job,result.json()['id']).animation_snapshot)['regenerate_scene_ids']==[selected]
     assert client.post(f"/api/jobs/{result.json()['id']}/cancel").status_code==200
+
+
+def test_checked_scene_drives_allocation_quote_and_job(client, monkeypatch):
+    from uuid import uuid4
+    for key,value in {'VIDEO_PROVIDER':'runpod_hailuo','MONTHLY_BUDGET_USD':'5',
+        'RUNPOD_VIDEO_6S_MAX_COST_USD':'0.20','RUNPOD_VIDEO_10S_MAX_COST_USD':'0.40',
+        'NOVELSTUDIO_ENABLE_PAID_GENERATION':'true','RUNPOD_API_KEY':'fixture'}.items():
+        monkeypatch.setenv(key,value)
+    novel=client.post('/api/novels',json={'title':'Preferred animation fixture'}).json()
+    chapter=client.post(f"/api/novels/{novel['id']}/chapters",json={'title':'One','number':1,'text':'First scene.\n\nSecond scene.'}).json()
+    path=f"/api/chapters/{chapter['id']}"
+    plan=client.post(path+'/analyze').json()
+    assert len(plan['scenes'])>=2
+    for scene in plan['scenes']:
+        scene['animation_prompt']='A slow camera movement';scene['estimated_duration']=10
+    plan['scenes'][0]['animation_priority']=9;plan['scenes'][1]['animation_priority']=1
+    assert client.put(path+'/plan',json=plan).status_code==200
+    revision=client.get(path+'/plan-revisions').json()['current_revision']
+    scene_id=plan['scenes'][1]['timeline_id']
+    selection={'mode':'full','max_seconds':10,'max_cost_micros':400000,'expected_plan_revision':revision,'preferred_scene_ids':[scene_id]}
+    allocation=client.post(path+'/animation-estimate',json=selection)
+    assert allocation.status_code==200,allocation.text
+    assert allocation.json()['allocations'][0]['scene_id']==scene_id
+    params={'animation_mode':'full','max_animated_seconds':10,'max_animation_cost_micros':400000,'regenerate_animation_scene_ids':scene_id}
+    estimate=client.get(path+'/estimate',params=params)
+    assert estimate.status_code==200,estimate.text
+    body={'expected_plan_revision':revision,'animation_mode':'full','max_animated_seconds':10,
+        'max_animation_cost_micros':400000,'animation_estimate_token':allocation.json()['estimate_token'],
+        'resolution':'720p','max_cost':'0.4','approved_estimate_token':estimate.json()['estimate_token'],
+        'paid_confirmed':True,'regenerate_animation_scene_ids':[scene_id]}
+    stale=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json={**body,'regenerate_animation_scene_ids':[plan['scenes'][0]['timeline_id']]})
+    assert stale.status_code==409
+    result=client.post(path+'/jobs',headers={'Idempotency-Key':str(uuid4())},json=body)
+    assert result.status_code==202,result.text
+    with Session() as db:
+        snapshot=json.loads(db.get(Job,result.json()['id']).animation_snapshot)
+        assert snapshot['allocations'][0]['scene_id']==scene_id
+    assert client.post(f"/api/jobs/{result.json()['id']}/cancel").status_code==200

@@ -2837,6 +2837,8 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
         if chapter.plan_revision != data.expected_plan_revision:
             raise HTTPException(409, 'The plan changed; reload it before estimating animation')
         plan = Plan.model_validate_json(chapter.plan)
+        if not set(data.preferred_scene_ids).issubset({scene.timeline_id for scene in plan.scenes}):
+            raise HTTPException(400, 'A selected animation scene is not in the saved plan')
         if data.mode != 'economy' and any(scene.parallax_mask_asset_id for scene in plan.scenes):
             raise HTTPException(400, 'Mask-based parallax is available only in Economy mode')
         result = estimate_animation(plan, chapter.id, chapter.plan_revision, data)
@@ -2845,7 +2847,7 @@ def animation_estimate(chapter_id: int, data: AnimationEstimateRequest):
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
         if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling') and data.mode != 'economy':
             if data.price_per_second_micros: raise HTTPException(400, 'Paid clip prices come from backend configuration')
-            result=estimate_hailuo(plan,chapter.id,chapter.plan_revision,data.mode,data.max_seconds,data.max_cost_micros,video_settings)
+            result=estimate_hailuo(plan,chapter.id,chapter.plan_revision,data.mode,data.max_seconds,data.max_cost_micros,video_settings,data.preferred_scene_ids)
             from ..services.animation_candidates import snapshot_animation_candidates
             snapshot_animation_candidates(db,chapter,plan,json.dumps({'settings':video_settings.model_dump(),'allocations':result['allocations']}))
             result['generation_available']=paid_generation_enabled() and bool(os.environ.get('RUNWAYML_API_SECRET' if video_settings.provider=='runway_kling' else 'RUNPOD_API_KEY'))
@@ -2879,12 +2881,14 @@ def estimate_chapter(chapter_id: int, llm_tokens: int | None = Query(default=Non
             regenerated = {scene_by_id[scene_id] for scene_id in regenerate_image_scene_ids}
             settings, plan, result = estimate_for_chapter(db, chapter, regenerated=regenerated)
         allocation = None
+        if not set(regenerate_animation_scene_ids or ()).issubset({scene.timeline_id for scene in plan.scenes}):
+            raise HTTPException(400, 'A selected regeneration item is not in the saved plan')
         if animation_mode != 'economy':
             preferences=provider_selections(db)
             try: video_settings=configured_local_video(preferences['video'],preferences['local_config'])
             except ValueError as exc: raise HTTPException(400,'Invalid animation provider settings.') from exc
             if video_settings and video_settings.provider in ('runpod_hailuo','runway_kling'):
-                allocation=estimate_hailuo(plan,chapter.id,chapter.plan_revision,animation_mode,max_animated_seconds,max_animation_cost_micros,video_settings)
+                allocation=estimate_hailuo(plan,chapter.id,chapter.plan_revision,animation_mode,max_animated_seconds,max_animation_cost_micros,video_settings,regenerate_animation_scene_ids)
                 from ..services.animation_candidates import snapshot_animation_candidates
                 snapshot_animation_candidates(db,chapter,plan,json.dumps({'settings':video_settings.model_dump(),'allocations':allocation['allocations']}))
                 include_paid_video_estimate(result,allocation)
@@ -3086,6 +3090,9 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
         except ValueError as exc: raise HTTPException(400, 'The saved production plan is invalid; review it before queueing.') from exc
         if has_parallax: raise HTTPException(400, 'Mask-based parallax is available only in Economy mode')
     animation_snapshot = None
+    known_animation_scenes={scene.timeline_id for scene in Plan.model_validate_json(chapter.plan).scenes}
+    if not set(data.regenerate_animation_scene_ids).issubset(known_animation_scenes):
+        raise HTTPException(400, 'A selected animation scene has no approved allocation; adjust the animation priorities or limits')
     if data.animation_mode != 'economy':
         try: video_settings = configured_local_video(preferences['video'], preferences['local_config'])
         except ValueError as exc: raise HTTPException(400, 'Invalid local video settings; check the provider configuration.') from exc
@@ -3095,12 +3102,25 @@ def prepare_job(db, chapter: Chapter, data: JobCreate, preferences=None):
             if not os.environ.get('RUNWAYML_API_SECRET' if video_settings.provider=='runway_kling' else 'RUNPOD_API_KEY'): raise HTTPException(400, 'Configure the selected video provider credential on the backend')
             if data.resolution == 'preview': raise HTTPException(400, 'Preview resolution does not use paid animation; select Economy or a final resolution')
             allocation=estimate_hailuo(Plan.model_validate_json(chapter.plan),chapter.id,chapter.plan_revision,data.animation_mode,
-                data.max_animated_seconds,data.max_animation_cost_micros,video_settings)
+                data.max_animated_seconds,data.max_animation_cost_micros,video_settings,data.regenerate_animation_scene_ids)
             token=allocation['estimate_token']
         else:
-            request = AnimationEstimateRequest(mode=data.animation_mode, max_seconds=data.max_animated_seconds, expected_plan_revision=data.expected_plan_revision)
+            request = AnimationEstimateRequest(mode=data.animation_mode, max_seconds=data.max_animated_seconds, expected_plan_revision=data.expected_plan_revision, preferred_scene_ids=data.regenerate_animation_scene_ids)
             allocation = estimate_animation(Plan.model_validate_json(chapter.plan), chapter.id, chapter.plan_revision, request)
             token = hashlib.sha256((allocation['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
+        # Accept an older allocation token only when it already covers every
+        # selected scene. Existing queued jobs retain their original snapshots.
+        if data.regenerate_animation_scene_ids and data.animation_estimate_token != token:
+            old_plan=Plan.model_validate_json(chapter.plan)
+            if video_settings.provider in ('runpod_hailuo','runway_kling'):
+                legacy=estimate_hailuo(old_plan,chapter.id,chapter.plan_revision,data.animation_mode,data.max_animated_seconds,data.max_animation_cost_micros,video_settings)
+                legacy_token=legacy['estimate_token']
+            else:
+                legacy_request=AnimationEstimateRequest(mode=data.animation_mode,max_seconds=data.max_animated_seconds,expected_plan_revision=data.expected_plan_revision)
+                legacy=estimate_animation(old_plan,chapter.id,chapter.plan_revision,legacy_request)
+                legacy_token=hashlib.sha256((legacy['estimate_token'] + video_settings.model_dump_json()).encode()).hexdigest()
+            if data.animation_estimate_token == legacy_token:
+                allocation,token=legacy,legacy_token
         if data.expected_plan_revision != chapter.plan_revision or data.animation_estimate_token != token:
             raise HTTPException(409, 'Review and approve the current local animation allocation before generation')
         if not allocation['allocations']: raise HTTPException(400, 'No animation was allocated under the approved limit')
