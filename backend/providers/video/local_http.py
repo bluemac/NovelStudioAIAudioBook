@@ -41,7 +41,7 @@ def configured_local_video(provider_override=None, local_config=None):
         return configured_runway_kling()
     if provider == 'runpod_hailuo':
         from ...services.costing.video import configured_hailuo_video
-        return configured_hailuo_video()
+        return configured_hailuo_video(local_config)
     if provider == 'comfyui_svd':
         from .comfy_svd import configured_comfy_svd
         return configured_comfy_svd(local_config)

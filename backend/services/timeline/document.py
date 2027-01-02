@@ -111,6 +111,7 @@ def apply_document(plan: Plan, document: TimelineDocument) -> Plan:
     visuals = {item.scene_id:item for item in document.visual}
     moods = {item.scene_id:item for item in document.music}
     original_speech = {item.id:item for scene in plan.scenes for item in scene.segments}
+    original_sound = {item.id:item for scene in plan.scenes for item in scene.sound_cues}
     def speech_data(item):
         data=item.model_dump(mode='json', exclude={'scene_id','order'})
         prior=original_speech.get(item.id)
@@ -132,7 +133,14 @@ def apply_document(plan: Plan, document: TimelineDocument) -> Plan:
         if 'overlap_to_next' in entry.model_fields_set: source['overlap_to_next'] = entry.overlap_to_next
         if 'sound_gain' in entry.model_fields_set: source['sound_gain'] = entry.sound_gain
         source['segments'] = [speech_data(item) for item in sorted(document.speech,key=lambda item:item.order) if item.scene_id == entry.id]
-        source['sound_cues'] = [item.model_dump(mode='json', exclude={'scene_id','order'}) for item in sorted(document.sound,key=lambda item:item.order) if item.scene_id == entry.id]
+        source['sound_cues'] = []
+        for item in sorted(document.sound,key=lambda item:item.order):
+            if item.scene_id != entry.id: continue
+            data=item.model_dump(mode='json', exclude={'scene_id','order'})
+            prior=original_sound.get(item.id)
+            if prior and 'anchor_fraction' not in item.model_fields_set and item.anchor_segment_id == prior.anchor_segment_id:
+                if prior.anchor_fraction is not None: data['anchor_fraction']=prior.anchor_fraction
+            source['sound_cues'].append(data)
         if entry.target_duration is not None:
             if any(item.get('start_offset') is not None and item['start_offset'] >= entry.target_duration for item in source['segments']):
                 raise ValueError('Speech cannot start at or after the scene target duration')

@@ -3,6 +3,7 @@ import re
 import math
 import unicodedata
 from ...schemas import Plan, Scene, Segment
+from ...services.visual_style import visual_style_direction, is_live_action
 
 # Attribution must be adjacent to a quotation. Searching an entire neighboring
 # narration segment can mistakenly reuse an earlier speaker for later dialogue.
@@ -213,5 +214,13 @@ def analyze(chapter_id: int, text: str, style: str) -> Plan:
                                     pause_after=0 if n < len(chunks)-1 else 0.25)
                             for n,chunk in enumerate(chunks))
         names = list(dict.fromkeys(s.speaker for s in segments if s.speaker != 'Narrator'))
-        scenes.append(Scene(id=f'scene-{i+1}', chapter_id=chapter_id, description=para[:240], characters=names, segments=segments, visual_prompt=f'{style}, {para[:500]}', estimated_duration=len(para.split()) / 2.4))
+        if is_live_action(style):
+            # Do not include the entire paragraph: it can reveal a later climax
+            # in the opening image. Keep only the setup before the first action.
+            from ...services.cinematic_planning import opening_setup
+            setup=opening_setup(para)
+            visual=f'{visual_style_direction(style)}, opening composition: {setup or "establish the setting and subjects"}'
+        else:
+            visual=f'{visual_style_direction(style)}, {para[:500]}'
+        scenes.append(Scene(id=f'scene-{i+1}', chapter_id=chapter_id, description=para[:240], characters=names, segments=segments, visual_prompt=visual, estimated_duration=len(para.split()) / 2.4))
     return Plan(scenes=scenes)

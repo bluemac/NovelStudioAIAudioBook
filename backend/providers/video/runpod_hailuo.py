@@ -58,7 +58,9 @@ def safe_video_url(value: str) -> bool:
 
 
 class RunpodHailuoProvider:
-    def __init__(self, timeout:float=900):
+    def __init__(self, timeout:float=900, *, go_fast:bool=True):
+        if not isinstance(go_fast,bool):raise ValueError('go_fast must be boolean')
+        self.go_fast=go_fast
         if not 1<=timeout<=3600:raise ValueError('Invalid RunPod video timeout')
         self.timeout=timeout
 
@@ -84,7 +86,7 @@ class RunpodHailuoProvider:
                 if min(width,height)<300 or not 0.4<=width/height<=2.5:
                     raise ValueError('RunPod video image must have a short side of at least 300px and an aspect ratio between 2:5 and 5:2')
             body={'input':{'prompt':prompt,'image':base64.b64encode(data).decode('ascii'),'duration':duration,
-                           'enable_prompt_expansion':False,'go_fast':True}}
+                           'enable_prompt_expansion':False,'go_fast':self.go_fast}}
             if len(json.dumps(body,ensure_ascii=True).encode())>9_500_000:raise ValueError('RunPod video request is too large')
         check_cancel();base=f'https://api.runpod.ai/v2/{ENDPOINT}';headers={'Authorization':'Bearer '+key}
         job_id=remote_id;completed=False

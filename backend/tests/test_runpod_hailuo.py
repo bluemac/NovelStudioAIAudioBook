@@ -29,7 +29,8 @@ def test_runpod_duration_tolerance_accepts_small_padding_only(monkeypatch,tmp_pa
 
 
 @pytest.mark.parametrize('asset_host',['video.runpod.ai','image.runpod.ai'])
-def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monkeypatch,tmp_path,asset_host):
+@pytest.mark.parametrize('go_fast',[True,False])
+def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monkeypatch,tmp_path,asset_host,go_fast):
     from backend.providers.video import runpod_hailuo as module
     monkeypatch.setattr(module,'paid_generation_enabled',lambda:True)
     monkeypatch.setenv('RUNPOD_API_KEY','fixture-key')
@@ -38,7 +39,7 @@ def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monke
     def handler(request):
         calls.append(request)
         if request.url.path.endswith('/run'):
-            payload=json.loads(request.content)['input'];assert payload['duration']==6
+            payload=json.loads(request.content)['input'];assert payload['duration']==6;assert payload['go_fast'] is go_fast
             assert base64.b64decode(payload['image']).startswith(b'\x89PNG')
             return httpx.Response(200,json={'id':'remote-123'})
         if '/status/' in request.url.path:
@@ -47,7 +48,7 @@ def test_runpod_video_submits_once_polls_and_downloads_without_credentials(monke
         return httpx.Response(200,content=b'\x00\x00\x00\x18ftyp'+b'synthetic')
     monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:original(transport=httpx.MockTransport(handler),**kwargs))
     output=tmp_path/'out.mp4'
-    RunpodHailuoProvider().generate(source(tmp_path/'source.png'),'A dragon moves',6,output,lambda:None,
+    RunpodHailuoProvider(go_fast=go_fast).generate(source(tmp_path/'source.png'),'A dragon moves',6,output,lambda:None,
         authorize=lambda:approved.append(True) or True,on_submitted=submitted.append,on_response=responses.append)
     assert output.read_bytes()[4:8]==b'ftyp' and submitted==['remote-123'] and approved==[True]
     assert responses==[{'cost':0.19}] and len(calls)==3
@@ -98,3 +99,32 @@ def test_video_never_overwrites_an_existing_output(monkeypatch,tmp_path):
     with pytest.raises(FileExistsError):
         RunpodHailuoProvider().generate(tmp_path/'unused.png','motion',6,output,lambda:None,remote_id='remote-1',on_response=lambda _:None)
     assert output.read_bytes()==b'keep this file'
+
+
+def test_progressive_take_directions_reach_simulated_runpod_requests(monkeypatch,tmp_path):
+    from backend.providers.video import runpod_hailuo as module
+    from backend.schemas import AnimationTake, Scene, Segment
+    from backend.jobs.worker import motion_prompt_for_time
+    monkeypatch.setattr(module,'paid_generation_enabled',lambda:True)
+    monkeypatch.setenv('RUNPOD_API_KEY','fixture-key')
+    monkeypatch.setattr(module,'probe_video',lambda *args,**kwargs:None)
+    client=httpx.Client;payloads=[]
+    def handler(request):
+        if request.url.path.endswith('/run'):
+            payloads.append(json.loads(request.content)['input'])
+            return httpx.Response(200,json={'id':f'remote-{len(payloads)}'})
+        if '/status/' in request.url.path:
+            return httpx.Response(200,json={'status':'COMPLETED','output':{'result':'https://video.runpod.ai/out.mp4'}})
+        return httpx.Response(200,content=b'\x00\x00\x00\x18ftyp'+b'synthetic')
+    monkeypatch.setattr(module.httpx,'Client',lambda **kwargs:client(transport=httpx.MockTransport(handler),**kwargs))
+    segment=Segment(kind='narration',speaker='Narrator',text='The creature prepares. It roars.')
+    scene=Scene(id='scene',chapter_id=1,description='A creature.',visual_prompt='A creature',animation_prompt='Wait.',segments=[segment],animation_takes=[
+        AnimationTake(start=0,end=10,motion_prompt='Prepare.'),AnimationTake(start=10,end=16,motion_prompt='Roar.')])
+    image=source(tmp_path/'image.png')
+    for index,seconds in enumerate((10,6)):
+        prompt=motion_prompt_for_time(scene,0 if index==0 else 10,clip_duration=seconds)
+        RunpodHailuoProvider(go_fast=False).generate(image,prompt,seconds,tmp_path/f'out-{index}.mp4',lambda:None,
+            authorize=lambda:True,on_submitted=lambda value:None,on_response=lambda value:None)
+    assert [item['prompt'] for item in payloads]==['Prepare.','Roar.']
+    assert [item['duration'] for item in payloads]==[10,6]
+    assert all(item['go_fast'] is False for item in payloads)

@@ -9,6 +9,7 @@ import httpx
 from pydantic import ValidationError
 
 from .director import IndexedAnnotations, bounded_response_body
+from ..services.visual_style import is_live_action
 from .runpod_director import RunpodDirector
 from ..services.costing.budget import paid_generation_enabled
 
@@ -41,6 +42,10 @@ class OpenAIDirector(RunpodDirector):
                    'animation_prompt':string,'camera':string,'sound_effects':{'type':'array','items':string},
                    'animation_priority':{'type':'integer'},'segments':{'type':'array','items':segment},
                    'facts':{'type':'array','items':fact}})
+        if is_live_action(style):
+            beat=obj({'segment_index':{'type':'integer'},'excerpt':string,'motion_prompt':string})
+            scene['properties']['motion_beats']={'type':'array','items':beat}
+            scene['required'].append('motion_beats')
         payload['response_format']={'type':'json_schema','json_schema':{'name':'director_annotations','strict':True,
             'schema':obj({'scenes':{'type':'array','items':scene}})}}
         return payload

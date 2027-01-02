@@ -48,6 +48,7 @@ from ..services.cache_integrity import ensure_image_cache_integrity, ensure_audi
 from ..providers.sound.local_http import LocalSoundRecipe, SoundSubmissionUncertain, UNCERTAIN_SOUND_MESSAGE, SoundCacheDamaged, DAMAGED_SOUND_MESSAGE, generate_cached as generate_local_sound
 from ..services.audio_mixing import music_mix_filter, multitrack_music_filter
 from ..services.provider_preferences import selections as provider_selections
+from ..services.visual_style import LIVE_ACTION_FANTASY
 from ..services.encoding import video_encoder_args
 from ..services.recurring import advance_series, validate_occurrence_snapshot
 from ..services.costing.video import HailuoVideoSettings, RunwayKlingSettings
@@ -56,6 +57,67 @@ from ..services.paid_runpod_voice import generate_paid_runpod_voice, RunpodVoice
 from ..providers.runpod_voice import RunpodVoiceSettings
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+def motion_prompt_for_time(scene, scene_seconds, measured_segments=None, clip_duration=None):
+    """Resolve source anchors against measured speech; timing within speech is approximate."""
+    resolved=[]
+    by_id={str(segment.id):(start,end) for segment,(start,end,_) in zip(scene.segments,measured_segments or ())}
+    for take in scene.animation_takes:
+        position=take.start
+        bounds=by_id.get(str(take.anchor_segment_id)) if take.anchor_segment_id else None
+        if bounds and take.anchor_fraction is not None:
+            position=bounds[0]+(bounds[1]-bounds[0])*take.anchor_fraction
+        resolved.append((position,take))
+    resolved.sort(key=lambda value:value[0])
+    selected=next(((position,take) for position,take in reversed(resolved) if position<=scene_seconds),None)
+    if not resolved:
+        return scene.animation_prompt
+    if selected and selected[0] < scene_seconds:
+        prompt = ('Continue from the established ending pose and camera side; do not restart the preceding action. '
+                  'Maintain continuity with this prior direction: ' + selected[1].motion_prompt)
+    elif selected:
+        prompt = selected[1].motion_prompt
+    else:
+        prompt = "Hold the established composition with restrained movement until the narrated action begins."
+    if clip_duration is not None:
+        upcoming = [(position, take) for position, take in resolved
+                    if scene_seconds < position < scene_seconds + clip_duration]
+        for position, take in upcoming:
+            direction = f" At approximately {position-scene_seconds:.1f} seconds into this clip: {take.motion_prompt}"
+            if len(prompt) + len(direction) > 2000:
+                raise RuntimeError('Cinematic directions exceed the provider prompt limit; shorten the takes before rendering')
+            prompt += direction
+    if len(prompt) > 2000:
+        raise RuntimeError('Cinematic directions exceed the provider prompt limit; shorten the takes before rendering')
+    return prompt
+
+
+def animation_fit_filter(width, height, cinematic=False):
+    """Fill cinematic output without stretching; retain legacy letterboxing otherwise."""
+    if cinematic:
+        return f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1'
+    return f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+
+
+def unique_motion_seconds(provider, clip_duration, measured_duration=None):
+    """Avoid counting looped ComfyUI SVD frames as newly generated motion."""
+    if provider == 'comfyui_svd': return min(clip_duration, 25/6)
+    if measured_duration is not None: return min(clip_duration, measured_duration)
+    return clip_duration
+
+
+def continuation_frame_is_usable(path):
+    """Reject extreme exposure or nearly featureless frames; not a face/blur detector."""
+    from PIL import Image, ImageFilter, ImageStat
+    try:
+        with Image.open(path) as image:
+            gray=image.convert('L').resize((64,64))
+            histogram=gray.histogram()
+            edge=ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES).crop((1,1,63,63))).mean[0]
+        return (sum(histogram[:5]) < 0.98*4096 and sum(histogram[251:]) < 0.98*4096 and edge>=0.5)
+    except (OSError, ValueError):
+        return False
+
+
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
 FFPROBE = os.environ.get('FFPROBE', 'ffprobe')
 _active_job: ContextVar[int | None] = ContextVar('active_job', default=None)
@@ -223,8 +285,8 @@ def subtitle_text(text):
 def sound_cue_offset(cue, segments, measured_segments):
     """Resolve an optional speech anchor against measured speech start times."""
     if cue.anchor_segment_id is None: return cue.offset
-    for segment,(start,_,_) in zip(segments,measured_segments):
-        if segment.id==cue.anchor_segment_id: return start+cue.offset
+    for segment,(start,end,_) in zip(segments,measured_segments):
+        if segment.id==cue.anchor_segment_id: return start+(end-start)*(cue.anchor_fraction or 0)+cue.offset
     raise RuntimeError('A sound cue references a missing speech segment')
 
 def segment_subtitle(segment):
@@ -663,8 +725,12 @@ def produce_with_inputs(job_id, input_dir):
                         run([FFMPEG,'-loglevel','error','-y','-sseof','-0.1','-protocol_whitelist','file,pipe',
                              '-i',str(animation_paths[-1]),'-map','0:v:0','-frames:v','1','-update','1',str(clip_image)])
                         if clip_image.is_symlink() or not clip_image.is_file(): raise RuntimeError('Could not extract an animation continuation frame')
+                        if (scene.animation_takes or scene.visual_prompt.startswith(LIVE_ACTION_FANTASY)) and not continuation_frame_is_usable(clip_image):
+                            raise RuntimeError('The continuation frame is nearly black, white or featureless; review the existing clip before generating the next one')
+                    # Existing snapshots without takes retain their original request identity.
+                    motion_prompt = motion_prompt_for_time(scene, covered, scene_subtitles, clip_duration)
                     video_identity={'job':job_id, 'scene':str(scene.timeline_id),
-                        'image_sha256':hashlib.sha256(clip_image.read_bytes()).hexdigest(), 'prompt':scene.animation_prompt,
+                        'image_sha256':hashlib.sha256(clip_image.read_bytes()).hexdigest(), 'prompt':motion_prompt,
                         'duration':d, 'settings':video_settings.model_dump()}
                     if paid_video: video_identity['clip_duration']=clip_duration
                     # Preserve the first clip's identity for previously queued jobs.
@@ -680,7 +746,7 @@ def produce_with_inputs(job_id, input_dir):
                         if candidate:
                             path=ROOT/candidate['path']
                             if (path.is_symlink() or not path.resolve().is_relative_to(ROOT) or not path.is_file() or candidate['clip_seconds']!=clip_duration
-                                    or path.stat().st_size>100*1024*1024 or candidate['prompt']!=scene.animation_prompt or hashlib.sha256(clip_image.read_bytes()).hexdigest()!=candidate['image_sha256']
+                                    or path.stat().st_size>100*1024*1024 or candidate['prompt']!=motion_prompt or hashlib.sha256(clip_image.read_bytes()).hexdigest()!=candidate['image_sha256']
                                     or hashlib.sha256(path.read_bytes()).hexdigest()!=candidate['sha256']):
                                 raise RuntimeError('The approved animation candidate or its source has changed')
                             clip_path=path
@@ -714,14 +780,16 @@ def produce_with_inputs(job_id, input_dir):
                                         if video_settings.provider=='runway_kling':
                                             from ..providers.video.runway_kling import RunwayKlingProvider
                                             generate_paid_video(job_id,item,digest,price,approved_estimate_token,
-                                                clip_image,scene.animation_prompt,clip_duration,temp_video,check,
+                                                clip_image,motion_prompt,clip_duration,temp_video,check,
                                                 provider=RunwayKlingProvider(video_settings),provider_name='runway_kling')
                                         else:
+                                            from ..providers.video.runpod_hailuo import RunpodHailuoProvider
                                             generate_paid_video(job_id,item,digest,price,approved_estimate_token,
-                                                clip_image,scene.animation_prompt,clip_duration,temp_video,check)
+                                                clip_image,motion_prompt,clip_duration,temp_video,check,
+                                                provider=(RunpodHailuoProvider() if video_settings.go_fast else RunpodHailuoProvider(go_fast=False)))
                                     else:
                                         provider = ComfySVDProvider(video_settings) if video_settings.provider == 'comfyui_svd' else LocalHTTPVideoProvider(video_settings)
-                                        provider.generate(pic,scene.animation_prompt,d,temp_video,check,digest)
+                                        provider.generate(pic,motion_prompt,d,temp_video,check,digest)
                             temp_video.replace(clip_path)
                             ensure_cache_integrity(clip_path, 'animation', check_asset_cancel)
                             marker.unlink(missing_ok=True)
@@ -729,11 +797,16 @@ def produce_with_inputs(job_id, input_dir):
                         # Clip containers may be slightly shorter than their
                         # advertised length; base the held-frame decision on
                         # measured material rather than the allocation alone.
-                        covered += min(duration(clip_path),clip_duration) if paid_video else clip_duration
+                        covered += unique_motion_seconds(video_settings.provider,clip_duration,
+                                                         duration(clip_path) if paid_video else None)
                     finally: temp_video.unlink(missing_ok=True)
                 animation_path = animation_paths[0] if animation_paths else None
                 animation_status = video_settings.provider
-                animation_partial = paid_video and d > covered
+                animation_partial = d > covered + 0.001
+                if video_settings.provider == 'comfyui_svd':
+                    animation_failure_reason = ('ComfyUI SVD is image-conditioned and does not follow the motion text; '
+                        'its short source animation is looped for longer scenes.' if animation_partial else
+                        'ComfyUI SVD is image-conditioned and does not follow the motion text.')
             except (OSError, RuntimeError, ValueError, httpx.HTTPError) as exc:
                 if isinstance(exc, InterruptedError): raise
                 if paid_video and animation_snapshot.get('failure_policy', 'fail') != 'fallback': raise
@@ -742,9 +815,19 @@ def produce_with_inputs(job_id, input_dir):
                 # Preserve uncertain-submission markers so a later retry never
                 # resubmits automatically. Render the approved still instead.
                 logging.warning('Animation unavailable for scene %s: %s', si+1, type(exc).__name__)
-                animation_path = None; animation_paths = []; covered = 0.0
-                animation_status = 'economy_fallback'
-                animation_failure_reason = ('The paid animation request failed or its outcome is uncertain; still artwork was used and the request was not resubmitted.' if paid_video else 'The local animation provider was unavailable or failed; still artwork was used.')
+                if animation_paths:
+                    # Keep completed clips in the render and hold the last frame for
+                    # the remainder. Never resubmit the failed/uncertain request.
+                    animation_path = animation_paths[0]
+                    animation_status = video_settings.provider
+                    animation_partial = True
+                    animation_failure_reason = 'A later animation clip failed or requires review; earlier clips were retained and the remaining scene uses a held frame. No request was resubmitted.'
+                    if 'continuation frame' in str(exc):
+                        animation_failure_reason = 'The continuation frame was nearly black, white or featureless; earlier clips were retained and the remaining scene uses a held frame. Review the existing clip before generating more.'
+                else:
+                    animation_path = None; covered = 0.0
+                    animation_status = 'economy_fallback'
+                    animation_failure_reason = ('The paid animation request failed or its outcome is uncertain; still artwork was used and the request was not resubmitted.' if paid_video else 'The local animation provider was unavailable or failed; still artwork was used.')
         elif animation:
             animation_status = 'economy_fallback'
             animation_failure_reason = 'The scene effects or measured speech duration were incompatible with the animation allocation.'
@@ -793,14 +876,14 @@ def produce_with_inputs(job_id, input_dir):
                 for clip_index,path in enumerate(animation_paths):
                     inputs += ['-protocol_whitelist','file,pipe','-i',str(path)]
                     trim = f'trim=duration={durations[clip_index]},' if paid_animation else ''
-                    filters.append(f'[{clip_index}:v]{trim}fps=24,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{clip_index}]')
+                    filters.append(f'[{clip_index}:v]{trim}fps=24,{animation_fit_filter(width,height,bool(scene.animation_takes) or scene.visual_prompt.startswith(LIVE_ACTION_FANTASY))},format=yuv420p,setpts=PTS-STARTPTS[v{clip_index}]')
                 inputs += ['-protocol_whitelist','file,pipe','-i',str(scene_audio)]
                 tracks=''.join(f'[v{index}]' for index in range(len(animation_paths)))
                 filters.append(f'{tracks}concat=n={len(animation_paths)}:v=1:a=0,tpad=stop_mode=clone:stop_duration={d+0.15:.3f},'+transition_filter(scene.transition,d)+'[v]')
                 run(inputs+['-filter_complex',';'.join(filters),'-map','[v]','-map',f'{len(animation_paths)}:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
             else:
                 trim = f'trim=duration={durations[0]},setpts=PTS-STARTPTS,' if paid_animation else ''
-                filters = trim + f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,' + transition_filter(scene.transition,d)
+                filters = trim + f'tpad=stop_mode=clone:stop_duration={d+0.15:.3f},' + animation_fit_filter(width,height,bool(scene.animation_takes) or scene.visual_prompt.startswith(LIVE_ACTION_FANTASY)) + ',' + transition_filter(scene.transition,d)
                 run([FFMPEG, '-loglevel','error','-y','-protocol_whitelist','file,pipe','-i',str(animation_path),'-i',str(scene_audio),'-vf',filters,'-map','0:v:0','-map','1:a:0','-t',str(d),*encoding,'-c:a','aac','-b:a','128k','-shortest',str(clip)])
         elif scene.parallax_mask_asset_id is not None:
             relative = image_paths.get(str(scene.parallax_mask_asset_id))

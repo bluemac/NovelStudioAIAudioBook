@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 from backend.database.db import Session
 from backend.models import Chapter
-from backend.schemas import Plan, Scene, Segment
+from backend.schemas import AnimationTake, Plan, Scene, Segment
 from backend.services.animation_candidates import snapshot_animation_candidates
 from backend.providers.video import local_http,runpod_hailuo
 
@@ -60,6 +60,13 @@ def test_paid_animation_candidate_approval_preview_and_exact_reuse(client,monkey
         assert snapshot_animation_candidates(db,db.get(Chapter,chapter['id']),Plan(scenes=[scene]),None) is None
         saved=snapshot_animation_candidates(db,db.get(Chapter,chapter['id']),Plan(scenes=[scene]),json.dumps(allocation))
         assert json.loads(saved)['candidates'][str(scene.timeline_id)]['token']==token
+        quality_allocation={**allocation,'settings':{'provider':'runpod_hailuo','go_fast':False}}
+        with pytest.raises(HTTPException,match='quality setting'):
+            snapshot_animation_candidates(db,db.get(Chapter,chapter['id']),Plan(scenes=[scene]),json.dumps(quality_allocation))
+        scene.animation_takes=[AnimationTake(start=0,end=6,motion_prompt='A different take')]
+        with pytest.raises(HTTPException,match='cannot be combined'):
+            snapshot_animation_candidates(db,db.get(Chapter,chapter['id']),Plan(scenes=[scene]),json.dumps(allocation))
+        scene.animation_takes=[]
         scene.animation_prompt='Changed direction'
         with pytest.raises(HTTPException) as exc:snapshot_animation_candidates(db,db.get(Chapter,chapter['id']),Plan(scenes=[scene]),json.dumps(allocation))
         assert exc.value.status_code==409

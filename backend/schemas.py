@@ -2,7 +2,7 @@ from typing import Literal
 from decimal import Decimal
 from uuid import UUID, uuid4, uuid5
 from copy import deepcopy
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator, model_serializer
 
 MAX_CHAPTER_NUMBER = 2147483647
 
@@ -97,11 +97,24 @@ class Segment(BaseModel):
 class SoundCue(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     anchor_segment_id: UUID | None = Field(default=None, description='Optional speech item whose measured start anchors this cue')
+    anchor_fraction: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, description='Approximate position within measured speech')
     asset_id: int = Field(gt=0)
     offset: float = Field(default=0, ge=0, le=3600, allow_inf_nan=False)
     volume: float = Field(default=0.4, ge=0, le=1, allow_inf_nan=False)
     fade_in: float = Field(default=0, ge=0, le=30, allow_inf_nan=False)
     fade_out: float = Field(default=0, ge=0, le=30, allow_inf_nan=False)
+
+    @model_serializer(mode='wrap')
+    def omit_unused_anchor_fraction(self, handler):
+        data = handler(self)
+        if self.anchor_fraction is None: data.pop('anchor_fraction', None)
+        return data
+
+    @model_validator(mode='after')
+    def fraction_requires_segment(self):
+        if self.anchor_fraction is not None and self.anchor_segment_id is None:
+            raise ValueError('A sound timing fraction requires a speech anchor')
+        return self
 class VisualCut(BaseModel):
     id: UUID = Field(default_factory=uuid4)
     offset: float = Field(gt=0, le=3600, allow_inf_nan=False)
@@ -123,6 +136,20 @@ class MusicClip(BaseModel):
             raise ValueError('Music fades cannot exceed clip duration')
         return self
 
+class AnimationTake(BaseModel):
+    """Optional scene-relative direction; timing remains approximate."""
+    start: float = Field(ge=0, le=3600, allow_inf_nan=False)
+    end: float = Field(gt=0, le=3600, allow_inf_nan=False)
+    motion_prompt: str = Field(min_length=1, max_length=2000)
+    anchor_segment_id: UUID | None = None
+    anchor_fraction: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    continuity: str = Field(default='', max_length=500)
+
+    @model_validator(mode='after')
+    def valid_interval(self):
+        if self.end <= self.start: raise ValueError('Animation take end must follow start')
+        return self
+
 class Scene(BaseModel):
     timeline_id: UUID = Field(default_factory=uuid4)
     id: str
@@ -136,6 +163,7 @@ class Scene(BaseModel):
     parallax_mask_asset_id: int | None = Field(default=None, gt=0, description='Optional user-supplied foreground mask for experimental still-image parallax')
     reference_item_id: int | None = Field(default=None, gt=0, description='Approved chapter-valid character reference for image-to-image generation')
     animation_prompt: str = ''
+    animation_takes: list[AnimationTake] = Field(default_factory=list, max_length=100)
     animation_candidate_id: UUID | None = None
     animation_candidate_seconds: Literal[6,10] | None = None
     camera: str = 'slow zoom'
@@ -156,11 +184,21 @@ class Scene(BaseModel):
     animation_priority: int = Field(default=0, ge=0, le=10)
     continuity: str = ''
 
+    @model_serializer(mode='wrap')
+    def omit_empty_animation_takes(self, handler):
+        data = handler(self)
+        if not self.animation_takes: data.pop('animation_takes', None)
+        return data
+
     @model_validator(mode='after')
     def validate_track_offsets(self):
         if (self.animation_candidate_id is None)!=(self.animation_candidate_seconds is None):
             raise ValueError('Animation candidate and clip duration must be selected together')
         segment_ids={segment.id for segment in self.segments}
+        if any(take.anchor_segment_id is not None and take.anchor_segment_id not in segment_ids for take in self.animation_takes):
+            raise ValueError('Animation take anchor must refer to a segment in the same scene')
+        if any(a.end > b.start for a,b in zip(self.animation_takes, self.animation_takes[1:])):
+            raise ValueError('Animation takes must be ordered and non-overlapping')
         if any(cue.anchor_segment_id is not None and cue.anchor_segment_id not in segment_ids for cue in self.sound_cues):
             raise ValueError('Sound cue anchor must refer to a segment in the same scene')
         if self.parallax_mask_asset_id is not None and (self.image_asset_id is None or self.visual_cuts):
@@ -244,6 +282,7 @@ class LocalProviderConfig(BaseModel):
     runpod_image_model_revision: str | None = Field(default=None,max_length=100)
     runpod_director_endpoint_id: str | None = Field(default=None,max_length=128)
     runpod_director_model: str | None = Field(default=None,max_length=200)
+    runpod_video_quality: Literal['fast','quality'] | None = None
 
     @field_validator('runpod_image_endpoint_id','runpod_director_endpoint_id')
     @classmethod

@@ -26,6 +26,7 @@ class TrackItem(BaseModel):
     fade_in: float | None = None
     fade_out: float | None = None
     anchor_segment_id: str | None = None
+    anchor_fraction: float | None = None
 
 
 class Track(BaseModel):
@@ -51,7 +52,7 @@ def project_plan(plan: Plan, revision: int) -> TimelineProjection:
                 order=index, start_offset=segment.start_offset, speaker=segment.speaker, text=segment.text, volume=segment.volume, pause_after=segment.pause_after))
         for index, cue in enumerate(scene.sound_cues):
             tracks['sound'].append(TrackItem(**common, id=str(cue.id), kind='sound', order=index,
-                start_offset=cue.offset, asset_id=cue.asset_id, volume=cue.volume, fade_in=cue.fade_in, fade_out=cue.fade_out, anchor_segment_id=str(cue.anchor_segment_id) if cue.anchor_segment_id else None))
+                start_offset=cue.offset, asset_id=cue.asset_id, volume=cue.volume, fade_in=cue.fade_in, fade_out=cue.fade_out, anchor_segment_id=str(cue.anchor_segment_id) if cue.anchor_segment_id else None, anchor_fraction=cue.anchor_fraction))
         tracks['music'].append(TrackItem(**common, id=f'{scene.timeline_id}:music', kind='music', order=0,
             start_offset=0, target_duration=scene.target_duration, label=scene.music_mood))
     return TimelineProjection(revision=revision, tracks=[Track(kind=kind, items=items) for kind, items in tracks.items()])

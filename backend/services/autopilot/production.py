@@ -20,6 +20,8 @@ from ...schemas import Plan, SoundCue
 from ...providers.director import OfflineDirector, preserves_full_source
 from ...schemas import JobCreate
 from ...jobs.state import matches_plan
+from ..visual_style import visual_style_direction, is_live_action
+from ..cinematic_planning import apply_motion_beats, suggest_source_beats, source_sound_events
 
 MAX_SECTION = 20000
 
@@ -411,16 +413,29 @@ def _step(run_id):
                 skipped = set()
                 for scene_index,scene in enumerate(plan.scenes):
                     # Enrich only the deterministic Director's raw-text fallback.
-                    original_prefix=f'{novel.style}, '
+                    original_prefix=f'{visual_style_direction(novel.style)}, '
                     if not preserve_plan and scene.image_asset_id is None and scene.visual_prompt.startswith(original_prefix) and scene.visual_prompt[len(original_prefix):].startswith(scene.description[:80]):
-                        framing=('wide establishing shot','medium cinematic shot','close-up portrait','over-the-shoulder composition')[scene_index%4]
                         cast=', '.join(scene.characters) if scene.characters else 'the story setting'
                         location='' if scene.location in ('','unknown') else f', location: {scene.location}'
-                        scene.visual_prompt=f'{novel.style}, {framing} of {cast}{location}; cinematic lighting and composition; scene context: {scene.description[:220]}'
+                        if is_live_action(novel.style):
+                            # The initial frame must not copy a later action or climax.
+                            # Keep this fallback conservative when the Director has not supplied staging.
+                            framing='stable medium framing' if len(scene.characters)>1 else 'cinematic establishing composition'
+                            scene.visual_prompt=f'{visual_style_direction(novel.style)}, {framing} of {cast}{location}; establish the subjects and setting before later events'
+                        else:
+                            framing=('wide establishing shot','medium cinematic shot','close-up portrait','over-the-shoulder composition')[scene_index%4]
+                            scene.visual_prompt=f'{visual_style_direction(novel.style)}, {framing} of {cast}{location}; cinematic lighting and composition; scene context: {scene.description[:220]}'
+                    if not preserve_plan and is_live_action(novel.style) and scene.image_asset_id is None:
+                        scene.visual_prompt += '; widescreen 16:9 composition, frame all subjects comfortably'
+                    source_events=source_sound_events(scene)
                     if not scene.sound_effects:
-                        content=' '.join([scene.description,*[segment.text for segment in scene.segments]]).casefold()
-                        scene.sound_effects=[word for word in ('rain','wind','thunder','footsteps','door','fire','birds','forest','ocean','crowd','magic') if re.search(r'\b'+word+r'\b',content)][:2]
+                        scene.sound_effects=[event[0] for event in source_events[:2]]
                     # Preserve manually selected assets and existing directions.
+                    if not preserve_plan and is_live_action(novel.style) and not scene.animation_takes:
+                        local_beats=suggest_source_beats(scene)
+                        apply_motion_beats(scene, local_beats)
+                        if not local_beats and scene.camera == 'slow zoom':
+                            scene.camera='static'
                     if not scene.animation_prompt.strip():
                         scene.animation_prompt = (scene.description + '; ' + scene.camera + '; preserve the visual composition and appearance').strip('; ')[:2000]
                     if not preserve_plan and not scene.animation_priority:
@@ -464,8 +479,11 @@ def _step(run_id):
                                     except Exception:
                                         warnings.append(f'Local sound unavailable for {effect}; the effect was skipped.')
                             if match:
-                                anchor=next((segment.id for segment in scene.segments if effect.casefold() in segment.text.casefold()),None)
-                                scene.sound_cues.append(SoundCue(asset_id=match.id,anchor_segment_id=anchor,offset=0,volume=0.25,fade_in=0.1,fade_out=0.1))
+                                event=next((event for event in source_events if event[0] in effect.casefold()),None)
+                                anchor=next((segment for segment in scene.segments if effect.casefold() in segment.text.casefold()),None)
+                                anchor_id=event[1] if event else (anchor.id if anchor else None)
+                                fraction=event[2] if event else ((anchor.text.casefold().find(effect.casefold()) / max(1,len(anchor.text))) if anchor else None)
+                                scene.sound_cues.append(SoundCue(asset_id=match.id,anchor_segment_id=anchor_id,anchor_fraction=fraction,offset=0,volume=0.25,fade_in=0.1,fade_out=0.1))
                             else: skipped.add(effect)
                 if skipped:
                     warning='No matching authorized sound asset for: '+', '.join(sorted(skipped))
@@ -650,9 +668,9 @@ def _step(run_id):
                 state['duration_seconds']=manifest['duration_seconds']
                 state['animation_coverage']=manifest['animation']
                 if any(item['reason']!='economy' for item in manifest['animation']['fallback_scenes']):
-                    warnings.append('Some animated scenes used still-image fallback; review the manifest and provider attempts.')
+                    warnings.append('Some scenes have partial animation or a fallback; review the manifest and provider attempts.')
                 if settings['mode']=='full' and (manifest['animation']['coverage_percent'] is None or manifest['animation']['coverage_percent']<99.9):
-                    warnings.append('Full animation was not achieved or coverage could not be measured; inspect the production manifest for still-image fallbacks.')
+                    warnings.append('Full animation was not achieved or coverage could not be measured; inspect the production manifest for partial animation and fallbacks.')
             else:
                 from .assembly import assemble
                 outputs=[]

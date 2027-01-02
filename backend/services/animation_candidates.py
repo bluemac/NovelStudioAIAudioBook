@@ -15,10 +15,14 @@ def snapshot_animation_candidates(db,chapter,plan,animation_snapshot):
     allocations={entry['scene_id']:entry for entry in snapshot.get('allocations',[])}
     candidates={}
     for scene in selected:
+        if scene.animation_takes:
+            raise HTTPException(409, 'A standalone animation candidate cannot be combined with cinematic takes; remove the candidate or the takes before rendering')
         attempt=db.get(PaidAnimationCandidateAttempt,str(scene.animation_candidate_id))
         if not attempt or attempt.chapter_id!=chapter.id or attempt.scene_id!=str(scene.timeline_id) or attempt.status!='completed' or not attempt.output_path or not attempt.output_sha256:
             raise HTTPException(400,'The selected animation candidate is unavailable for this scene')
         binding=json.loads(attempt.request_json);allocation=allocations.get(str(scene.timeline_id));clips=allocation.get('clips',[]) if allocation else []
+        if binding.get('settings',{}).get('go_fast',True) != snapshot.get('settings',{}).get('go_fast',True):
+            raise HTTPException(409,'The animation candidate uses a different Hailuo quality setting; generate or select a compatible candidate')
         if scene.animation_candidate_seconds!=binding['clip_seconds'] or not clips or clips[0]!=binding['clip_seconds']:raise HTTPException(400,'The approved allocation must start with the candidate clip duration')
         if scene.animation_prompt!=binding['prompt'] or scene.image_asset_id!=binding['image_asset_id']:
             raise HTTPException(409,'The animation candidate no longer matches the scene image or direction')

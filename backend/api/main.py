@@ -647,7 +647,7 @@ def start_paid_animation_candidate(chapter_id:int,data:PaidAnimationCandidateReq
                 current=db.get(PaidAnimationCandidateAttempt,token)
                 if current and current.confirmed_micros is None:current.confirmed_micros=amount;db.commit()
         with provider_slot('video'):
-            RunpodHailuoProvider().generate(source,binding['prompt'],data.clip_seconds,temporary,lambda:None,authorize=authorize,on_submitted=submitted,on_response=response)
+            (RunpodHailuoProvider() if binding.get('settings',{}).get('go_fast',True) else RunpodHailuoProvider(go_fast=False)).generate(source,binding['prompt'],data.clip_seconds,temporary,lambda:None,authorize=authorize,on_submitted=submitted,on_response=response)
         return finish_animation_candidate(token,temporary)
     except Exception as exc:
         logging.warning('Paid animation candidate failed: %s',type(exc).__name__)
@@ -688,7 +688,7 @@ def resume_paid_animation_candidate(token:UUID):
                 current=db.get(PaidAnimationCandidateAttempt,key)
                 if current and current.recovery_owner==owner and current.confirmed_micros is None:current.confirmed_micros=amount;db.commit()
         with provider_slot('video'):
-            RunpodHailuoProvider().generate(folder/'input.png',binding['prompt'],binding['clip_seconds'],temporary,lambda:None,remote_id=remote_id,on_response=response)
+            (RunpodHailuoProvider() if binding.get('settings',{}).get('go_fast',True) else RunpodHailuoProvider(go_fast=False)).generate(folder/'input.png',binding['prompt'],binding['clip_seconds'],temporary,lambda:None,remote_id=remote_id,on_response=response)
         return finish_animation_candidate(key,temporary,owner)
     except Exception as exc:
         logging.warning('Animation candidate retrieval failed: %s',type(exc).__name__)
@@ -1515,6 +1515,31 @@ def job_timeline_v2(job_id: int):
         job = require(db, Job, job_id)
         if not job.plan_snapshot: raise HTTPException(400, 'This legacy job has no saved plan snapshot')
         return document_from_plan(Plan.model_validate_json(job.plan_snapshot), job.plan_revision_snapshot)
+
+class CinematicDraftRequest(BaseModel):
+    scene: dict
+
+@app.post('/api/chapters/{chapter_id}/cinematic-direction-draft')
+def cinematic_direction_draft(chapter_id: int, data: CinematicDraftRequest):
+    """Return source-based suggestions only; never save or dispatch generation."""
+    from ..schemas import Scene
+    from ..services.cinematic_planning import apply_motion_beats, suggest_source_beats
+    try:
+        scene=Scene.model_validate(data.scene)
+    except ValueError as exc:
+        raise HTTPException(422,'The scene draft is invalid; review it before planning.') from exc
+    with Session() as db:
+        chapter=require(db,Chapter,chapter_id)
+        if scene.chapter_id != chapter.id or not chapter.plan:
+            raise HTTPException(400,'Save this scene in the current chapter first.')
+        saved=Plan.model_validate_json(chapter.plan)
+        if not any(item.timeline_id==scene.timeline_id for item in saved.scenes):
+            raise HTTPException(400,'Save this scene in the current chapter first.')
+    if scene.animation_takes or scene.animation_candidate_id:
+        raise HTTPException(409,'Existing motion takes or an approved candidate are preserved.')
+    apply_motion_beats(scene,suggest_source_beats(scene))
+    return {'scene_id':str(scene.timeline_id),'animation_takes':[take.model_dump(mode='json') for take in scene.animation_takes],
+            'note':'Local text-based suggestions; timing within spoken segments is approximate. Review before saving.'}
 
 @app.get('/api/chapters/{chapter_id}/plan-revisions')
 def list_plan_revisions(chapter_id: int):
